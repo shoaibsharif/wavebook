@@ -1,4 +1,5 @@
 @import 'tailwindcss' source('../');
+@import './time.css';
 :root {
   font-family: 'DM Sans Variable', sans-serif;
   color: #15294c;
