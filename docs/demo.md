@@ -1,6 +1,6 @@
 # WaveBook product demonstration
 
-[Watch or download the MP4](https://raw.githubusercontent.com/shoaibsharif/wavebook/main/docs/wavebook-demo.mp4) · [Work log PDF](example-work-log.pdf) · [Invoice and attached work log](example-invoice.pdf)
+[Download the MP4 (1:08)](https://raw.githubusercontent.com/shoaibsharif/wavebook/main/docs/wavebook-demo.mp4) · [Work log PDF](example-work-log.pdf) · [Invoice and attached work log](example-invoice.pdf)
 
 This silent, captioned [Cap](https://cap.so/) recording uses a local workspace and fictional client data. An MCP client calls the running app during the demo. The last shot shows both pages of the exported invoice side by side.
 

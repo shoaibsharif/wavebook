@@ -236,10 +236,9 @@
 }
 .wbt-log-card {
   display: grid;
-  grid-template-columns: minmax(180px, 2.35fr) minmax(110px, 1fr) minmax(120px, 1.1fr) minmax(
-      150px,
-      1.65fr
-    ) minmax(76px, 0.62fr) auto;
+  grid-template-columns:
+    minmax(180px, 2.35fr) minmax(110px, 1fr) minmax(120px, 1.1fr) minmax(150px, 1.65fr)
+    minmax(76px, 0.62fr) auto;
   align-items: center;
   background: var(--wbt-card);
   border: 1px solid var(--wbt-line);

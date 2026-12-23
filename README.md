@@ -2,7 +2,7 @@
 
 WaveBook is a self-hosted work log for freelancers. Log completed hours in the app or through an MCP assistant. Send a monthly report with the columns your client needs. If they request an invoice later, bill the exact version they received.
 
-[Watch the Cap demo](https://raw.githubusercontent.com/shoaibsharif/wavebook/main/docs/wavebook-demo.mp4) · [Try the walkthrough](docs/monthly-workflow.md) · [Connect an assistant](docs/mcp.md) · [Self-host on Cloudflare](docs/self-hosting.md)
+[Download the Cap demo (MP4, 1:08)](https://raw.githubusercontent.com/shoaibsharif/wavebook/main/docs/wavebook-demo.mp4) · [Try the walkthrough](docs/monthly-workflow.md) · [Connect an assistant](docs/mcp.md) · [Self-host on Cloudflare](docs/self-hosting.md)
 
 ![December work log for Northstar with 23.5 hours, seven pull requests, and a custom Ticket column](docs/time-tracking.png)
 
