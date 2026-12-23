@@ -1,17 +1,7 @@
 import { createFileRoute } from '@tanstack/react-router'
-import { useWorkspace } from '../ui/Workspace'
+import { ReportsHub } from '../ui/ReportsHub'
 
 export const Route = createFileRoute('/_workspace/reports/')({
   head: () => ({ meta: [{ title: 'Reports' }] }),
-  component: Page,
+  component: ReportsHub,
 })
-
-function Page() {
-  const { state } = useWorkspace()
-  return (
-    <div className="stack">
-      <h1>Reports</h1>
-      <p>{state.entries.length} time entries</p>
-    </div>
-  )
-}

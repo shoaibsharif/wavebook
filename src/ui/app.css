@@ -610,3 +610,109 @@ label > .field {
     gap: 8px;
   }
 }
+
+.report-group + .report-group {
+  margin-top: 36px;
+}
+.report-grid,
+.report-metrics {
+  display: grid;
+  gap: 16px;
+}
+.report-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(310px, 100%), 1fr));
+}
+.report-card .row {
+  color: var(--blue);
+  margin-bottom: 18px;
+}
+.report-card .row svg:last-child {
+  color: var(--sub);
+}
+.report-card:hover {
+  border-color: #86a7ff;
+}
+.report-card:hover :is(h3, .row svg:last-child) {
+  color: var(--blue);
+}
+.report-card p,
+.report-view .page-head p {
+  color: var(--sub);
+  margin-top: 6px;
+  font-size: 15px;
+}
+.report-view > .text-link {
+  width: fit-content;
+  font-size: 15px;
+  font-weight: 550;
+  gap: 6px;
+}
+.report-view .page-head {
+  margin: 16px 0 24px;
+}
+.report-view .select-field .field > :first-child {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.report-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  color: var(--ink);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.report-metrics .panel {
+  padding: 20px 24px;
+}
+.report-metrics dt {
+  font-size: 15px;
+  color: var(--sub);
+}
+.report-metrics dd {
+  margin-top: 6px;
+  font-size: clamp(22px, 2.3vw, 32px);
+  letter-spacing: -0.035em;
+  overflow-wrap: anywhere;
+}
+.report-paper {
+  overflow-x: auto;
+}
+.report-table {
+  font-variant-numeric: tabular-nums;
+}
+.report-table thead tr {
+  border-top: 0;
+}
+.report-table th,
+.report-table td {
+  white-space: nowrap;
+}
+.report-table tbody td[data-align='left'] {
+  max-width: 280px;
+  min-width: 105px;
+  white-space: pre-line;
+}
+.report-table [data-align='right'] {
+  text-align: right;
+}
+.report-table tbody tr:hover {
+  background: #fafbfe;
+}
+.report-table .text-link {
+  font-weight: 600;
+}
+@media (max-width: 760px) {
+  .report-card .row {
+    margin-bottom: 12px;
+  }
+  .report-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .report-metrics .panel {
+    padding: 14px;
+  }
+  .report-metrics dt {
+    font-size: 14px;
+  }
+}

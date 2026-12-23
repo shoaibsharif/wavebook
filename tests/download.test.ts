@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PDFDocument, PDFPage, PDFRawStream, decodePDFRawStream } from 'pdf-lib'
-import { invoicePdf } from '../src/lib/download'
+import { buildBusinessReport, type BusinessReport } from '../src/lib/analytics'
+import { businessReportPdf, invoicePdf } from '../src/lib/download'
 import { buildInitialDesign } from '../src/lib/invoice'
 import type { Invoice, PublicInvoice } from '../src/lib/types'
-import { billing, client, line } from './fixtures'
+import { billing, client, line, entry, project, service } from './fixtures'
 
 const today = '2026-12-01'
 const design = buildInitialDesign({ client, billing, today, lineItems: [line] })
@@ -22,7 +23,7 @@ const shared: PublicInvoice = {
   amountCents: 15000,
 }
 
-async function render(invoice: Invoice | PublicInvoice) {
+async function render(invoice: Invoice | PublicInvoice | BusinessReport) {
   // The subset font encodes glyph indices, so inspect the strings at the draw boundary.
   const drawn: string[] = []
   const original = PDFPage.prototype.drawText
@@ -31,9 +32,11 @@ async function render(invoice: Invoice | PublicInvoice) {
     return original.call(this, text, options)
   }
   try {
-    const bytes = await invoicePdf(invoice)
+    const bytes = 'kind' in invoice ? await businessReportPdf(invoice) : await invoicePdf(invoice)
     const doc = await PDFDocument.load(bytes, { updateMetadata: false })
     const text = drawn.join(' ')
+    if ('kind' in invoice)
+      for (const page of doc.getPages()) assert.deepEqual(page.getSize(), { width: 792, height: 612 })
     assert.doesNotMatch(
       [doc.getTitle(), doc.getProducer(), doc.getCreator(), text].join(' '),
       /Wave\s*Book|private/i,
@@ -191,3 +194,33 @@ for (const font of ['serif', 'mono'] as const) {
     assert(text.includes('Page ' + pages + ' of ' + pages))
   })
 }
+
+test('landscape business PDF repeats headers and plain footers across long rows without branding', async () => {
+  const report = buildBusinessReport(
+    'time-entry-details',
+    {
+      clients: [client],
+      projects: [project],
+      services: [service],
+      timer: null,
+      invoices: [],
+      revision: 1,
+      billing: { ...billing, businessName: 'Northwind' },
+      entries: Array.from({ length: 60 }, (_, i) => ({
+        ...entry,
+        id: String(i),
+        note: i === 12 ? 'Review\n'.repeat(90) + 'Résumé terminé' : 'Design meeting',
+      })),
+    },
+    today,
+    { from: '', to: '', clientId: '', currency: 'EUR' },
+  )
+  const { text, pages, content, resources } = await render(report)
+  assert(pages > 3)
+  assert.doesNotMatch(text + content + resources, /Wave\s*Book/i)
+  assert.equal(text.match(/Date Client Project Service Note Status Duration Rate Value/g)?.length, pages)
+  assert.equal(text.match(/Northwind · Time Entry Details · All time/g)?.length, pages)
+  assert.match(text, /Résumé terminé/)
+  assert.match(text, /Total 90:00 €7,200.00/)
+  assert(text.includes('Page ' + pages + ' of ' + pages))
+})

@@ -2,20 +2,39 @@ import './init.mjs'
 import { verifyInvoice, verifyRestore } from './domain-smoke.mjs'
 import { chromium } from '@playwright/test'
 import { createServer } from 'vite'
-import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { parseEnv, promisify } from 'node:util'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createServer as createSocket } from 'node:net'
+import { once } from 'node:events'
+import { promisify } from 'node:util'
 import { execFile } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { verifyPasswords } from './password-smoke.mjs'
 
-const origin = 'http://127.0.0.1:5173'
-const config = parseEnv(readFileSync('.dev.vars', 'utf8'))
-assert.equal(config.WAVEBOOK_ORIGIN, origin, 'Verification needs the standard local origin.')
+// Avoid logging disposable requests to the local Cloudflare trace database during latency tests.
+process.env.X_LOCAL_OBSERVABILITY = 'false'
+
+// Keep the development server and its origin-bound workspace untouched.
+const socket = createSocket().listen(0, '127.0.0.1')
+await once(socket, 'listening')
+const { port } = socket.address()
+await new Promise((resolve) => socket.close(resolve))
+const origin = 'http://127.0.0.1:' + port
+const config = {
+  BETTER_AUTH_SECRET: randomBytes(32).toString('base64url'),
+  WAVEBOOK_SETUP_KEY: randomBytes(32).toString('base64url'),
+}
+const envDir = mkdtempSync(join(tmpdir(), 'wavebook-verify-'))
 const login = { email: 'fixture@example.org', password: 'Temporary-test-password-43' }
 async function fixture(fn) {
   process.env.WAVEBOOK_TEST = randomUUID()
-  const server = await createServer({ logLevel: 'error', server: { host: '127.0.0.1', strictPort: true } })
+  const server = await createServer({
+    envDir,
+    logLevel: 'error',
+    server: { host: '127.0.0.1', port, strictPort: true },
+  })
   try {
     await server.listen()
     const status = await (await fetch(origin + '/api/status')).json()
@@ -37,7 +56,7 @@ async function fixture(fn) {
     try {
       const page = await browser.newPage()
       page.setDefaultTimeout(12000)
-      const alias = 'http://localhost:5173'
+      const alias = 'http://localhost:' + port
       await page.goto(alias + '/?view=setup#clients')
       await page.waitForURL(origin + '/clients')
       await page.getByLabel('Setup key', { exact: true }).waitFor()
@@ -72,20 +91,34 @@ async function fixture(fn) {
     await server.close()
   }
 }
-const saved = await fixture(async (api) => {
-  for (const script of ['local-smoke', 'oauth-browser', 'browser-smoke']) {
-    try {
-      const r = await promisify(execFile)(process.execPath, ['scripts/' + script + '.mjs'], {
-        timeout: 100000,
-      })
-      process.stdout.write(r.stdout)
-      if (r.stderr) process.stderr.write(r.stderr)
-    } catch (e) {
-      console.error(e.stdout)
-      throw e
+try {
+  writeFileSync(
+    join(envDir, '.dev.vars'),
+    [
+      'WAVEBOOK_ORIGIN=' + origin,
+      'BETTER_AUTH_SECRET=' + config.BETTER_AUTH_SECRET,
+      'WAVEBOOK_SETUP_KEY=' + config.WAVEBOOK_SETUP_KEY,
+    ].join('\n'),
+    { mode: 0o600 },
+  )
+  const saved = await fixture(async (api) => {
+    for (const script of ['local-smoke', 'oauth-browser', 'browser-smoke']) {
+      try {
+        const r = await promisify(execFile)(process.execPath, ['scripts/' + script + '.mjs'], {
+          env: { ...process.env, ORIGIN: origin },
+          timeout: 100000,
+        })
+        process.stdout.write(r.stdout)
+        if (r.stderr) process.stderr.write(r.stderr)
+      } catch (e) {
+        console.error(e.stdout)
+        throw e
+      }
     }
-  }
-  return verifyInvoice(api, origin)
-})
-await fixture((api) => verifyRestore(api, origin, saved))
-await verifyPasswords({ origin, login, config, backup: saved.backup })
+    return verifyInvoice(api, origin)
+  })
+  await fixture((api) => verifyRestore(api, origin, saved))
+  await verifyPasswords({ origin, login, config, backup: saved.backup })
+} finally {
+  rmSync(envDir, { recursive: true, force: true })
+}

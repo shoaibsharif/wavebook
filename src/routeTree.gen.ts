@@ -21,6 +21,7 @@ import { Route as ITokenRouteImport } from './routes/i.$token'
 import { Route as WorkspaceInvoicesIndexRouteImport } from './routes/_workspace.invoices.index'
 import { Route as WorkspaceInvoicesInvoiceIdRouteImport } from './routes/_workspace.invoices.$invoiceId'
 import { Route as WorkspaceReportsIndexRouteImport } from './routes/_workspace.reports.index'
+import { Route as WorkspaceReportsKindRouteImport } from './routes/_workspace.reports.$kind'
 
 const IndexRoute = IndexRouteImport.update({
             id: '/',path: '/',getParentRoute: () => rootRouteImport
@@ -58,23 +59,26 @@ const WorkspaceInvoicesInvoiceIdRoute = WorkspaceInvoicesInvoiceIdRouteImport.up
 const WorkspaceReportsIndexRoute = WorkspaceReportsIndexRouteImport.update({
             id: '/reports/',path: '/reports/',getParentRoute: () => WorkspaceRoute
           }as any)
+const WorkspaceReportsKindRoute = WorkspaceReportsKindRouteImport.update({
+            id: '/reports/$kind',path: '/reports/$kind',getParentRoute: () => WorkspaceRoute
+          }as any)
 
 export interface FileRoutesByFullPath {
-'/': typeof IndexRoute,'/connect': typeof ConnectRoute,'/reset-password': typeof ResetPasswordRoute,'/clients': typeof WorkspaceClientsRoute,'/invoices': typeof WorkspaceInvoicesRouteWithChildren,'/settings': typeof WorkspaceSettingsRoute,'/time-tracking': typeof WorkspaceTimeTrackingRoute,'/i/$token': typeof ITokenRoute,'/invoices/$invoiceId': typeof WorkspaceInvoicesInvoiceIdRoute,'/invoices/': typeof WorkspaceInvoicesIndexRoute,'/reports/': typeof WorkspaceReportsIndexRoute
+'/': typeof IndexRoute,'/connect': typeof ConnectRoute,'/reset-password': typeof ResetPasswordRoute,'/clients': typeof WorkspaceClientsRoute,'/invoices': typeof WorkspaceInvoicesRouteWithChildren,'/settings': typeof WorkspaceSettingsRoute,'/time-tracking': typeof WorkspaceTimeTrackingRoute,'/i/$token': typeof ITokenRoute,'/invoices/$invoiceId': typeof WorkspaceInvoicesInvoiceIdRoute,'/reports/$kind': typeof WorkspaceReportsKindRoute,'/invoices/': typeof WorkspaceInvoicesIndexRoute,'/reports/': typeof WorkspaceReportsIndexRoute
 }
 export interface FileRoutesByTo {
-'/': typeof IndexRoute,'/connect': typeof ConnectRoute,'/reset-password': typeof ResetPasswordRoute,'/clients': typeof WorkspaceClientsRoute,'/settings': typeof WorkspaceSettingsRoute,'/time-tracking': typeof WorkspaceTimeTrackingRoute,'/i/$token': typeof ITokenRoute,'/invoices/$invoiceId': typeof WorkspaceInvoicesInvoiceIdRoute,'/invoices': typeof WorkspaceInvoicesIndexRoute,'/reports': typeof WorkspaceReportsIndexRoute
+'/': typeof IndexRoute,'/connect': typeof ConnectRoute,'/reset-password': typeof ResetPasswordRoute,'/clients': typeof WorkspaceClientsRoute,'/settings': typeof WorkspaceSettingsRoute,'/time-tracking': typeof WorkspaceTimeTrackingRoute,'/i/$token': typeof ITokenRoute,'/invoices/$invoiceId': typeof WorkspaceInvoicesInvoiceIdRoute,'/reports/$kind': typeof WorkspaceReportsKindRoute,'/invoices': typeof WorkspaceInvoicesIndexRoute,'/reports': typeof WorkspaceReportsIndexRoute
 }
 export interface FileRoutesById {
 '__root__': typeof rootRouteImport,
-'/': typeof IndexRoute,'/_workspace': typeof WorkspaceRouteWithChildren,'/connect': typeof ConnectRoute,'/reset-password': typeof ResetPasswordRoute,'/_workspace/clients': typeof WorkspaceClientsRoute,'/_workspace/invoices': typeof WorkspaceInvoicesRouteWithChildren,'/_workspace/settings': typeof WorkspaceSettingsRoute,'/_workspace/time-tracking': typeof WorkspaceTimeTrackingRoute,'/i/$token': typeof ITokenRoute,'/_workspace/invoices/$invoiceId': typeof WorkspaceInvoicesInvoiceIdRoute,'/_workspace/invoices/': typeof WorkspaceInvoicesIndexRoute,'/_workspace/reports/': typeof WorkspaceReportsIndexRoute
+'/': typeof IndexRoute,'/_workspace': typeof WorkspaceRouteWithChildren,'/connect': typeof ConnectRoute,'/reset-password': typeof ResetPasswordRoute,'/_workspace/clients': typeof WorkspaceClientsRoute,'/_workspace/invoices': typeof WorkspaceInvoicesRouteWithChildren,'/_workspace/settings': typeof WorkspaceSettingsRoute,'/_workspace/time-tracking': typeof WorkspaceTimeTrackingRoute,'/i/$token': typeof ITokenRoute,'/_workspace/invoices/$invoiceId': typeof WorkspaceInvoicesInvoiceIdRoute,'/_workspace/reports/$kind': typeof WorkspaceReportsKindRoute,'/_workspace/invoices/': typeof WorkspaceInvoicesIndexRoute,'/_workspace/reports/': typeof WorkspaceReportsIndexRoute
 }
 export interface FileRouteTypes {
 fileRoutesByFullPath: FileRoutesByFullPath
-fullPaths: '/'|'/connect'|'/reset-password'|'/clients'|'/invoices'|'/settings'|'/time-tracking'|'/i/$token'|'/invoices/$invoiceId'|'/invoices/'|'/reports/'
+fullPaths: '/'|'/connect'|'/reset-password'|'/clients'|'/invoices'|'/settings'|'/time-tracking'|'/i/$token'|'/invoices/$invoiceId'|'/reports/$kind'|'/invoices/'|'/reports/'
 fileRoutesByTo: FileRoutesByTo
-to: '/'|'/connect'|'/reset-password'|'/clients'|'/settings'|'/time-tracking'|'/i/$token'|'/invoices/$invoiceId'|'/invoices'|'/reports'
-id: '__root__'|'/'|'/_workspace'|'/connect'|'/reset-password'|'/_workspace/clients'|'/_workspace/invoices'|'/_workspace/settings'|'/_workspace/time-tracking'|'/i/$token'|'/_workspace/invoices/$invoiceId'|'/_workspace/invoices/'|'/_workspace/reports/'
+to: '/'|'/connect'|'/reset-password'|'/clients'|'/settings'|'/time-tracking'|'/i/$token'|'/invoices/$invoiceId'|'/reports/$kind'|'/invoices'|'/reports'
+id: '__root__'|'/'|'/_workspace'|'/connect'|'/reset-password'|'/_workspace/clients'|'/_workspace/invoices'|'/_workspace/settings'|'/_workspace/time-tracking'|'/i/$token'|'/_workspace/invoices/$invoiceId'|'/_workspace/reports/$kind'|'/_workspace/invoices/'|'/_workspace/reports/'
 fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -167,6 +171,13 @@ declare module '@tanstack/react-router' {
           preLoaderRoute: typeof WorkspaceReportsIndexRouteImport
           parentRoute: typeof WorkspaceRoute
         }
+'/_workspace/reports/$kind': {
+          id: '/_workspace/reports/$kind'
+          path: '/reports/$kind'
+          fullPath: '/reports/$kind'
+          preLoaderRoute: typeof WorkspaceReportsKindRouteImport
+          parentRoute: typeof WorkspaceRoute
+        }
   }
 }
 
@@ -183,11 +194,11 @@ const WorkspaceInvoicesRouteChildren: WorkspaceInvoicesRouteChildren = {
 const WorkspaceInvoicesRouteWithChildren = WorkspaceInvoicesRoute._addFileChildren(WorkspaceInvoicesRouteChildren)
 
 interface WorkspaceRouteChildren {
-  WorkspaceClientsRoute: typeof WorkspaceClientsRoute,WorkspaceInvoicesRoute: typeof WorkspaceInvoicesRouteWithChildren,WorkspaceSettingsRoute: typeof WorkspaceSettingsRoute,WorkspaceTimeTrackingRoute: typeof WorkspaceTimeTrackingRoute,WorkspaceReportsIndexRoute: typeof WorkspaceReportsIndexRoute
+  WorkspaceClientsRoute: typeof WorkspaceClientsRoute,WorkspaceInvoicesRoute: typeof WorkspaceInvoicesRouteWithChildren,WorkspaceSettingsRoute: typeof WorkspaceSettingsRoute,WorkspaceTimeTrackingRoute: typeof WorkspaceTimeTrackingRoute,WorkspaceReportsKindRoute: typeof WorkspaceReportsKindRoute,WorkspaceReportsIndexRoute: typeof WorkspaceReportsIndexRoute
 }
 
 const WorkspaceRouteChildren: WorkspaceRouteChildren = {
-  WorkspaceClientsRoute: WorkspaceClientsRoute,WorkspaceInvoicesRoute: WorkspaceInvoicesRouteWithChildren,WorkspaceSettingsRoute: WorkspaceSettingsRoute,WorkspaceTimeTrackingRoute: WorkspaceTimeTrackingRoute,WorkspaceReportsIndexRoute: WorkspaceReportsIndexRoute
+  WorkspaceClientsRoute: WorkspaceClientsRoute,WorkspaceInvoicesRoute: WorkspaceInvoicesRouteWithChildren,WorkspaceSettingsRoute: WorkspaceSettingsRoute,WorkspaceTimeTrackingRoute: WorkspaceTimeTrackingRoute,WorkspaceReportsKindRoute: WorkspaceReportsKindRoute,WorkspaceReportsIndexRoute: WorkspaceReportsIndexRoute
 }
 
 const WorkspaceRouteWithChildren = WorkspaceRoute._addFileChildren(WorkspaceRouteChildren)

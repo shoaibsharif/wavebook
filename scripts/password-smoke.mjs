@@ -35,7 +35,7 @@ export async function verifyPasswords({ origin, login, config, backup }) {
       server = await createServer({
         envDir,
         logLevel: 'error',
-        server: { host: '127.0.0.1', strictPort: true },
+        server: { host: '127.0.0.1', port: Number(new URL(origin).port), strictPort: true },
       })
       await server.listen()
       const status = await (await fetch(origin + '/api/status')).json()

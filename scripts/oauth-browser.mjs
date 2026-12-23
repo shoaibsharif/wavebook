@@ -1,7 +1,7 @@
 import { chromium } from '@playwright/test'
 import { createHash, randomBytes } from 'node:crypto'
 import assert from 'node:assert/strict'
-const origin = 'http://127.0.0.1:5173'
+const origin = process.env.ORIGIN || 'http://127.0.0.1:5173'
 assert.equal((await (await fetch(origin + '/api/status')).json()).test, true)
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
 const page = await browser.newPage()
