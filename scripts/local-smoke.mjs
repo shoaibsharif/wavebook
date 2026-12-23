@@ -6,7 +6,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 
 const env = parseEnv(readFileSync('.dev.vars', 'utf8'))
-const origin = 'http://127.0.0.1:5173'
+const origin = new URL(process.env.ORIGIN || 'http://127.0.0.1:' + (process.env.PORT || 5173)).origin
 const email = 'fixture@example.org',
   password = 'Temporary-test-password-43'
 let cookie = ''
@@ -36,10 +36,6 @@ if (status.setup)
 await call('/api/auth/sign-in/email', { email, password })
 assert.equal((await call('/api/status')).owner, 'Demo Owner')
 const run = (action) => call('/api/run', { ...action, requestId: crypto.randomUUID() })
-const state = () => call('/api/workspace')
-const clientId =
-  (await state()).clients[0]?.id ??
-  (await run({ op: 'addClient', name: 'Field Office', currency: 'USD', rateCents: 10000 })).id
 console.log('Sign-in and workspace ok')
 const resource = origin + '/api/mcp'
 const auth = await call('/.well-known/oauth-authorization-server/api/auth')
@@ -102,48 +98,271 @@ async function mcp(access_token) {
   )
   return m
 }
+const reads = [
+  'list_clients',
+  'list_projects',
+  'list_services',
+  'list_time',
+  'list_invoices',
+  'get_invoice',
+  'get_billing_profile',
+]
+const writes = ['log_time', 'update_time', 'draft_invoice', 'update_invoice_draft']
+async function checkTools(bot, names) {
+  assert.deepEqual((await bot.listTools()).tools.map((tool) => tool.name).sort(), [...names].sort())
+}
 const read = await connect('work:read')
+assert.equal(read.token.scope, 'work:read')
 const limited = await mcp(read.token.access_token)
-assert.equal(
-  (await limited.listTools()).tools.some((tool) => tool.name === 'log_work'),
-  false,
-)
+await checkTools(limited, reads)
+assert.equal((await limited.callTool({ name: 'log_time', arguments: {} })).isError, true)
 await limited.close()
 await call('/api/disconnect', { id: read.client_id })
+const revoked = await fetch(resource, {
+  method: 'POST',
+  headers: { authorization: 'Bearer ' + read.token.access_token },
+})
+assert.equal(revoked.status, 401)
 await assert.rejects(() => mcp(read.token.access_token))
-console.log('Read scope and disconnect ok')
+console.log('OAuth discovery, PKCE consent, 7 read tools, 0 write tools and revocation ok')
+
 const { token, client_id } = await connect('work:read work:write offline_access')
 const bot = await mcp(token.access_token)
-const args = {
-  requestId: crypto.randomUUID(),
-  clientId,
-  note: 'Review deployment',
-  date: '2026-11-12',
-  minutes: 30,
+await checkTools(bot, [...reads, ...writes])
+async function tool(name, args = {}, client = bot) {
+  const response = await client.callTool({ name, arguments: args })
+  const text = response.content[0].text
+  assert(!response.isError, name + ' failed: ' + text)
+  return JSON.parse(text)
 }
-const log = async () =>
-  JSON.parse((await bot.callTool({ name: 'log_work', arguments: args })).content[0].text)
-const entry = await log()
-assert.ok(entry.id, JSON.stringify(entry))
-assert.equal((await log()).id, entry.id)
+async function fails(name, args, message) {
+  const response = await bot.callTool({ name, arguments: args })
+  assert.equal(response.isError, true, name + ' should fail')
+  assert.match(response.content[0].text, message)
+}
+
+const original = (await call('/api/workspace')).billing
+const billing = {
+  businessName: 'Northstar',
+  businessDetails: '1 Main Street',
+  defaultDetails: 'Bank transfer',
+  defaultNotes: 'Thank you',
+  defaultTaxRate: 0,
+  logoDataUrl:
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+}
+await run({ op: 'updateBilling', billing })
+const client = {
+  name: 'Field Office',
+  currency: 'CAD',
+  rateCents: 10000,
+  paymentTermsDays: 21,
+  billingAddress: '20 Queen Street',
+  email: 'billing@example.org',
+}
+const { id: clientId } = await run({ op: 'addClient', ...client })
+const project = { clientId, name: 'Checkout', billingMethod: 'service_rate' }
+const { id: projectId } = await run({ op: 'addProject', ...project })
+const service = { name: 'Consulting', rateCents: 12000 }
+const { id: serviceId } = await run({ op: 'addService', ...service })
+const { id: archived } = await run({ op: 'addService', name: 'Retired', archived: true })
+const { clients } = await tool('list_clients')
+assert.deepEqual(
+  clients.find((c) => c.id === clientId),
+  { ...client, id: clientId, archived: false },
+)
+assert.deepEqual((await tool('list_projects', { clientId })).projects, [
+  { ...project, id: projectId, rateCents: 0, archived: false },
+])
+const { services } = await tool('list_services')
+assert.deepEqual(
+  services.find((s) => s.id === serviceId),
+  { ...service, id: serviceId, billable: true, archived: false },
+)
+assert(!services.some((s) => s.id === archived))
+assert((await tool('list_services', { includeArchived: true })).services.some((s) => s.id === archived))
+const profile = await tool('get_billing_profile')
+assert.equal(profile.businessName, billing.businessName)
+assert.equal(profile.hasLogo, true)
+assert(!('logoDataUrl' in profile))
+console.log('Read-write grant, clients, projects, services, archived filter and billing profile ok')
+
+const blankArgs = { requestId: crypto.randomUUID() }
+const blank = await tool('log_time', blankArgs)
+assert.deepEqual(await tool('log_time', blankArgs), blank)
+assert.equal(blank.date, status.today)
+assert.equal(blank.clientId, null)
+assert.equal(blank.minutes, null)
+assert.equal(blank.billable, false)
+const internal = await tool('list_time', { clientId: null, status: 'non-billable' })
+assert.equal(internal.entries.filter((e) => e.id === blank.id).length, 1)
+const assignment = { clientId, projectId, serviceId, date: '2025-11-12' }
+const timed = await tool('log_time', { ...assignment, minutes: 30, note: 'Review deployment' })
+assert.equal(timed.billable, true)
+const edit = { id: timed.id, expectedRevision: timed.revision, minutes: 60 }
+const changed = await tool('update_time', edit)
+assert.deepEqual(changed, { ...timed, revision: timed.revision + 1, minutes: 60 })
+await fails('update_time', edit, /Revision changed/)
+const cleared = await tool('update_time', { id: timed.id, expectedRevision: changed.revision, minutes: '' })
+assert.equal(cleared.minutes, null)
+const restored = await tool('update_time', { id: timed.id, expectedRevision: cleared.revision, minutes: 60 })
+const second = await tool('update_time', {
+  id: blank.id,
+  expectedRevision: blank.revision,
+  ...assignment,
+  minutes: 15,
+  billable: true,
+})
+const outside = await tool('log_time', { ...assignment, date: '2025-12-01', minutes: 10 })
+const range = { clientId, from: '2025-11-12', to: '2025-11-30' }
+const unbilled = await tool('list_time', { ...range, status: 'unbilled' })
+assert.deepEqual(
+  unbilled.entries,
+  [second, restored].map((e) => ({ ...e, invoiceId: null })),
+)
+assert.equal(unbilled.totalMinutes, 75)
+assert.equal(unbilled.unbilledMinutes, 75)
+assert.deepEqual(await tool('list_time', { clientId, month: '2025-11' }), unbilled)
+console.log(
+  'Blank hours, retry, timed entries, filters, totals, partial edits, clearing and stale revision ok',
+)
+
+const other = await run({ op: 'addProject', clientId, name: 'Storefront' })
+const excluded = await tool('log_time', { ...assignment, projectId: other.id, minutes: 20 })
+const grouped = { ...range, projectIds: [projectId], format: 'grouped', requestId: crypto.randomUUID() }
+const draft = await tool('draft_invoice', grouped)
+assert.equal(draft.status, 'draft')
+assert.equal(draft.amountCents, 15000)
+assert.equal(draft.currency, 'CAD')
+assert.deepEqual(draft.entryIds, [second.id, timed.id])
+const addedLater = await tool('log_time', { ...assignment, minutes: 5 })
+assert.deepEqual(await tool('draft_invoice', grouped), draft)
+assert.equal((await tool('list_time', { ...range, status: 'unbilled' })).totalMinutes, 25)
+await fails('draft_invoice', { clientId, entryIds: [timed.id] }, /billed by invoice/)
+await fails(
+  'update_time',
+  { id: timed.id, expectedRevision: restored.revision, minutes: 90 },
+  /billed by invoice/,
+)
+const billed = await tool('list_time', { clientId, status: 'billed' })
+assert.equal(billed.totalMinutes, 75)
+assert.equal(billed.unbilledMinutes, 0)
+assert(billed.entries.every((e) => e.invoiceId === draft.id))
+const invoice = await tool('get_invoice', { id: draft.id })
+assert.equal(invoice.design.lineItems.length, 1)
+assert.equal(invoice.design.lineItems[0].minutes, 75)
+assert.equal(invoice.business, 'Northstar\n1 Main Street')
+assert.equal(invoice.details, billing.defaultDetails)
+assert.equal(invoice.design.notes, billing.defaultNotes)
+assert.equal(invoice.design.billTo, [client.name, client.billingAddress, client.email].join('\n'))
+assert.equal(invoice.design.issueDate, status.today)
+assert.equal(Date.parse(invoice.design.dueDate) - Date.parse(status.today), 21 * 86400000)
+assert.equal(invoice.design.hasLogo, true)
+assert(!('logoDataUrl' in invoice.design))
+assert.equal(invoice.activeLink, false)
+assert.deepEqual(invoice.entryIds, draft.entryIds)
+const explicit = {
+  clientId,
+  entryIds: [outside.id, excluded.id, addedLater.id],
+  explicitRateCents: 6000,
+  requestId: crypto.randomUUID(),
+}
+const selected = await tool('draft_invoice', explicit)
+assert.equal(selected.amountCents, 3500)
+assert.deepEqual(await tool('draft_invoice', explicit), selected)
+console.log('Grouped and explicit drafts, retries, billing defaults, logo omission and claimed time locks ok')
+
+const custom = {
+  clientId: null,
+  billTo: 'One-time client',
+  currency: 'CAD',
+  customNumber: 'MCP-' + clientId,
+  lineItems: [{ title: 'Workshop', quantity: 2, rateCents: 5000 }],
+  discount: { type: 'percent', value: 10 },
+  tax: { rate: 5, label: 'GST' },
+  requestId: crypto.randomUUID(),
+}
+await fails('draft_invoice', { ...custom, clientId, entryIds: [timed.id] }, /Choose custom line items/)
+const standalone = await tool('draft_invoice', custom)
+assert.deepEqual(await tool('draft_invoice', custom), standalone)
+assert.equal(standalone.amountCents, 9450)
+assert.deepEqual(standalone.entryIds, [])
+const { invoices } = await tool('list_invoices', { clientId, status: 'draft' })
+assert.deepEqual(
+  invoices.map((i) => i.id),
+  [draft.id, selected.id],
+)
+assert.equal(invoices[0].entryCount, 2)
+assert.equal(invoices[0].displayStatus, 'draft')
+const patch = {
+  id: standalone.id,
+  expectedRevision: standalone.revision,
+  poNumber: 'PO-32',
+  notes: 'Updated',
+  dueDate: '2025-11-29',
+}
+const updated = await tool('update_invoice_draft', patch)
+assert.equal(updated.revision, standalone.revision + 1)
+await fails('update_invoice_draft', patch, /Revision changed/)
+const details = await tool('get_invoice', { id: updated.id })
+assert.equal(details.design.poNumber, patch.poNumber)
+assert.equal(details.design.notes, patch.notes)
+assert.equal(details.design.dueDate, patch.dueDate)
+assert.equal(details.design.tax.label, 'GST')
+assert.equal(details.design.customNumber, custom.customNumber)
+assert.deepEqual(details.totals, {
+  subtotalCents: 10000,
+  discountCents: 1000,
+  taxCents: 450,
+  totalCents: 9450,
+})
+await run({ op: 'issueInvoice', id: updated.id, expectedRevision: updated.revision })
+const issued = await tool('get_invoice', { id: updated.id })
+assert.equal(issued.status, 'issued')
+assert.equal(issued.displayStatus, 'overdue')
+assert.equal(issued.activeLink, false)
+await fails(
+  'update_invoice_draft',
+  { ...patch, expectedRevision: issued.revision },
+  /Only draft invoices can be edited\./,
+)
+console.log(
+  'Custom draft, discount, tax, invoice list and details, partial edit, stale revision and issued lock ok',
+)
 await bot.close()
 const next = await call(
   '/api/auth/oauth2/token',
   { client_id, grant_type: 'refresh_token', refresh_token: token.refresh_token, resource },
   true,
 )
-const bot2 = await mcp(next.access_token)
-const response = await bot2.callTool({
-  name: 'update_work',
-  arguments: {
-    ...args,
-    id: entry.id,
-    expectedRevision: entry.revision,
-    requestId: crypto.randomUUID(),
-    minutes: 60,
-  },
-})
-assert.equal(JSON.parse(response.content[0].text).revision, entry.revision + 1)
-await bot2.close()
+const refreshed = await mcp(next.access_token)
+await checkTools(refreshed, [...reads, ...writes])
+assert.equal((await tool('get_invoice', { id: issued.id }, refreshed)).number, custom.customNumber)
+console.log('Token refresh and authenticated invoice read ok')
+
+const runs = 10
+let drafts = 0,
+  lists = 0
+const pairs = []
+for (let i = 0; i < runs; i++) {
+  const args = { clientId, lineItems: custom.lineItems, requestId: crypto.randomUUID() }
+  const start = performance.now()
+  const saved = await tool('draft_invoice', args, refreshed)
+  const middle = performance.now()
+  const result = await tool('list_invoices', { clientId }, refreshed)
+  const end = performance.now()
+  assert.equal(saved.amountCents, 10000)
+  assert.equal(result.invoices.length, invoices.length + i + 1)
+  assert(result.invoices.some((item) => item.id === saved.id && item.status === 'draft'))
+  drafts += middle - start
+  lists += end - middle
+  pairs.push(end - start)
+}
+await refreshed.close()
 await call('/api/disconnect', { id: client_id })
-console.log('OAuth, MCP write, retry, refresh and edit ok')
+await run({ op: 'updateBilling', billing: original })
+const mean = (drafts + lists) / runs
+console.log(
+  `Streamable HTTP, ${runs} runs: draft_invoice ${(drafts / runs).toFixed(2)} ms, list_invoices ${(lists / runs).toFixed(2)} ms, pair mean ${mean.toFixed(2)} ms (range ${Math.min(...pairs).toFixed(2)}–${Math.max(...pairs).toFixed(2)} ms)`,
+)
+assert(mean <= 50, 'Mean draft and list latency exceeded 50 ms')

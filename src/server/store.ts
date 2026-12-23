@@ -158,6 +158,19 @@ export class Store {
     return this.meta('revision')
   }
 
+  currentDate(now = new Date().toISOString()) {
+    return this.today(now)
+  }
+
+  receiptResultId(requestId: string, op: Action['op']): string | null {
+    const row = this.one<{ result_id: string }>(
+      'SELECT result_id FROM wb_receipts WHERE request_id=? AND op=?',
+      requestId,
+      op,
+    )
+    return row ? row.result_id : null
+  }
+
   private today(now: string) {
     return new Intl.DateTimeFormat('sv-SE', { timeZone: this.timeZone }).format(new Date(now))
   }

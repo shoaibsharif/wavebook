@@ -1,73 +1,108 @@
 # Connect an MCP assistant
 
-WaveBook exposes a Model Context Protocol server over Streamable HTTP. Use a client that supports OAuth, dynamic client registration, and PKCE.
+WaveBook serves the Model Context Protocol over Streamable HTTP at `/api/mcp`. Choose a client that supports OAuth, dynamic client registration, and PKCE.
 
 ## Authorize a connection
 
-1. Sign in to WaveBook. Open **Settings** and copy the address under **Connected apps**.
-2. In your assistant, add a remote MCP server named `wavebook`. Paste the address as the server URL. Choose OAuth if the client asks for an authentication method.
-3. Start the connection. In the browser, verify the callback address belongs to the client you opened.
-4. For read-only access, clear **Allow adding and editing work**. Select **Allow access**.
-5. In **Settings**, check the new app and its permission level. Select **Disconnect** to revoke access.
+1. Sign in to WaveBook. In **Settings**, copy the server URL under **Connected apps**.
+2. Add a remote MCP server named `wavebook` in your assistant. Paste the URL and choose OAuth.
+3. Start the connection. Check that the callback address belongs to your assistant.
+4. For read-only access, clear **Allow adding and editing work** if it appears. Select **Allow access**.
+5. Check the permission level in **Settings**. Select **Disconnect** to revoke access.
 
-Use `http://127.0.0.1:5173/api/mcp` when the client runs on the same computer as the local app. A hosted assistant needs a reachable URL such as `https://work.example.com/api/mcp`. The setup key and owner password belong in WaveBook only.
-
-## Try an entry
-
-Create a client named Northstar in WaveBook. With write access enabled, try the following request in your assistant.
-
-> Log 5 hours for Northstar today for "Add saved searches". Check for an existing entry first. Show me the updated monthly total.
-
-Open **Time tracking** and select Northstar. The tracker checks for changes when the window regains focus and every 20 seconds while the dashboard is active. Reopen the preview if the work log changes during export.
+Use `http://127.0.0.1:5173/api/mcp` for a client on the same computer as the local app. A hosted client needs a reachable HTTPS URL. Keep your setup key and owner password in WaveBook.
 
 ## Tool reference
 
-| Tool           | Scope                        | Result                                                              |
-| -------------- | ---------------------------- | ------------------------------------------------------------------- |
-| `list_clients` | `work:read`                  | Client IDs, names, and project names                                |
-| `list_columns` | `work:read`                  | Active custom column IDs, labels, and types                         |
-| `list_work`    | `work:read`                  | Entries and total minutes for a `clientId` and `month` in `YYYY-MM` |
-| `log_work`     | `work:read` and `work:write` | Saved entry ID, revision, and monthly total in minutes              |
-| `update_work`  | `work:read` and `work:write` | Entry ID, new revision, and updated monthly total in minutes        |
+The `work:read` scope covers the entire workspace, including time notes, client billing details, invoices, and the billing profile. Both the grant and the access token must also include `work:write` for the four write tools to appear. The `offline_access` scope allows token refresh.
 
-The first two tools take no arguments. Read access covers every client, including custom values excluded from reports. Each entry's private note stays out of MCP. A grant with `offline_access` allows token refresh. No tool can publish a report, create an invoice, or delete an entry.
+Only the owner can issue invoices, mark them paid, create public links, or delete time entries in the WaveBook UI.
 
-### Add work
+| Tool                   | Access | Arguments and result                                                                                                             |
+| ---------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `list_clients`         | Read   | Returns `clients` with contact details, rates, currencies, and payment terms.                                                    |
+| `list_projects`        | Read   | Returns `projects` with billing methods and rates. Filter by `clientId`.                                                         |
+| `list_services`        | Read   | Returns `services` with rates and billable defaults.                                                                             |
+| `list_time`            | Read   | Returns `entries`, `totalMinutes`, and `unbilledMinutes` for the selected dates, client, and status.                             |
+| `list_invoices`        | Read   | Returns `invoices` with dates, amounts, status, link availability, and entry counts. Filter by `clientId` and display `status`.  |
+| `get_invoice`          | Read   | Pass `id` for the invoice, resolved design, totals, display status, and claimed `entryIds`.                                      |
+| `get_billing_profile`  | Read   | Returns the saved billing defaults. The profile and invoice design expose `hasLogo` and omit the image data.                     |
+| `log_time`             | Write  | Creates an entry and returns its ID, revision, and saved fields.                                                                 |
+| `update_time`          | Write  | Updates an unclaimed entry and returns its new revision and saved fields.                                                        |
+| `draft_invoice`        | Write  | Creates a draft from time entries or custom lines. Returns a summary with the revision, amount, due date, and claimed entry IDs. |
+| `update_invoice_draft` | Write  | Updates a draft and returns its new summary. Issued invoices are locked.                                                         |
 
-This example shows the arguments for `log_work`. Replace the sample client ID and field key with values returned by `list_clients` and `list_columns`. Omit `fields` if you have no custom columns.
+The client, project, and service lists hide archived records by default. Set `includeArchived` to `true` to include them.
+
+Both updates require `id` and the current `revision` as `expectedRevision`. Send only the fields you want to change. If the revision is stale, read the latest record and reconcile changes before retrying.
+
+For safe retries, supply a new UUID as `requestId` on each write. If a response is lost, repeat the same arguments and ID. Without a request ID, WaveBook treats each call as a new write.
+
+## Log and find time
+
+Use IDs from the client, project, and service lists. This `log_time` example records 90 minutes.
 
 ```json
 {
   "requestId": "2cd82efa-a0d0-47fb-8c1d-a82a733e6a95",
   "clientId": "northstar_id",
+  "projectId": "checkout_id",
+  "serviceId": "design_id",
   "date": "2026-12-23",
-  "description": "Improve checkout on mobile",
-  "minutes": 390,
-  "prs": ["https://github.com/example/shop/pull/50", "https://github.com/example/shop/pull/51"],
-  "fields": { "ticket_column_id": "NS-284" }
+  "minutes": 90,
+  "note": "Review checkout on mobile"
 }
 ```
 
-- Supply a new UUID as `requestId` for each distinct write. Retry an interrupted request with the same arguments and ID. Reusing the ID with different data fails.
-- Use a calendar date in `YYYY-MM-DD` and a positive whole number of minutes. For example, 6.5 hours is 390 minutes.
-- Optional `project` must match a project name on the client. Optional `prs` accepts up to 50 HTTPS URLs.
-- Optional `fields` uses column IDs as keys. Send values as strings, including numbers such as `"3.5"`. Link columns require HTTPS.
+All fields are optional. The date defaults to today in the workspace time zone. Client time defaults to billable. Internal time defaults to non-billable. Supply whole minutes starting at zero or omit `minutes` for blank hours. To clear hours with `update_time`, pass `null` or `""`.
 
-### Edit work
+Use these optional filters with `list_time`. Totals cover only matching entries.
 
-1. Call `list_work` with the client ID and month.
-2. Copy the entry's current values, including the PR links and active custom fields you want to keep.
-3. Call `update_work` with those values, your changes, the entry `id`, its current `revision` as `expectedRevision`, and a new `requestId`. Omit the original `revision` property.
+- Set inclusive `from` and `to` dates in `YYYY-MM-DD`, or use `month` in `YYYY-MM`.
+- Omit `clientId` for all entries. Use `null` for internal time or a client ID for one client.
+- Set `status` to `all`, `unbilled`, `billed`, or `non-billable`. Time claimed by a draft counts as billed.
 
-The update replaces the entry. Missing optional values clear the corresponding active fields. WaveBook preserves the private note and archived values. If the revision is stale, read the latest row and reconcile the edits before submitting a new request.
+## Draft an invoice
 
-## Troubleshoot a connection
+Review unbilled time with `list_time` first. This `draft_invoice` example groups a project's December time by project and service.
 
-| Symptom                                   | What to check                                                                               |
-| ----------------------------------------- | ------------------------------------------------------------------------------------------- |
-| Only three tools appear                   | Check for read-only access in **Settings**. Disconnect and authorize again to grant writes. |
-| Authorization redirects to the wrong host | Compare `WAVEBOOK_ORIGIN` with the browser's exact scheme, hostname, and port.              |
-| A remote client cannot reach the server   | Use the deployed HTTPS URL. A loopback address points to the client machine.                |
-| The token stops working                   | Check that the grant still exists. Reconnect after restoring a backup.                      |
+```json
+{
+  "requestId": "4b985a73-61b4-416f-8705-3dbe76553aea",
+  "clientId": "northstar_id",
+  "from": "2026-12-01",
+  "to": "2026-12-31",
+  "projectIds": ["checkout_id"],
+  "format": "grouped",
+  "poNumber": "PO-6231"
+}
+```
 
-The [integration test](../scripts/local-smoke.mjs) uses the official TypeScript MCP SDK to verify discovery, token refresh, edits, and retries.
+For exact selection, replace the date and project filters with `entryIds`. Without either selection, the draft claims all unbilled, billable entries with positive minutes for that client. Claimed entries cannot be edited or invoiced again while the claim exists.
+
+Use `detailed` for one line per entry, `grouped` for one per project and service, or `simple` for one per project. The default is `grouped`. Set `explicitRateCents` to override the hourly rate.
+
+For a standalone draft, omit all time options. Supply a client ID or use `null` with a custom recipient.
+
+```json
+{
+  "clientId": null,
+  "billTo": "Northstar\nbilling@example.org",
+  "currency": "USD",
+  "lineItems": [{ "title": "Workshop", "quantity": 2, "unit": "days", "rateCents": 50000 }],
+  "discount": { "type": "percent", "value": 10 },
+  "tax": { "label": "Sales tax", "rate": 5 }
+}
+```
+
+Rates and fixed discounts use cents. Percentage discounts and tax rates use percentage points. Each line requires `title`, `quantity`, and `rateCents`. You can also supply `id`, `description`, and `unit`.
+
+WaveBook fills in the sender, recipient, payment terms, and design from the billing profile and client. Both draft tools accept overrides for `business`, `billTo`, `details`, `notes`, `footer`, `title`, `subtitle`, `customNumber`, `poNumber`, `issueDate`, `dueDate`, `currency`, `showHours`, `showUnit`, `template`, `font`, `accent`, `headerStyle`, `discount`, and `tax`. Sending `lineItems` on an update replaces the entire list and preserves existing time claims.
+
+Use `get_invoice` to review totals. To filter `list_invoices` by display status, use `all`, `draft`, `issued`, `sent`, `overdue`, or `paid`.
+
+## Verify a local connection
+
+Run the [SDK smoke test](../scripts/local-smoke.mjs) against a disposable test Worker. It creates fixture data and issues one invoice through the owner API. The script checks the test workspace flag before setup.
+
+With the standard local origin configured in `.dev.vars`, start the Worker with `WAVEBOOK_TEST=$(node -p 'crypto.randomUUID()') npm run dev`. In another terminal, run `node scripts/local-smoke.mjs`. Set `PORT` or `ORIGIN` for another local address. The address must match `WAVEBOOK_ORIGIN`.
