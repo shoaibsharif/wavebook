@@ -4,7 +4,7 @@ WaveBook is a self-hosted work log for freelancers. Log completed hours in the a
 
 [Download the Cap demo (MP4, 1:08)](https://raw.githubusercontent.com/shoaibsharif/wavebook/main/docs/wavebook-demo.mp4) · [Try the walkthrough](docs/monthly-workflow.md) · [Connect an assistant](docs/mcp.md) · [Self-host on Cloudflare](docs/self-hosting.md)
 
-![December work log for Northstar with 23.5 hours, seven pull requests, and a custom Ticket column](docs/time-tracking.png)
+![December work log for Northstar showing work items, hours, and dates, with 23.5 hours in total](docs/time-tracking.png)
 
 ## Run locally
 
@@ -17,11 +17,13 @@ npm ci
 npm run dev
 ```
 
-1. Open [WaveBook](http://127.0.0.1:5173) at the exact address shown here.
+1. Open [WaveBook](http://127.0.0.1:5173). The default setup also redirects `http://localhost:5173` to this address.
 2. Copy the value of `WAVEBOOK_SETUP_KEY` from the generated `.dev.vars` into **Setup key**.
 3. Create your owner account. Save your password in a password manager. WaveBook has no email reset flow.
 4. Select **Add your first client**. Enter a name and an optional hourly rate.
-5. Describe a task, paste any pull request links, enter hours such as `1.5`, and select **Log hours**.
+5. Describe a task, check the client and date, enter hours such as `1.5`, and select **Log hours**.
+
+For code reviews, choose **Add column → Pull requests → Show**. You can paste several links per entry. Hiding the column preserves those links. Include them in a client report by selecting **Pull requests** under **Share & export**.
 
 Keep `.dev.vars` and `.cloudflare/state/` private. [Download a backup](docs/self-hosting.md#back-up-and-restore) before you move or clear the local database.
 

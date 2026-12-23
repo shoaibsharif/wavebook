@@ -20,14 +20,24 @@ export default {
   async fetch(request: Request, env: Env) {
     const url = new URL(request.url)
     const api = url.pathname.startsWith('/api/') || url.pathname.startsWith('/.well-known/')
-    if (
-      api &&
-      (url.origin !== env.WAVEBOOK_ORIGIN || !env.BETTER_AUTH_SECRET || env.BETTER_AUTH_SECRET.length < 32)
-    ) {
+    if (api && url.origin !== env.WAVEBOOK_ORIGIN) {
       return Response.json(
-        { error: 'Set WAVEBOOK_ORIGIN to the exact application origin and configure the auth secret.' },
+        { error: 'Open WaveBook at the address configured in WAVEBOOK_ORIGIN, including the port.' },
         { status: 503 },
       )
+    }
+    if (api && (!env.BETTER_AUTH_SECRET || env.BETTER_AUTH_SECRET.length < 32)) {
+      return Response.json({ error: 'Set BETTER_AUTH_SECRET to at least 32 characters.' }, { status: 503 })
+    }
+    // Canonicalize local page visits before the app requests a session. API requests stay origin-bound.
+    if (!api && request.method === 'GET' && url.hostname === 'localhost') {
+      url.hostname = '127.0.0.1'
+      if (url.origin === env.WAVEBOOK_ORIGIN) {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: url.href, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' },
+        })
+      }
     }
     const response = api
       ? await workerExports.WorkspaceObject.getByName(env.WORKSPACE_ID).fetch(request)

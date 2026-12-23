@@ -1,7 +1,9 @@
-import { createRootRoute, HeadContent, Outlet, Scripts } from '@tanstack/react-router'
+import { Button } from '@ui-sdk/react/button'
+import { createRootRoute, HeadContent, Link, Scripts } from '@tanstack/react-router'
 import '@fontsource-variable/dm-sans'
 import '@fontsource-variable/source-serif-4'
 import '../ui/app.css'
+import { Brand } from '../ui/shared'
 export const Route = createRootRoute({
   head: () => ({
     meta: [
@@ -12,13 +14,33 @@ export const Route = createRootRoute({
     ],
     links: [{ rel: 'icon', href: '/wave.svg' }],
   }),
-  component: () => (
+  notFoundComponent: () => (
+    <main className="auth">
+      <Brand />
+      <h1>Page not found</h1>
+      <Link className="text-link" to="/time-tracking">
+        Go to time tracking
+      </Link>
+    </main>
+  ),
+  errorComponent: ({ error }) => (
+    <main className="auth">
+      <Brand />
+      <p className="warning" role="alert">
+        {error instanceof Error ? error.message : 'Unable to open this page.'}
+      </p>
+      <Button className="btn" onClick={() => location.reload()}>
+        Try again
+      </Button>
+    </main>
+  ),
+  shellComponent: ({ children }) => (
     <html lang="en">
       <head>
         <HeadContent />
       </head>
       <body>
-        <Outlet />
+        {children}
         <Scripts />
       </body>
     </html>

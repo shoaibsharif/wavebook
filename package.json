@@ -20,7 +20,6 @@
     "format:check": "oxfmt --check"
   },
   "dependencies": {
-    "@base-ui/react": "1.10.0",
     "@better-auth/core": "1.7.30",
     "@better-auth/mcp": "1.7.30",
     "@better-auth/oauth-provider": "1.7.30",
@@ -30,6 +29,8 @@
     "@pdf-lib/fontkit": "1.1.1",
     "@tanstack/react-router": "1.172.0",
     "@tanstack/react-start": "1.170.2",
+    "@ui-sdk/core": "0.1.0-beta.26",
+    "@ui-sdk/react": "0.1.0-beta.26",
     "better-auth": "1.7.30",
     "drizzle-orm": "0.45.2",
     "lucide-react": "1.96.0",

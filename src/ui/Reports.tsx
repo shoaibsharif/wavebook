@@ -1,8 +1,12 @@
-import { useState } from 'react'
+import { Button } from '@ui-sdk/react/button'
+import { useEffect, useState } from 'react'
+import { Link, useNavigate } from '@tanstack/react-router'
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@ui-sdk/react/collapsible'
+import { useWorkspace } from './Workspace'
 import { ArrowLeft, Download, EyeOff, FileSpreadsheet, Link2, FilePlus2, Lock } from 'lucide-react'
 import { columnsFor, hours, monthLabel, narrow, project } from '../lib/report'
-import type { Workspace, Run, Publication, Report } from '../lib/types'
-import { CopyLink, useTask, saveFile } from './shared'
+import type { Publication, Report } from '../lib/types'
+import { CopyLink, useTask, saveFile, useConfirmation, Checkbox } from './shared'
 
 function link(value: string) {
   const label = value.replace(/^https:\/\/[^/]+\/[^/]+\/([^/]+)\/pull\/(\d+)$/, '$1 #$2')
@@ -53,12 +57,14 @@ export function ReportView({ report: r }: { report: Report }) {
                   <td key={j} className={r.columns[j].type === 'hours' ? 'right' : ''}>
                     {Array.isArray(cell) ? (
                       cell.length > 1 ? (
-                        <details>
-                          <summary>{cell.length} PRs</summary>
-                          {cell.map((s) => (
-                            <div key={s}>{link(s)}</div>
-                          ))}
-                        </details>
+                        <Collapsible>
+                          <CollapsibleTrigger className="text-link">{cell.length} PRs</CollapsibleTrigger>
+                          <CollapsiblePanel>
+                            {cell.map((s) => (
+                              <div key={s}>{link(s)}</div>
+                            ))}
+                          </CollapsiblePanel>
+                        </Collapsible>
                       ) : cell.length ? (
                         link(cell[0])
                       ) : (
@@ -92,14 +98,14 @@ function Downloads({ report }: { report: Report | null }) {
   return (
     <>
       {error}
-      <button className="btn" disabled={busy || !report?.rows.length} onClick={() => download(false)}>
+      <Button className="btn" disabled={busy || !report?.rows.length} onClick={() => download(false)}>
         <FileSpreadsheet />
         Export CSV
-      </button>
-      <button className="btn primary" disabled={busy || !report?.rows.length} onClick={() => download(true)}>
+      </Button>
+      <Button className="btn primary" disabled={busy || !report?.rows.length} onClick={() => download(true)}>
         <Download />
         Download PDF
-      </button>
+      </Button>
     </>
   )
 }
@@ -117,31 +123,17 @@ export function PublicPage({ report }: { report: Report }) {
   )
 }
 type ShareProps = {
-  state: Workspace
-  run: Run
   clientId: string
   month: string
   publication?: Publication
-  back: () => void
-  onInvoice: (p: Publication) => void
-  onSaved: (id: string) => void
-  links: Record<string, string>
-  remember: (id: string, token?: string) => void
 }
-export function Share({
-  state,
-  run,
-  clientId,
-  month,
-  publication: p,
-  back,
-  onInvoice,
-  onSaved,
-  links,
-  remember,
-}: ShareProps) {
+export function Share({ clientId, month, publication: p }: ShareProps) {
+  const { state, run, openInvoice, links, remember, rememberPeriod } = useWorkspace()
+  useEffect(() => rememberPeriod({ clientId, month }), [clientId, month, rememberPeriod])
+  const [ask, confirmation] = useConfirmation()
+  const navigate = useNavigate()
   const cols = p ? p.report.columns : columnsFor(state)
-  const [selection, set] = useState(p ? cols.map((c) => c.id) : ['description', 'prs', 'minutes'])
+  const [selection, set] = useState(p ? cols.map((c) => c.id) : ['description', 'minutes', 'date'])
   const { busy, error, act } = useTask()
   const ids = cols.filter((c) => selection.includes(c.id)).map((c) => c.id)
   const report =
@@ -150,12 +142,20 @@ export function Share({
     act(async () => {
       const result = await run({ op, clientId, month, columnIds: ids, expectedRevision: state.revision })
       if (result.token) remember(result.id, result.token)
-      onSaved(result.id)
+      await navigate({ to: '/reports/$reportId', params: { reportId: result.id }, replace: true })
     })
   const share = () => {
     if (!p) return save('publish')
     return act(async () => {
-      if (p.active && !confirm('Replace this link? The old link will stop working.')) return
+      if (
+        p.active &&
+        !(await ask({
+          title: 'Replace this link?',
+          description: 'The old link will stop working.',
+          action: 'Replace link',
+        }))
+      )
+        return
       const result = await run({ op: 'link', id: p.id })
       remember(result.id, result.token)
     })
@@ -163,32 +163,40 @@ export function Share({
   const current = p && p.active && links[p.id]
   return (
     <>
-      <button className="text-link row" onClick={back}>
-        <ArrowLeft size={17} />
-        Back to {p ? 'reports' : 'time tracking'}
-      </button>
+      {confirmation}
+      {p ? (
+        <Link className="text-link row" to="/reports">
+          <ArrowLeft size={17} />
+          Back to reports
+        </Link>
+      ) : (
+        <Link className="text-link row" to="/time-tracking" search={{ clientId, month }}>
+          <ArrowLeft size={17} />
+          Back to time tracking
+        </Link>
+      )}
       <div className="page-head">
         <h1>{p ? 'Work log · v' + p.report.version : 'Share & export'}</h1>
         <div className="row wrap">
           {!p && (
-            <button
+            <Button
               className="btn"
               onClick={() => save('saveVersion')}
               disabled={busy || !report?.rows.length}
             >
               <Lock />
               Save version
-            </button>
+            </Button>
           )}
           {(!p || !current) && (
-            <button
+            <Button
               className="btn"
               onClick={share}
               disabled={busy || !report?.rows.length || (!!p && ids.length !== cols.length)}
             >
               <Link2 />
               {p ? (p.active ? 'Replace link' : 'New link') : 'Publish link'}
-            </button>
+            </Button>
           )}
           <Downloads report={report} />
         </div>
@@ -210,11 +218,17 @@ export function Share({
             </div>
             <div className="row wrap">
               {p.active && (
-                <button
+                <Button
                   className="btn danger"
                   disabled={busy}
-                  onClick={() => {
-                    if (confirm('Stop sharing this report?'))
+                  onClick={async () => {
+                    if (
+                      await ask({
+                        title: 'Stop sharing this report?',
+                        description: 'The link will stop working. Your saved work log stays private.',
+                        action: 'Revoke link',
+                      })
+                    )
                       act(async () => {
                         await run({ op: 'revoke', id: p.id })
                         remember(p.id)
@@ -222,12 +236,12 @@ export function Share({
                   }}
                 >
                   Revoke link
-                </button>
+                </Button>
               )}
-              <button className="btn" onClick={() => onInvoice(p)}>
+              <Button className="btn" onClick={() => openInvoice(p)}>
                 <FilePlus2 />
                 {state.invoices.some((i) => i.publicationId === p.id) ? 'View invoice' : 'Create invoice'}
-              </button>
+              </Button>
             </div>
           </div>
           {current ? (
@@ -255,10 +269,9 @@ export function Share({
           <hr />
           {cols.map((c) => (
             <label className="choice" key={c.id}>
-              <input
-                type="checkbox"
+              <Checkbox
                 checked={ids.includes(c.id)}
-                onChange={(e) => set(e.target.checked ? [...ids, c.id] : ids.filter((id) => id !== c.id))}
+                onChange={(selected) => set(selected ? [...ids, c.id] : ids.filter((id) => id !== c.id))}
               />
               {c.label}
             </label>

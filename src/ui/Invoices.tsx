@@ -1,8 +1,11 @@
+import { Button } from '@ui-sdk/react/button'
+import { Input } from '@ui-sdk/react/input'
+import { Textarea } from '@ui-sdk/react/textarea'
 import { useState } from 'react'
 import { Download } from 'lucide-react'
 import type { Client, Invoice, Publication, Run } from '../lib/types'
 import { hours, monthLabel, money, invoiceTotal } from '../lib/report'
-import { Modal, api, saveFile, useTask } from './shared'
+import { Modal, api, saveFile, useTask, useConfirmation, Checkbox } from './shared'
 type Props = {
   publication: Publication
   client: Client
@@ -13,6 +16,7 @@ type Props = {
   owner: string
 }
 export function InvoiceDialog({ publication: p, client, invoice, run, close, link, owner }: Props) {
+  const [ask, confirmation] = useConfirmation()
   const { busy, error, act } = useTask()
   const [rate, setRate] = useState(String(client.rateCents / 100)),
     [show, setShow] = useState(p.report.minutes !== undefined)
@@ -48,6 +52,7 @@ export function InvoiceDialog({ publication: p, client, invoice, run, close, lin
   }
   return (
     <Modal title={invoice?.number ?? (invoice ? 'Draft invoice' : 'Create invoice')} onClose={close}>
+      {confirmation}
       <p className="small">
         {p.report.client} · {title}
       </p>
@@ -72,17 +77,17 @@ export function InvoiceDialog({ publication: p, client, invoice, run, close, lin
         >
           {p.changed && (
             <label className="choice warning">
-              <input type="checkbox" required name="accept" />
+              <Checkbox required name="accept" />
               The tracker has changed. Bill the saved {hours(p.billingMinutes)} hours from this version.
             </label>
           )}
           <label>
             Bill from
-            <textarea className="field" name="business" required defaultValue={owner} />
+            <Textarea className="field" name="business" required defaultValue={owner} />
           </label>
           <label>
             Hourly rate ({client.currency})
-            <input
+            <Input
               className="field"
               type="number"
               min="0.01"
@@ -93,12 +98,12 @@ export function InvoiceDialog({ publication: p, client, invoice, run, close, lin
             />
           </label>
           <label className="choice">
-            <input type="checkbox" checked={show} onChange={(e) => setShow(e.target.checked)} />
+            <Checkbox checked={show} onChange={setShow} />
             Show hours and rate on the invoice
           </label>
           <label>
             Payment terms or notes
-            <textarea className="field" name="details" />
+            <Textarea className="field" name="details" />
           </label>
           <div className="summary-box">
             <span>
@@ -112,9 +117,9 @@ export function InvoiceDialog({ publication: p, client, invoice, run, close, lin
             </h2>
           </div>
           {error}
-          <button className="btn primary" disabled={busy}>
+          <Button type="submit" className="btn primary" disabled={busy}>
             Create draft
-          </button>
+          </Button>
         </form>
       ) : (
         <div className="stack">
@@ -131,12 +136,12 @@ export function InvoiceDialog({ publication: p, client, invoice, run, close, lin
           </div>
           {p.active && (
             <label className="choice">
-              <input type="checkbox" checked={include} onChange={(e) => setInclude(e.target.checked)} />
+              <Checkbox checked={include} onChange={setInclude} />
               Include the active work log link
             </label>
           )}
           {include && (
-            <input
+            <Input
               aria-label="Work log link"
               className="field"
               placeholder="Paste the link from this version"
@@ -145,21 +150,27 @@ export function InvoiceDialog({ publication: p, client, invoice, run, close, lin
             />
           )}
           <label className="choice">
-            <input type="checkbox" checked={attach} onChange={(e) => setAttach(e.target.checked)} />
+            <Checkbox checked={attach} onChange={setAttach} />
             Append this work log to the PDF
           </label>
           {error}
-          <button className="btn" disabled={busy} onClick={() => act(() => download(invoice))}>
+          <Button className="btn" disabled={busy} onClick={() => act(() => download(invoice))}>
             <Download />
             {issued ? 'Download PDF' : 'Preview draft PDF'}
-          </button>
+          </Button>
           {!issued && (
             <div className="row between">
-              <button
+              <Button
                 className="btn danger"
                 disabled={busy}
-                onClick={() => {
-                  if (confirm('Discard this draft and release its work entries?'))
+                onClick={async () => {
+                  if (
+                    await ask({
+                      title: 'Discard this draft?',
+                      description: 'Its work entries will be available for another invoice.',
+                      action: 'Discard draft',
+                    })
+                  )
                     act(async () => {
                       await run({ op: 'discard', id: invoice.id })
                       close()
@@ -167,17 +178,23 @@ export function InvoiceDialog({ publication: p, client, invoice, run, close, lin
                 }}
               >
                 Discard draft
-              </button>
-              <button
+              </Button>
+              <Button
                 className="btn primary"
                 disabled={busy}
-                onClick={() => {
-                  if (confirm('Issue and lock this invoice? No email will be sent.'))
+                onClick={async () => {
+                  if (
+                    await ask({
+                      title: 'Issue this invoice?',
+                      description: 'Issuing locks the invoice. WaveBook will not send an email.',
+                      action: 'Issue invoice',
+                    })
+                  )
                     act(() => run({ op: 'issue', id: invoice.id }))
                 }}
               >
                 Issue invoice
-              </button>
+              </Button>
             </div>
           )}
         </div>

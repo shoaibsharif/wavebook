@@ -21,9 +21,9 @@ export function monthLabel(month: string) {
 export function columnsFor(state: Workspace): Report['columns'] {
   return [
     { id: 'description', label: 'Work item', type: 'text' },
-    { id: 'prs', label: 'Pull requests', type: 'prs' },
     { id: 'minutes', label: 'Hours', type: 'hours' },
     { id: 'date', label: 'Date', type: 'text' },
+    { id: 'prs', label: 'Pull requests', type: 'prs' },
     { id: 'project', label: 'Project', type: 'text' },
     ...state.columns.filter((c) => !c.archived).map(({ id, label, type }) => ({ id, label, type })),
   ]

@@ -8,6 +8,14 @@ A live work log changes throughout the month. A client report needs to stay the 
 
 Owner setup requires a separate setup key. After the first owner exists, the setup endpoint rejects a second account. The browser uses a session cookie. MCP clients use OAuth with PKCE, explicit consent, and a token for the MCP resource. The server checks the saved grant on each MCP request.
 
+## Navigation and access
+
+TanStack Start builds the [file routes](../src/routes). The [workspace layout](../src/routes/_workspace.tsx) checks the session before loading private data in the browser. It stays mounted across `/clients`, `/time-tracking`, `/reports`, `/invoices`, and `/settings`. The Durable Object checks access on every private API request.
+
+Time tracking and `/reports/new` use the `clientId` and `month` search parameters. A saved version has a stable owner URL at `/reports/$reportId`. Only a published link at `/s/$token` opens a report without signing in. That route fetches the selected report alone and checks its availability when the browser tab becomes visible. The OAuth flow uses a separate `/connect` route.
+
+[UI SDK](https://ui-sdk.dev/docs/react) provides the form controls, dialogs, menus, and popovers. TanStack Router links handle navigation. Existing bookmarks such as `/#invoices` redirect to their page paths.
+
 ## Two ways to write the same entry
 
 The browser sends commands to `/api/run`. The [MCP tools](../src/server/mcp.ts) translate tool arguments into the same work commands. A work entry has a client, date, description, and an integer duration in minutes. PR links and custom field values refer to the entry by ID.

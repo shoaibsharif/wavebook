@@ -1,5 +1,7 @@
+import { Button } from '@ui-sdk/react/button'
+import { Link } from '@tanstack/react-router'
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
-import { Menu } from '@base-ui/react/menu'
+import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@ui-sdk/react/menu'
 import {
   ArrowDown,
   ArrowUp,
@@ -8,6 +10,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  EyeOff,
   FolderGit2,
   MoreHorizontal,
   Pencil,
@@ -32,6 +35,8 @@ import {
 } from './tracker/util'
 import './tracker.css'
 
+const PR_COLUMN = 'wavebook.tracker.pullRequests'
+
 type Props = {
   state: Workspace
   run: Run
@@ -40,34 +45,28 @@ type Props = {
   month: string
   setMonth: (m: string) => void
   onAddClient: () => void
-  onShare: () => void
   today: string
 }
 
-export function Tracker({
-  state,
-  run,
-  clientId,
-  setClientId,
-  month,
-  setMonth,
-  onAddClient,
-  onShare,
-  today,
-}: Props) {
+export function Tracker({ state, run, clientId, setClientId, month, setMonth, onAddClient, today }: Props) {
   const [error, setError] = useState<string | null>(null)
   const [sort, setSort] = useState<'desc' | 'asc'>('desc')
   const [open, setOpen] = useState<Set<string>>(new Set())
   const [editing, setEditing] = useState<Entry | null>(null)
   const [deleting, setDeleting] = useState<Entry | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [showPrs, setShowPrs] = useState(() => {
+    try {
+      return localStorage.getItem(PR_COLUMN) === 'true'
+    } catch {
+      return false
+    }
+  })
+  const addColumnRef = useRef<HTMLButtonElement>(null)
   const descRef = useRef<HTMLInputElement>(null)
 
   const clients = state.clients
   const client = clients.find((c) => c.id === clientId)
-  useEffect(() => {
-    if (!client && clients.length) setClientId(clients[0].id)
-  }, [client, clients, setClientId])
 
   const entries = useMemo(
     () => state.entries.filter((e) => e.clientId === client?.id && e.date.startsWith(month)),
@@ -84,7 +83,7 @@ export function Tracker({
   const columns = state.columns.filter((c) => !c.archived)
   const archived = state.columns.filter((c) => c.archived)
   const totalMinutes = entries.reduce((s, e) => s + e.minutes, 0)
-  const prCount = new Set(entries.flatMap((e) => e.prs)).size
+  const prCount = showPrs ? new Set(entries.flatMap((e) => e.prs)).size : 0
 
   async function act(fn: () => Promise<unknown>, done?: string) {
     setError(null)
@@ -151,7 +150,15 @@ export function Tracker({
       return n
     })
 
-  const colCount = 4 + columns.length
+  function togglePrs() {
+    setShowPrs(!showPrs)
+    try {
+      localStorage.setItem(PR_COLUMN, String(!showPrs))
+    } catch {
+      // Keep the setting for this view if browser storage is unavailable.
+    }
+  }
+  const colCount = 4 + Number(showPrs) + columns.length
 
   return (
     <div className="wbt">
@@ -164,27 +171,27 @@ export function Tracker({
             </div>
           )}
         </div>
-        <button
-          type="button"
+        <Link
           className="wbt-btn wbt-btn-outline wbt-share"
-          onClick={onShare}
+          to="/reports/new"
+          search={{ clientId, month }}
           disabled={!client}
         >
           <Share2 size={18} aria-hidden /> Share &amp; export
-        </button>
+        </Link>
       </div>
 
       {error && (
         <div className="wbt-error" role="alert">
           <span>{error}</span>
-          <button
+          <Button
             type="button"
             className="wbt-icon-btn"
             aria-label="Dismiss error"
             onClick={() => setError(null)}
           >
             <X size={16} aria-hidden />
-          </button>
+          </Button>
         </div>
       )}
 
@@ -195,16 +202,16 @@ export function Tracker({
             Start your first work log
           </h2>
           <p className="wbt-empty-text">
-            Add a client to log hours here or through MCP. You can include pull requests and custom columns in
-            the monthly report.
+            Add a client to log hours here or through MCP and share a monthly report.
           </p>
-          <button type="button" className="wbt-btn wbt-btn-primary" onClick={onAddClient}>
+          <Button type="button" className="wbt-btn wbt-btn-primary" onClick={onAddClient}>
             <UserPlus size={18} aria-hidden /> Add your first client
-          </button>
+          </Button>
         </section>
       ) : (
         <>
           <LogForm
+            showPrs={showPrs}
             clients={clients}
             clientId={client?.id ?? ''}
             setClientId={setClientId}
@@ -222,27 +229,27 @@ export function Tracker({
                     {monthLabel(month)}
                   </h2>
                   <div className="wbt-month-nav">
-                    <button
+                    <Button
                       type="button"
                       className="wbt-round"
                       aria-label="Previous month"
                       onClick={() => setMonth(shiftMonth(month, -1))}
                     >
                       <ChevronLeft size={17} aria-hidden />
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
                       className="wbt-round"
                       aria-label="Next month"
                       onClick={() => setMonth(shiftMonth(month, 1))}
                     >
                       <ChevronRight size={17} aria-hidden />
-                    </button>
+                    </Button>
                   </div>
                 </div>
                 <div className="wbt-hero-meta">
-                  <Menu.Root>
-                    <Menu.Trigger
+                  <Menu>
+                    <MenuTrigger
                       className="wbt-client-pill"
                       aria-label={`Client: ${client?.name ?? 'none'}. Change client`}
                     >
@@ -253,33 +260,29 @@ export function Tracker({
                       />
                       <span className="wbt-client-name">{client?.name}</span>
                       <ChevronDown size={16} aria-hidden />
-                    </Menu.Trigger>
-                    <Menu.Portal>
-                      <Menu.Positioner sideOffset={6} align="start" className="wbt-positioner">
-                        <Menu.Popup className="wbt-menu">
-                          {clients.map((c) => (
-                            <Menu.Item key={c.id} className="wbt-menu-item" onClick={() => setClientId(c.id)}>
-                              <span
-                                className="wbt-dot"
-                                style={{ background: clientColor(c.id) }}
-                                aria-hidden
-                              />
-                              <span className="wbt-grow">{c.name}</span>
-                              {c.id === client?.id && <Check size={15} aria-label="Selected" />}
-                            </Menu.Item>
-                          ))}
-                          <Menu.Separator className="wbt-menu-sep" />
-                          <Menu.Item className="wbt-menu-item wbt-menu-accent" onClick={onAddClient}>
-                            <Plus size={15} aria-hidden /> New client
-                          </Menu.Item>
-                        </Menu.Popup>
-                      </Menu.Positioner>
-                    </Menu.Portal>
-                  </Menu.Root>
+                    </MenuTrigger>
+                    <MenuContent sideOffset={6} align="start" className="wbt-menu">
+                      {clients.map((c) => (
+                        <MenuItem key={c.id} className="wbt-menu-item" onSelect={() => setClientId(c.id)}>
+                          <span className="wbt-dot" style={{ background: clientColor(c.id) }} aria-hidden />
+                          <span className="wbt-grow">{c.name}</span>
+                          {c.id === client?.id && <Check size={15} aria-label="Selected" />}
+                        </MenuItem>
+                      ))}
+                      <MenuSeparator className="wbt-menu-sep" />
+                      <MenuItem className="wbt-menu-item wbt-menu-accent" onSelect={onAddClient}>
+                        <Plus size={15} aria-hidden /> New client
+                      </MenuItem>
+                    </MenuContent>
+                  </Menu>
                   <span className="wbt-stats">
                     {entries.length} work {entries.length === 1 ? 'item' : 'items'}
-                    <span aria-hidden> · </span>
-                    {prCount} pull {prCount === 1 ? 'request' : 'requests'}
+                    {showPrs && (
+                      <>
+                        <span aria-hidden> · </span>
+                        {prCount} pull {prCount === 1 ? 'request' : 'requests'}
+                      </>
+                    )}
                   </span>
                 </div>
               </div>
@@ -301,9 +304,48 @@ export function Tracker({
                     <th scope="col" className="wbt-th-item">
                       Work item
                     </th>
-                    <th scope="col" className="wbt-th-prs">
-                      Pull requests
+                    <th
+                      scope="col"
+                      className="wbt-th-hours"
+                      aria-sort={sort === 'desc' ? 'descending' : 'ascending'}
+                    >
+                      <Button
+                        type="button"
+                        className="wbt-sort"
+                        onClick={() => setSort((s) => (s === 'desc' ? 'asc' : 'desc'))}
+                      >
+                        {sort === 'desc' ? (
+                          <ArrowDown size={14} aria-hidden />
+                        ) : (
+                          <ArrowUp size={14} aria-hidden />
+                        )}
+                        Hours
+                        <span className="wbt-sr">, sort {sort === 'desc' ? 'ascending' : 'descending'}</span>
+                      </Button>
                     </th>
+                    <th scope="col" className="wbt-th-date">
+                      Date
+                    </th>
+                    {showPrs && (
+                      <th scope="col" className="wbt-th-prs">
+                        <Menu>
+                          <MenuTrigger className="wbt-col-btn">
+                            Pull requests <ChevronDown className="wbt-col-icon" size={15} aria-hidden />
+                          </MenuTrigger>
+                          <MenuContent sideOffset={4} align="start" className="wbt-menu">
+                            <MenuItem
+                              className="wbt-menu-item"
+                              onSelect={() => {
+                                togglePrs()
+                                addColumnRef.current?.focus()
+                              }}
+                            >
+                              <EyeOff size={15} aria-hidden /> Hide pull requests
+                            </MenuItem>
+                          </MenuContent>
+                        </Menu>
+                      </th>
+                    )}
                     {columns.map((c, i) => (
                       <th scope="col" key={c.id} className="wbt-th-custom">
                         <ColumnHeader
@@ -316,28 +358,12 @@ export function Tracker({
                         />
                       </th>
                     ))}
-                    <th
-                      scope="col"
-                      className="wbt-th-hours"
-                      aria-sort={sort === 'desc' ? 'descending' : 'ascending'}
-                    >
-                      <button
-                        type="button"
-                        className="wbt-sort"
-                        onClick={() => setSort((s) => (s === 'desc' ? 'asc' : 'desc'))}
-                      >
-                        {sort === 'desc' ? (
-                          <ArrowDown size={14} aria-hidden />
-                        ) : (
-                          <ArrowUp size={14} aria-hidden />
-                        )}
-                        Hours
-                        <span className="wbt-sr">, sort {sort === 'desc' ? 'ascending' : 'descending'}</span>
-                      </button>
-                    </th>
                     <th scope="col" className="wbt-th-actions">
                       <span className="wbt-th-divider" aria-hidden />
                       <AddColumn
+                        ref={addColumnRef}
+                        showPrs={showPrs}
+                        onTogglePrs={togglePrs}
                         archived={archived}
                         onAdd={(label, type) =>
                           act(() => run({ op: 'addColumn', label, type }), `Added ${label} column`)
@@ -355,14 +381,14 @@ export function Tracker({
                           <p className="wbt-empty-head">
                             No work logged for {client?.name} in {monthLabel(month)}
                           </p>
-                          <p>Add your first entry with a description, hours and any pull request links.</p>
-                          <button
+                          <p>Describe the work, pick a date and enter your hours.</p>
+                          <Button
                             type="button"
                             className="wbt-btn wbt-btn-soft"
                             onClick={() => descRef.current?.focus()}
                           >
                             <Plus size={17} aria-hidden /> Log first entry
-                          </button>
+                          </Button>
                         </div>
                       </td>
                     </tr>
@@ -377,14 +403,20 @@ export function Tracker({
                             <span className="wbt-item">{entry.description}</span>
                             {entry.project && <span className="wbt-project">{entry.project}</span>}
                           </td>
-                          <td className="wbt-td-prs">
-                            <Prs
-                              entry={entry}
-                              open={isOpen}
-                              controls={detailId}
-                              onToggle={() => toggle(entry.id)}
-                            />
+                          <td className="wbt-td-hours">{hours(entry.minutes)}</td>
+                          <td className="wbt-td-date">
+                            <time dateTime={entry.date}>{shortDate(entry.date)}</time>
                           </td>
+                          {showPrs && (
+                            <td className="wbt-td-prs">
+                              <Prs
+                                entry={entry}
+                                open={isOpen}
+                                controls={detailId}
+                                onToggle={() => toggle(entry.id)}
+                              />
+                            </td>
+                          )}
                           {columns.map((c) => (
                             <td key={c.id} className="wbt-td-custom" data-name={c.label}>
                               <FieldCell
@@ -395,47 +427,42 @@ export function Tracker({
                               />
                             </td>
                           ))}
-                          <td className="wbt-td-hours">{hours(entry.minutes)}</td>
                           <td className="wbt-td-actions">
-                            <Menu.Root>
-                              <Menu.Trigger
+                            <Menu>
+                              <MenuTrigger
                                 className="wbt-icon-btn wbt-more"
                                 aria-label={`Actions for ${entry.description}`}
                               >
                                 <MoreHorizontal size={18} aria-hidden />
-                              </Menu.Trigger>
-                              <Menu.Portal>
-                                <Menu.Positioner sideOffset={4} align="end" className="wbt-positioner">
-                                  <Menu.Popup className="wbt-menu">
-                                    <Menu.Item className="wbt-menu-item" onClick={() => setEditing(entry)}>
-                                      <Pencil size={15} aria-hidden /> Edit entry
-                                    </Menu.Item>
+                              </MenuTrigger>
+                              <MenuContent sideOffset={4} align="end" className="wbt-menu">
+                                <MenuItem className="wbt-menu-item" onSelect={() => setEditing(entry)}>
+                                  <Pencil size={15} aria-hidden /> Edit entry
+                                </MenuItem>
 
-                                    <Menu.Item className="wbt-menu-item" onClick={() => toggle(entry.id)}>
-                                      {isOpen ? (
-                                        <ChevronUp size={15} aria-hidden />
-                                      ) : (
-                                        <ChevronDown size={15} aria-hidden />
-                                      )}
-                                      {isOpen ? 'Hide details' : 'Show details'}
-                                    </Menu.Item>
-                                    <Menu.Separator className="wbt-menu-sep" />
-                                    <Menu.Item
-                                      className="wbt-menu-item wbt-menu-danger"
-                                      onClick={() => setDeleting(entry)}
-                                    >
-                                      <Trash2 size={15} aria-hidden /> Delete
-                                    </Menu.Item>
-                                  </Menu.Popup>
-                                </Menu.Positioner>
-                              </Menu.Portal>
-                            </Menu.Root>
+                                <MenuItem className="wbt-menu-item" onSelect={() => toggle(entry.id)}>
+                                  {isOpen ? (
+                                    <ChevronUp size={15} aria-hidden />
+                                  ) : (
+                                    <ChevronDown size={15} aria-hidden />
+                                  )}
+                                  {isOpen ? 'Hide details' : 'Show details'}
+                                </MenuItem>
+                                <MenuSeparator className="wbt-menu-sep" />
+                                <MenuItem
+                                  className="wbt-menu-item wbt-menu-danger"
+                                  onSelect={() => setDeleting(entry)}
+                                >
+                                  <Trash2 size={15} aria-hidden /> Delete
+                                </MenuItem>
+                              </MenuContent>
+                            </Menu>
                           </td>
                         </tr>
                         {isOpen && (
                           <tr className="wbt-detail-row" id={detailId}>
                             <td colSpan={colCount}>
-                              <Detail entry={entry} onEdit={setEditing} />
+                              <Detail showPrs={showPrs} entry={entry} onEdit={setEditing} />
                             </td>
                           </tr>
                         )}
@@ -451,7 +478,9 @@ export function Tracker({
 
       {editing && (
         <EntryDialog
+          showPrs={showPrs}
           entry={editing}
+          today={today}
           client={client}
           onClose={() => setEditing(null)}
           onSave={update}
@@ -486,7 +515,7 @@ function Prs({
     )
   if (entry.prs.length > 3)
     return (
-      <button
+      <Button
         type="button"
         className="wbt-pr-toggle"
         aria-expanded={open}
@@ -495,7 +524,7 @@ function Prs({
       >
         {entry.prs.length} PRs{' '}
         {open ? <ChevronUp size={15} aria-hidden /> : <ChevronDown size={15} aria-hidden />}
-      </button>
+      </Button>
     )
   return (
     <span className="wbt-pr-inline">
@@ -516,7 +545,7 @@ function Prs({
   )
 }
 
-function Detail({ entry, onEdit }: { entry: Entry; onEdit: (e: Entry) => void }) {
+function Detail({ showPrs, entry, onEdit }: { showPrs: boolean; entry: Entry; onEdit: (e: Entry) => void }) {
   return (
     <div className="wbt-detail">
       <div className="wbt-detail-entries">
@@ -529,49 +558,51 @@ function Detail({ entry, onEdit }: { entry: Entry; onEdit: (e: Entry) => void })
               {entry.project && <span className="wbt-project">{entry.project}</span>}
             </span>
             <span className="wbt-entry-hours">{hours(entry.minutes)} h</span>
-            <button
+            <Button
               type="button"
               className="wbt-icon-btn"
               aria-label={`Edit entry from ${shortDate(entry.date)}`}
               onClick={() => onEdit(entry)}
             >
               <Pencil size={15} aria-hidden />
-            </button>
+            </Button>
           </li>
         </ul>
       </div>
-      <div className="wbt-detail-prs">
-        <p className="wbt-detail-title">
-          {entry.prs.length} pull {entry.prs.length === 1 ? 'request' : 'requests'}
-        </p>
-        {entry.prs.length === 0 ? (
-          <p className="wbt-muted">No pull requests linked yet. Edit an entry to add some.</p>
-        ) : (
-          <dl className="wbt-repos">
-            {byRepo(entry.prs).map(([repo, list]) => (
-              <div key={repo} className="wbt-repo">
-                <dt>
-                  <FolderGit2 size={15} aria-hidden /> {repo}
-                </dt>
-                <dd>
-                  {list.map((p) => (
-                    <a
-                      key={p.url}
-                      className="wbt-pr-link"
-                      href={p.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      aria-label={`${repo} ${p.label}`}
-                    >
-                      {p.label}
-                    </a>
-                  ))}
-                </dd>
-              </div>
-            ))}
-          </dl>
-        )}
-      </div>
+      {showPrs && (
+        <div className="wbt-detail-prs">
+          <p className="wbt-detail-title">
+            {entry.prs.length} pull {entry.prs.length === 1 ? 'request' : 'requests'}
+          </p>
+          {entry.prs.length === 0 ? (
+            <p className="wbt-muted">No pull requests linked yet. Edit an entry to add some.</p>
+          ) : (
+            <dl className="wbt-repos">
+              {byRepo(entry.prs).map(([repo, list]) => (
+                <div key={repo} className="wbt-repo">
+                  <dt>
+                    <FolderGit2 size={15} aria-hidden /> {repo}
+                  </dt>
+                  <dd>
+                    {list.map((p) => (
+                      <a
+                        key={p.url}
+                        className="wbt-pr-link"
+                        href={p.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        aria-label={`${repo} ${p.label}`}
+                      >
+                        {p.label}
+                      </a>
+                    ))}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          )}
+        </div>
+      )}
     </div>
   )
 }

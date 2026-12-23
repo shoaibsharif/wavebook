@@ -1,6 +1,9 @@
+import { Button } from '@ui-sdk/react/button'
+import { Input } from '@ui-sdk/react/input'
+import { Textarea } from '@ui-sdk/react/textarea'
 import { useEffect, useState } from 'react'
 import type { Client, Run } from '../lib/types'
-import { api, Brand, Modal, CopyLink, useTask } from './shared'
+import { api, Brand, Checkbox, Modal, CopyLink, useTask, useConfirmation } from './shared'
 export type Status = { owner?: string; setup: boolean; today: string; timezone: string }
 type Redirect = { url?: string }
 export function Account({ status, connect }: { status: Status; connect: boolean }) {
@@ -37,8 +40,7 @@ export function Account({ status, connect }: { status: Status; connect: boolean 
             <div className="small wrap">{params.get('redirect_uri')}</div>
             {permissions.includes('work:write') && (
               <label className="choice">
-                <input type="checkbox" checked={write} onChange={(e) => setWrite(e.target.checked)} /> Allow
-                adding and editing work
+                <Checkbox checked={write} onChange={setWrite} /> Allow adding and editing work
               </label>
             )}
             {permissions.includes('offline_access') && (
@@ -46,12 +48,12 @@ export function Account({ status, connect }: { status: Status; connect: boolean 
             )}
             {error}
             <div className="row">
-              <button className="btn" disabled={busy} onClick={() => act(() => consent(false))}>
+              <Button className="btn" disabled={busy} onClick={() => act(() => consent(false))}>
                 Deny
-              </button>
-              <button className="btn primary" disabled={busy} onClick={() => act(() => consent(true))}>
+              </Button>
+              <Button className="btn primary" disabled={busy} onClick={() => act(() => consent(true))}>
                 Allow access
-              </button>
+              </Button>
             </div>
           </div>
         ) : (
@@ -77,22 +79,22 @@ export function Account({ status, connect }: { status: Status; connect: boolean 
               <>
                 <label>
                   Setup key
-                  <input type="password" name="key" required className="field" autoComplete="off" />
+                  <Input type="password" name="key" required className="field" autoComplete="off" />
                 </label>
                 <p className="small">Use WAVEBOOK_SETUP_KEY from your deployment or local .dev.vars file.</p>
                 <label>
                   Your name
-                  <input className="field" name="name" required autoComplete="name" />
+                  <Input className="field" name="name" required autoComplete="name" />
                 </label>
               </>
             )}
             <label>
               Email
-              <input className="field" type="email" name="email" autoComplete="username" required />
+              <Input className="field" type="email" name="email" autoComplete="username" required />
             </label>
             <label>
               Password
-              <input
+              <Input
                 className="field"
                 type="password"
                 name="password"
@@ -103,9 +105,9 @@ export function Account({ status, connect }: { status: Status; connect: boolean 
               />
             </label>
             {error}
-            <button className="btn primary" disabled={busy}>
+            <Button type="submit" className="btn primary" disabled={busy}>
               {setup ? 'Create owner account' : 'Sign in'}
-            </button>
+            </Button>
           </form>
         )}
       </section>
@@ -125,7 +127,7 @@ export function ClientEditor({
 }) {
   const { act, busy, error } = useTask()
   return (
-    <Modal title={client ? 'Edit client' : 'Add client'} onClose={close}>
+    <Modal initialFocus="input[name=name]" title={client ? 'Edit client' : 'Add client'} onClose={close}>
       <form
         className="stack"
         onSubmit={(e) => {
@@ -150,28 +152,28 @@ export function ClientEditor({
       >
         <label>
           Client name
-          <input autoFocus className="field" required name="name" defaultValue={client?.name} />
+          <Input className="field" required name="name" defaultValue={client?.name} />
         </label>
         <label>
           Projects, one per line
-          <textarea className="field" name="projects" rows={3} defaultValue={client?.projects.join('\n')} />
+          <Textarea className="field" name="projects" rows={3} defaultValue={client?.projects.join('\n')} />
         </label>
         <div className="row">
           <label>
             Hourly rate
-            <input
+            <Input
               className="field"
               name="rate"
               type="number"
               min="0"
               step="0.01"
               placeholder="Optional"
-              defaultValue={client && client.rateCents / 100}
+              defaultValue={client && String(client.rateCents / 100)}
             />
           </label>
           <label>
             Currency
-            <input
+            <Input
               className="field"
               name="currency"
               required
@@ -182,15 +184,16 @@ export function ClientEditor({
           </label>
         </div>
         {error}
-        <button disabled={busy} className="btn primary">
+        <Button type="submit" disabled={busy} className="btn primary">
           {client ? 'Save client' : 'Add client'}
-        </button>
+        </Button>
       </form>
     </Modal>
   )
 }
 type Connection = { id: string; name: string; scopes: string }
 export function Settings({ status }: { status: Status }) {
+  const [ask, confirmation] = useConfirmation()
   const [apps, setApps] = useState<Connection[]>([])
   const { act, error, busy } = useTask()
   const load = async () => setApps(await api<Connection[]>('connections'))
@@ -199,6 +202,7 @@ export function Settings({ status }: { status: Status }) {
   }, [act])
   return (
     <div className="stack">
+      {confirmation}
       <h1>Settings</h1>
       <section className="panel stack inset">
         <h2>Connected apps</h2>
@@ -211,7 +215,7 @@ export function Settings({ status }: { status: Status }) {
               <strong>{app.name || 'MCP client'}</strong>
               <p className="small">{app.scopes.includes('work:write') ? 'Read and write' : 'Read only'}</p>
             </div>
-            <button
+            <Button
               className="btn"
               disabled={busy}
               onClick={() =>
@@ -222,7 +226,7 @@ export function Settings({ status }: { status: Status }) {
               }
             >
               Disconnect
-            </button>
+            </Button>
           </div>
         ))}
       </section>
@@ -238,15 +242,23 @@ export function Settings({ status }: { status: Status }) {
           </a>
           <label className="btn">
             Restore backup
-            <input
+            <Input
               type="file"
               className="sr-only"
               accept=".json"
               disabled={busy}
-              onChange={(e) => {
+              onChange={async (e) => {
                 const file = e.target.files?.[0]
                 e.target.value = ''
-                if (file && confirm('Restore this backup into your empty workspace?'))
+                if (
+                  file &&
+                  (await ask({
+                    title: 'Restore this backup?',
+                    description:
+                      'WaveBook will import the file into your empty workspace. You will need to reconnect apps and create new links.',
+                    action: 'Restore backup',
+                  }))
+                )
                   act(async () => {
                     await api('restore', JSON.parse(await file.text()))
                     location.reload()
@@ -261,7 +273,7 @@ export function Settings({ status }: { status: Status }) {
         <p className="small">
           {status.owner} · {status.timezone}
         </p>
-        <button
+        <Button
           className="btn"
           onClick={() =>
             act(async () => {
@@ -271,7 +283,7 @@ export function Settings({ status }: { status: Status }) {
           }
         >
           Sign out
-        </button>
+        </Button>
       </div>
     </div>
   )

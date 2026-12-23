@@ -6,7 +6,7 @@ Follow this example with a test client. You will save a private report, export i
 
 1. In **Clients**, select **Add client**. On an empty tracker, choose **Add your first client**.
 2. Enter `Northstar` as the client, `100` as the hourly rate, and `USD` as the currency. Add `Storefront` under **Projects, one per line**. Save the client.
-3. Open **Time tracking**. Choose Northstar and check the date.
+3. Open **Time tracking**. Choose Northstar and check the date. For this example, open **Add column** and select **Show** next to **Pull requests**.
 4. Enter `Improve checkout on mobile` and `6.5` hours. Paste both links into **Pull requests**.
 
    ```text
@@ -15,6 +15,10 @@ Follow this example with a test client. You will save a private report, export i
 
 5. Select **Add project & note**. Choose Storefront. Put internal context in the private note.
 6. Select **Log hours**. The row shows two PRs and 6.5 hours. Add another task in the same month for 5 hours. The total should read 11.5.
+
+To log work from the keyboard, press Tab to move from **Description** to **Client**, **Date**, **Hours**, then **Log hours**. Use Enter to open the client list or calendar, the arrow keys to move, and Enter to select. Escape closes the picker. Press Enter in **Hours** to save and return to **Description**.
+
+**Pull requests** is an optional built-in column. Showing it adds a field between **Date** and **Hours**. Hide it from its header or **Add column**. WaveBook remembers the choice in this browser and keeps all saved links, including those logged through MCP.
 
 For the second task, you can also [connect an MCP assistant](mcp.md) and ask it to log 300 minutes. Use one entry method per task to avoid duplicates.
 
@@ -28,7 +32,7 @@ Custom columns belong to the workspace. A new report starts with custom columns 
 
 ## Choose what to send
 
-Open **Share & export**. Clear **Pull requests** and select **Ticket**. The preview keeps the ticket number and removes PR links. Clear **Hours** to remove both the hours column and its total.
+Open **Share & export**. New reports start with **Work item**, **Hours**, and **Date**. For this example, clear **Date** and select **Ticket**. Leave **Pull requests** unchecked to keep links and the PR count out of the report. Clear **Hours** to remove both the hours column and its total.
 
 | What you need                  | What to select                                            | What WaveBook keeps                  |
 | ------------------------------ | --------------------------------------------------------- | ------------------------------------ |

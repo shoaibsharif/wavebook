@@ -1,4 +1,7 @@
-.wbt {
+.wbt,
+.wbt-pop,
+.wbt-dialog,
+.wbt-menu {
   --wbt-ink: #15294c;
   --wbt-title: #001e65;
   --wbt-muted: #56647d;
@@ -13,6 +16,8 @@
   --wbt-head: #f7f9fc;
   --wbt-danger: #c42b2b;
   --wbt-ring: 0 0 0 3px rgb(11 73 244 / 0.22);
+}
+.wbt {
   color: var(--wbt-ink);
   padding-bottom: 64px;
   font-variant-numeric: tabular-nums;
@@ -123,7 +128,8 @@
 .wbt-btn:active:not(:disabled) {
   transform: scale(0.98);
 }
-.wbt-btn:disabled {
+.wbt-btn:disabled,
+.wbt-btn[aria-disabled='true'] {
   cursor: not-allowed;
   opacity: 0.55;
 }
@@ -236,9 +242,10 @@
 }
 .wbt-log-card {
   display: grid;
-  grid-template-columns:
-    minmax(180px, 2.35fr) minmax(110px, 1fr) minmax(120px, 1.1fr) minmax(150px, 1.65fr)
-    minmax(76px, 0.62fr) auto;
+  grid-template-columns: minmax(200px, 2.6fr) minmax(130px, 1.25fr) minmax(125px, 1fr) minmax(
+      90px,
+      0.7fr
+    ) auto;
   align-items: center;
   background: var(--wbt-card);
   border: 1px solid var(--wbt-line);
@@ -247,6 +254,13 @@
   transition:
     border-color 150ms ease,
     box-shadow 150ms ease;
+}
+@media (min-width: 1081px) {
+  .wbt-log-card:has(.wbt-log-prs) {
+    grid-template-columns:
+      minmax(180px, 2.35fr) minmax(125px, 1fr) minmax(125px, 1.1fr) minmax(150px, 1.65fr)
+      minmax(80px, 0.62fr) auto;
+  }
 }
 .wbt-log-card:focus-within {
   border-color: #8fb0ff;
@@ -282,56 +296,94 @@
 }
 .wbt .wbt-log-input:focus-visible {
   box-shadow: none;
+  border-radius: 4px;
+  outline: 2px solid var(--wbt-blue);
+  outline-offset: 4px;
+}
+.wbt-log-field:focus-within .wbt-log-label {
+  color: var(--wbt-blue);
 }
 .wbt-log-input::placeholder {
   color: #8692a6;
 }
-.wbt-log-select {
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-.wbt-log-select select {
-  appearance: none;
-  padding-right: 22px;
-  cursor: pointer;
-  text-overflow: ellipsis;
-}
-.wbt-log-select svg {
-  position: absolute;
-  right: 0;
-  pointer-events: none;
-  color: var(--wbt-ink);
-}
+.wbt-log-select,
 .wbt-log-with-icon {
   display: flex;
   align-items: center;
   gap: 9px;
-  color: #4b5873;
-  min-width: 0;
-}
-.wbt-log-with-icon svg {
-  flex: none;
-}
-.wbt-log-datebox {
-  position: relative;
-  height: 26px;
-}
-.wbt-log-dateText {
-  font-size: 16.5px;
-  color: var(--wbt-ink);
   white-space: nowrap;
 }
-.wbt-log-dateInput {
-  position: absolute;
-  inset: -4px -6px;
-  opacity: 0;
-  cursor: pointer;
-  width: calc(100% + 12px);
+.wbt-log-select {
+  justify-content: space-between;
 }
-.wbt-log-datebox:has(.wbt-log-dateInput:focus-visible) {
-  box-shadow: var(--wbt-ring);
-  border-radius: 6px;
+.wbt-log-with-icon svg {
+  color: var(--wbt-muted);
+}
+.wbt-menu.wbt-clients,
+.wbt-menu.wbt-projects {
+  width: max(210px, var(--anchor-width));
+  max-height: min(340px, var(--available-height));
+}
+.wbt-pop.wbt-calendar {
+  width: min(322px, calc(100vw - 24px));
+  padding: 14px;
+}
+.wbt-calendar-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--wbt-title);
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.wbt-calendar-month {
+  font-size: 18px;
+  font-weight: 600;
+}
+.wbt-calendar-nav button {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+}
+.wbt-calendar table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 2px;
+  text-align: center;
+}
+.wbt-calendar th {
+  color: var(--wbt-muted);
+  font-size: 12px;
+  font-weight: 500;
+  height: 25px;
+}
+.wbt-calendar [role='gridcell'] {
+  height: 38px;
+  font-size: 15px;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.wbt-calendar [data-outside] {
+  color: var(--wbt-faint);
+}
+.wbt-calendar [data-today] {
+  color: var(--wbt-blue);
+  font-weight: 700;
+}
+.wbt-calendar-nav button:hover,
+.wbt-calendar [role='gridcell']:hover {
+  background: var(--wbt-blue-soft);
+}
+.wbt-calendar [role='gridcell'][data-selected] {
+  color: white;
+  background: var(--wbt-blue);
+}
+.wbt-calendar [role='gridcell']:focus-visible {
+  outline: 2px solid var(--wbt-blue);
+  outline-offset: 1px;
 }
 .wbt-log-hours {
   padding-right: 12px;
@@ -574,6 +626,21 @@
 .wbt-th-item {
   width: 44%;
 }
+.wbt-th-date,
+.wbt-td-date {
+  min-width: 104px;
+  white-space: nowrap;
+}
+.wbt-td-date {
+  color: var(--wbt-muted);
+}
+@media (min-width: 621px) {
+  .wbt-table .wbt-th-date:nth-last-child(2),
+  .wbt-td-date:nth-last-child(2) {
+    text-align: center;
+    width: 24%;
+  }
+}
 .wbt-th-prs {
   min-width: 170px;
 }
@@ -638,7 +705,7 @@
   transition: background-color 150ms ease;
 }
 .wbt-add-col:hover,
-.wbt-add-col[data-popup-open] {
+.wbt-add-col[data-open] {
   background: #e4ecfc;
 }
 .wbt-col-btn {
@@ -663,12 +730,12 @@
   transition: opacity 150ms ease;
 }
 .wbt-col-btn:hover,
-.wbt-col-btn[data-popup-open] {
+.wbt-col-btn[data-open] {
   background: #eaeff7;
 }
 .wbt-col-btn:hover .wbt-col-icon,
 .wbt-col-btn:focus-visible .wbt-col-icon,
-.wbt-col-btn[data-popup-open] .wbt-col-icon {
+.wbt-col-btn[data-open] .wbt-col-icon {
   opacity: 1;
 }
 .wbt-item {
@@ -692,7 +759,7 @@
 .wbt-more {
   color: var(--wbt-ink);
 }
-.wbt-more[data-popup-open] {
+.wbt-more[data-open] {
   background: rgb(21 41 76 / 0.07);
 }
 .wbt-none {
@@ -821,6 +888,9 @@
   border-left: 3px solid var(--wbt-blue);
   animation: wbt-rise 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
+.wbt-detail-entries:only-child {
+  grid-column: 1 / -1;
+}
 .wbt-detail-title {
   margin: 6px 0 10px;
   font-size: 15px;
@@ -941,16 +1011,15 @@
   line-height: 1.55;
 }
 
-.wbt-positioner {
-  z-index: 60;
-  outline: none;
-}
 .wbt-pop,
 .wbt-menu,
 .wbt-dialog {
   color: #15294c;
   background: #fff;
   font-variant-numeric: tabular-nums;
+  font-weight: 400;
+  text-align: left;
+  white-space: normal;
   transform-origin: var(--transform-origin);
   transition:
     opacity 140ms ease,
@@ -1089,10 +1158,33 @@ textarea.wbt-input {
     color 140ms ease,
     box-shadow 140ms ease;
 }
-.wbt-seg-btn[aria-checked='true'] {
+.wbt-pop .wbt-seg-btn:focus-visible {
+  outline: 2px solid var(--wbt-blue);
+}
+.wbt-seg-btn[data-checked] {
   background: #fff;
   color: #0b49f4;
   box-shadow: 0 1px 3px rgb(0 30 101 / 0.12);
+}
+.wbt-builtin {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  padding: 12px;
+  margin-bottom: 18px;
+  border-radius: 10px;
+  background: var(--wbt-head);
+  width: 100%;
+  font-weight: 500;
+  font-size: 15px;
+}
+.wbt-builtin:hover {
+  background: var(--wbt-blue-soft);
+}
+.wbt-builtin svg,
+.wbt-builtin span:last-child {
+  color: var(--wbt-blue);
 }
 .wbt-archived {
   margin-top: 18px;
@@ -1121,8 +1213,15 @@ textarea.wbt-input {
   font-size: 15px;
   min-height: 32px;
 }
+.wbt-pop,
+.wbt-menu {
+  max-height: var(--available-height);
+  overflow-y: auto;
+}
 .wbt-menu {
   min-width: 200px;
+  max-width: calc(100vw - 24px);
+  overflow-wrap: anywhere;
   padding: 6px;
   border-radius: 12px;
   border: 1px solid #e6e9ef;
@@ -1179,26 +1278,17 @@ textarea.wbt-input {
   background: #eceef2;
   margin: 6px 4px;
 }
-.wbt-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 70;
+.wbt-dialog::backdrop {
   background: rgb(0 20 60 / 0.28);
-  transition: opacity 160ms ease;
-}
-.wbt-backdrop[data-starting-style],
-.wbt-backdrop[data-ending-style] {
-  opacity: 0;
 }
 .wbt-dialog {
   position: fixed;
-  z-index: 71;
-  top: 50%;
-  left: 50%;
+  inset: 0;
+  height: fit-content;
+  margin: auto;
   width: min(480px, calc(100vw - 24px));
   max-height: calc(100dvh - 32px);
   overflow-y: auto;
-  transform: translate(-50%, -50%);
   padding: 22px 24px 22px;
   border-radius: 16px;
   box-shadow: 0 24px 64px -16px rgb(0 30 101 / 0.4);
@@ -1207,7 +1297,7 @@ textarea.wbt-input {
 .wbt-dialog[data-starting-style],
 .wbt-dialog[data-ending-style] {
   opacity: 0;
-  transform: translate(-50%, -48%) scale(0.98);
+  transform: translateY(8px) scale(0.98);
 }
 .wbt-form-row {
   display: grid;
@@ -1232,19 +1322,13 @@ textarea.wbt-input {
     grid-template-columns: 1fr 1fr 1fr;
     row-gap: 18px;
   }
-  .wbt-log-desc {
-    grid-column: 1 / -1;
-    padding-left: 0 !important;
-    border-left: 0 !important;
+  .wbt-log-card:not(:has(.wbt-log-prs)) .wbt-log-desc {
+    grid-column: span 2;
   }
-  .wbt-log-client {
-    padding-left: 0 !important;
-    border-left: 0 !important;
-  }
+  .wbt-log-card:not(:has(.wbt-log-prs)) .wbt-log-date,
   .wbt-log-prs {
-    grid-column: 1 / 3;
-    padding-left: 0 !important;
-    border-left: 0 !important;
+    padding-left: 0;
+    border-left: 0;
   }
   .wbt-log-submit {
     justify-self: end;
@@ -1303,11 +1387,21 @@ textarea.wbt-input {
   .wbt-log-field {
     padding: 0 14px;
   }
+  .wbt-log-desc {
+    grid-column: 1 / -1;
+  }
+  .wbt-log-client {
+    padding-left: 0;
+    border-left: 0;
+  }
+  .wbt-log-card:not(:has(.wbt-log-prs)) .wbt-log-date,
   .wbt-log-date {
-    padding-left: 14px;
+    padding: 0 0 0 14px;
+    border-left: 1px solid var(--wbt-line);
   }
   .wbt-log-prs {
     grid-column: 1 / -1;
+    padding: 0;
   }
   .wbt-log-hours {
     padding-left: 0 !important;
@@ -1352,8 +1446,7 @@ textarea.wbt-input {
   .wbt *,
   .wbt-pop,
   .wbt-menu,
-  .wbt-dialog,
-  .wbt-backdrop {
+  .wbt-dialog {
     animation: none !important;
     transition: none !important;
   }
@@ -1400,7 +1493,7 @@ textarea.wbt-input {
   .wbt-table thead tr,
   .wbt-row {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-columns: minmax(0, 1fr) auto 60px 34px;
     align-items: center;
     padding: 11px 16px;
     gap: 4px 8px;
@@ -1432,10 +1525,19 @@ textarea.wbt-input {
     grid-row: 1;
     grid-column: 2;
   }
+  .wbt-th-date,
+  .wbt-td-date {
+    grid-row: 1;
+    grid-column: 3;
+    justify-self: center;
+  }
+  .wbt-td-date {
+    font-size: 14px;
+  }
   .wbt-th-actions,
   .wbt-td-actions {
     grid-row: 1;
-    grid-column: 3;
+    grid-column: 4;
   }
   .wbt-th-prs,
   .wbt-th-divider {
@@ -1458,9 +1560,10 @@ textarea.wbt-input {
     max-width: 42%;
   }
   .wbt-add-col {
-    padding: 0 6px;
-    font-size: 13px;
-    gap: 3px;
+    justify-content: center;
+    width: 34px;
+    gap: 0;
+    font-size: 0;
   }
   .wbt-project {
     white-space: normal;

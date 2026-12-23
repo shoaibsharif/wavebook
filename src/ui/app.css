@@ -70,15 +70,17 @@ svg {
   gap: clamp(20px, 3vw, 45px);
   height: 75px;
 }
-.bar nav button {
+.bar nav a {
+  display: flex;
+  align-items: center;
   position: relative;
   height: 100%;
   white-space: nowrap;
 }
 .bar nav [aria-current],
-.bar button:hover,
-.text-link,
-summary {
+.bar nav a:hover,
+.tools a:hover,
+.text-link {
   color: var(--blue);
 }
 .bar nav [aria-current]:after {
@@ -214,6 +216,9 @@ h3 {
   padding: 26px;
 }
 .wb-dialog {
+  position: fixed;
+  inset: 0;
+  height: fit-content;
   width: min(490px, 94%);
   margin: auto;
   padding: 26px;
@@ -256,11 +261,26 @@ label > .field {
   cursor: pointer;
   overflow-wrap: anywhere;
 }
-.choice input {
+.wb-checkbox {
+  display: grid;
+  place-items: center;
   width: 19px;
   height: 19px;
-  accent-color: var(--blue);
+  border-radius: 5px;
+  background: white;
+  border: 1px solid #919fb5;
+  color: white;
   flex-shrink: 0;
+}
+.wb-checkbox[aria-checked='true'] {
+  background: var(--blue);
+  border-color: var(--blue);
+}
+.wb-checkbox svg {
+  stroke-width: 3;
+}
+.wb-dialog [data-slot='alert-dialog-description'] {
+  margin-top: 14px;
 }
 .small {
   color: var(--sub);
@@ -399,8 +419,7 @@ label > .field {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
-.text-link:hover,
-summary:hover {
+.text-link:hover {
   text-decoration: underline;
 }
 @media (max-width: 940px) {
@@ -414,7 +433,7 @@ summary:hover {
   .avatar {
     margin-left: 0;
   }
-  .tools button:first-child {
+  .tools a:first-child {
     display: none;
   }
   .split {

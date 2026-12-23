@@ -56,4 +56,6 @@ Backups include private notes, clients, custom columns, entries, saved versions,
 
 `npm run dev` creates `.dev.vars` if the file is missing. It keeps existing values. The local SQLite data lives under `.cloudflare/state/`. Development and preview use the same local workspace. Stop one before starting the other.
 
-If the server returns an origin error, use `http://127.0.0.1:5173` locally. Changing `127.0.0.1` to `localhost` changes the origin. For a deployed Worker, check the production origin and confirm the auth secret has at least 32 characters.
+Open [WaveBook](http://127.0.0.1:5173) locally. With the default configuration, browser visits to `http://localhost:5173` redirect to `http://127.0.0.1:5173` before sign-in. API and MCP clients must use the configured origin directly.
+
+If the server reports an origin mismatch, check the scheme, hostname and port in `WAVEBOOK_ORIGIN`. Omit any trailing slash. If it reports a secret error, check that the Worker loaded a `BETTER_AUTH_SECRET` of at least 32 characters.

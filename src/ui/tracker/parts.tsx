@@ -1,10 +1,15 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { Dialog } from '@base-ui/react/dialog'
-import { Popover } from '@base-ui/react/popover'
+import { Button } from '@ui-sdk/react/button'
+import { Input } from '@ui-sdk/react/input'
+import { Textarea } from '@ui-sdk/react/textarea'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode, type Ref } from 'react'
+import { Dialog, DialogContent, DialogClose, DialogTitle } from '@ui-sdk/react/dialog'
+import { Popover, PopoverClose, PopoverContent, PopoverTitle, PopoverTrigger } from '@ui-sdk/react/popover'
+import { Radio, RadioGroup } from '@ui-sdk/react/radio'
 import {
   ArrowLeft,
   ArrowRight,
   Archive,
+  GitPullRequest,
   Hash,
   Link2,
   Loader2,
@@ -16,6 +21,7 @@ import {
   X,
 } from 'lucide-react'
 import type { Client, Column, Entry, WorkInput } from '../../lib/types'
+import { LogDate, LogProject } from './LogPickers'
 import { hours, isHttps, parseHours, splitUrls, toInput } from './util'
 
 export const TYPE_ICON = { text: Type, number: Hash, url: Link2 } as const
@@ -40,37 +46,37 @@ function Modal({
   children: ReactNode
 }) {
   return (
-    <Dialog.Root open={open} onOpenChange={(o) => !o && onClose()}>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="wbt-backdrop" />
-        <Dialog.Popup className="wbt-dialog">
-          <div className="wbt-pop-head">
-            <Dialog.Title className="wbt-pop-title">{title}</Dialog.Title>
-            <Dialog.Close className="wbt-icon-btn" aria-label="Close">
-              <X size={18} aria-hidden />
-            </Dialog.Close>
-          </div>
-          {children}
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>
+    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="wbt-dialog">
+        <div className="wbt-pop-head">
+          <DialogTitle className="wbt-pop-title">{title}</DialogTitle>
+          <DialogClose className="wbt-icon-btn" aria-label="Close">
+            <X size={18} aria-hidden />
+          </DialogClose>
+        </div>
+        {children}
+      </DialogContent>
+    </Dialog>
   )
 }
 
 export function EntryDialog({
+  showPrs,
+  today,
   entry,
   client,
   onClose,
   onSave,
   onDelete,
 }: {
+  showPrs: boolean
+  today: string
   entry: Entry
   client?: Client
   onClose: () => void
   onSave: (e: Entry, input: WorkInput) => Promise<boolean>
   onDelete: (e: Entry) => Promise<boolean>
 }) {
-  const id = useId()
   const [f, setF] = useState(() => ({
     description: entry.description,
     date: entry.date,
@@ -89,7 +95,7 @@ export function EntryDialog({
     ev.preventDefault()
     if (busy) return
     const minutes = parseHours(f.hours)
-    const urls = splitUrls(f.prs)
+    const urls = showPrs ? splitUrls(f.prs) : entry.prs
     const bad = urls.find((u) => !isHttps(u))
     if (!f.description.trim()) return setProblem('Describe what you worked on.')
     if (!/^\d{4}-\d{2}-\d{2}$/.test(f.date)) return setProblem('Pick a valid date.')
@@ -123,16 +129,13 @@ export function EntryDialog({
       <form className="wbt-form" onSubmit={save} noValidate>
         <label className="wbt-field">
           <span>Description</span>
-          <input className="wbt-input" value={f.description} onChange={set('description')} maxLength={200} />
+          <Input className="wbt-input" value={f.description} onChange={set('description')} maxLength={200} />
         </label>
         <div className="wbt-form-row">
-          <label className="wbt-field">
-            <span>Date</span>
-            <input className="wbt-input" type="date" value={f.date} onChange={set('date')} />
-          </label>
+          <LogDate editor value={f.date} today={today} onChange={(date) => setF((s) => ({ ...s, date }))} />
           <label className="wbt-field">
             <span>Hours</span>
-            <input
+            <Input
               className="wbt-input"
               value={f.hours}
               onChange={set('hours')}
@@ -141,36 +144,29 @@ export function EntryDialog({
             />
           </label>
         </div>
-        <label className="wbt-field">
-          <span>Project</span>
-          <input
-            className="wbt-input"
-            value={f.project}
-            onChange={set('project')}
-            list={`${id}-p`}
-            placeholder="Optional"
-          />
-          <datalist id={`${id}-p`}>
-            {client?.projects.map((p) => (
-              <option key={p} value={p} />
-            ))}
-          </datalist>
-        </label>
-        <label className="wbt-field">
-          <span>
-            Pull requests <em>one https link per line</em>
-          </span>
-          <textarea
-            className="wbt-input"
-            rows={3}
-            value={f.prs}
-            onChange={set('prs')}
-            placeholder="https://github.com/org/repo/pull/12"
-          />
-        </label>
+        <LogProject
+          editor
+          projects={client?.projects ?? []}
+          value={f.project}
+          onChange={(project) => setF((s) => ({ ...s, project }))}
+        />
+        {showPrs && (
+          <label className="wbt-field">
+            <span>
+              Pull requests <em>one https link per line</em>
+            </span>
+            <Textarea
+              className="wbt-input"
+              rows={3}
+              value={f.prs}
+              onChange={set('prs')}
+              placeholder="https://github.com/org/repo/pull/12"
+            />
+          </label>
+        )}
         <label className="wbt-field">
           <span>Note</span>
-          <textarea
+          <Textarea
             className="wbt-input"
             rows={2}
             value={f.note}
@@ -184,21 +180,21 @@ export function EntryDialog({
           </p>
         )}
         <div className="wbt-pop-actions wbt-pop-actions-split">
-          <button
+          <Button
             type="button"
             className={`wbt-btn wbt-btn-danger${confirm ? ' is-confirm' : ''}`}
             onClick={remove}
             disabled={busy}
           >
             <Trash2 size={16} aria-hidden /> {confirm ? 'Confirm delete' : 'Delete'}
-          </button>
+          </Button>
           <span>
-            <button type="button" className="wbt-btn wbt-btn-ghost" onClick={onClose}>
+            <Button type="button" className="wbt-btn wbt-btn-ghost" onClick={onClose}>
               Cancel
-            </button>
-            <button type="submit" className="wbt-btn wbt-btn-primary" disabled={busy}>
+            </Button>
+            <Button type="submit" className="wbt-btn wbt-btn-primary" disabled={busy}>
               {busy && <Loader2 className="wbt-spin" size={16} aria-hidden />} Save
-            </button>
+            </Button>
           </span>
         </div>
       </form>
@@ -223,10 +219,10 @@ export function ConfirmDelete({
         be removed from this month.
       </p>
       <div className="wbt-pop-actions">
-        <button type="button" className="wbt-btn wbt-btn-ghost" onClick={onClose}>
+        <Button type="button" className="wbt-btn wbt-btn-ghost" onClick={onClose}>
           Cancel
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
           className="wbt-btn wbt-btn-danger is-confirm"
           disabled={busy}
@@ -239,7 +235,7 @@ export function ConfirmDelete({
         >
           {busy ? <Loader2 className="wbt-spin" size={16} aria-hidden /> : <Trash2 size={16} aria-hidden />}{' '}
           Delete
-        </button>
+        </Button>
       </div>
     </Modal>
   )
@@ -247,36 +243,41 @@ export function ConfirmDelete({
 
 function TypePicker({ value, onChange }: { value: Column['type']; onChange: (t: Column['type']) => void }) {
   return (
-    <div className="wbt-seg" role="radiogroup" aria-label="Column type">
+    <RadioGroup
+      className="wbt-seg"
+      aria-label="Column type"
+      value={value}
+      onValueChange={(t) => t && onChange(t)}
+    >
       {(['text', 'number', 'url'] as const).map((t) => {
         const Icon = TYPE_ICON[t]
         return (
-          <button
-            key={t}
-            type="button"
-            role="radio"
-            aria-checked={value === t}
-            className="wbt-seg-btn"
-            onClick={() => onChange(t)}
-          >
+          <Radio key={t} value={t} className="wbt-seg-btn">
             <Icon size={14} aria-hidden /> {TYPE_LABEL[t]}
-          </button>
+          </Radio>
         )
       })}
-    </div>
+    </RadioGroup>
   )
 }
 
 export function AddColumn({
+  ref,
+  showPrs,
+  onTogglePrs,
   archived,
   onAdd,
   onRestore,
 }: {
+  ref: Ref<HTMLButtonElement>
+  showPrs: boolean
+  onTogglePrs: () => void
   archived: Column[]
   onAdd: (label: string, type: Column['type']) => Promise<boolean>
   onRestore: (c: Column) => Promise<boolean>
 }) {
   const [open, setOpen] = useState(false)
+  const builtIn = useRef<HTMLButtonElement>(null)
   const [label, setLabel] = useState('')
   const [type, setType] = useState<Column['type']>('text')
   const [busy, setBusy] = useState(false)
@@ -286,75 +287,85 @@ export function AddColumn({
     setType('text')
   }
   return (
-    <Popover.Root open={open} onOpenChange={(o) => (o ? setOpen(true) : close())}>
-      <Popover.Trigger className="wbt-add-col">
+    <Popover open={open} onOpenChange={(o) => (o ? setOpen(true) : close())}>
+      <PopoverTrigger ref={ref} className="wbt-add-col" title="Add column">
         <Plus size={17} aria-hidden /> Add column
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Positioner side="bottom" align="end" sideOffset={6} className="wbt-positioner">
-          <Popover.Popup className="wbt-pop">
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault()
-                if (!label.trim() || busy) return
-                setBusy(true)
-                const ok = await onAdd(label.trim(), type)
-                setBusy(false)
-                if (ok) close()
-              }}
-            >
-              <div className="wbt-pop-head">
-                <Popover.Title className="wbt-pop-title">Add column</Popover.Title>
-                <Popover.Close className="wbt-icon-btn" aria-label="Close">
-                  <X size={18} aria-hidden />
-                </Popover.Close>
-              </div>
-              <label className="wbt-field">
-                <span>Column name</span>
-                <input
-                  className="wbt-input"
-                  autoFocus
-                  value={label}
-                  onChange={(e) => setLabel(e.target.value)}
-                  placeholder="e.g. Ticket, Notes, Project"
-                  maxLength={40}
-                />
-              </label>
-              <div className="wbt-field">
-                <span>Type</span>
-                <TypePicker value={type} onChange={setType} />
-              </div>
-              <p className="wbt-pop-note">
-                <Lock size={14} aria-hidden /> Hidden from exports until you include it.
-              </p>
-              <div className="wbt-pop-actions">
-                <button type="button" className="wbt-btn wbt-btn-ghost" onClick={close}>
-                  Cancel
-                </button>
-                <button type="submit" className="wbt-btn wbt-btn-primary" disabled={!label.trim() || busy}>
-                  {busy && <Loader2 className="wbt-spin" size={16} aria-hidden />} Add column
-                </button>
-              </div>
-              {archived.length > 0 && (
-                <div className="wbt-archived">
-                  <p className="wbt-archived-title">Archived columns</p>
-                  <ul>
-                    {archived.map((c) => (
-                      <li key={c.id}>
-                        <span>{c.label}</span>
-                        <button type="button" className="wbt-link-btn" onClick={() => onRestore(c)}>
-                          <RotateCcw size={14} aria-hidden /> Restore
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </form>
-          </Popover.Popup>
-        </Popover.Positioner>
-      </Popover.Portal>
-    </Popover.Root>
+      </PopoverTrigger>
+      <PopoverContent align="end" sideOffset={6} className="wbt-pop" initialFocus={() => builtIn.current}>
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault()
+            if (!label.trim() || busy) return
+            setBusy(true)
+            const ok = await onAdd(label.trim(), type)
+            setBusy(false)
+            if (ok) close()
+          }}
+        >
+          <div className="wbt-pop-head">
+            <PopoverTitle className="wbt-pop-title">Add column</PopoverTitle>
+            <PopoverClose className="wbt-icon-btn" aria-label="Close">
+              <X size={18} aria-hidden />
+            </PopoverClose>
+          </div>
+          <Button
+            type="button"
+            ref={builtIn}
+            className="wbt-builtin"
+            aria-label={showPrs ? 'Hide pull requests' : 'Show pull requests'}
+            disabled={busy}
+            onClick={() => {
+              onTogglePrs()
+              close()
+            }}
+          >
+            <GitPullRequest size={18} aria-hidden />
+            <span className="wbt-grow">Pull requests</span>
+            <span>{showPrs ? 'Hide' : 'Show'}</span>
+          </Button>
+          <label className="wbt-field">
+            <span>Custom column name</span>
+            <Input
+              className="wbt-input"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              placeholder="e.g. Ticket, Notes, Project"
+              maxLength={40}
+            />
+          </label>
+          <div className="wbt-field">
+            <span>Type</span>
+            <TypePicker value={type} onChange={setType} />
+          </div>
+          <p className="wbt-pop-note">
+            <Lock size={14} aria-hidden /> Hidden from exports until you include it.
+          </p>
+          <div className="wbt-pop-actions">
+            <Button type="button" className="wbt-btn wbt-btn-ghost" onClick={close}>
+              Cancel
+            </Button>
+            <Button type="submit" className="wbt-btn wbt-btn-primary" disabled={!label.trim() || busy}>
+              {busy && <Loader2 className="wbt-spin" size={16} aria-hidden />} Add column
+            </Button>
+          </div>
+          {archived.length > 0 && (
+            <div className="wbt-archived">
+              <p className="wbt-archived-title">Archived columns</p>
+              <ul>
+                {archived.map((c) => (
+                  <li key={c.id}>
+                    <span>{c.label}</span>
+                    <Button type="button" className="wbt-link-btn" onClick={() => onRestore(c)}>
+                      <RotateCcw size={14} aria-hidden /> Restore
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </form>
+      </PopoverContent>
+    </Popover>
   )
 }
 
@@ -377,70 +388,61 @@ export function ColumnHeader({
   const [label, setLabel] = useState(column.label)
   const Icon = TYPE_ICON[column.type]
   return (
-    <Popover.Root
+    <Popover
       open={open}
       onOpenChange={(o) => {
         setOpen(o)
         if (o) setLabel(column.label)
       }}
     >
-      <Popover.Trigger className="wbt-col-btn" aria-label={`${column.label} column options`}>
+      <PopoverTrigger className="wbt-col-btn" aria-label={`${column.label} column options`}>
         <span>{column.label}</span>
         <Icon size={13} aria-hidden className="wbt-col-icon" />
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Positioner side="bottom" align="start" sideOffset={6} className="wbt-positioner">
-          <Popover.Popup className="wbt-pop wbt-pop-sm">
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault()
-                if (!label.trim()) return
-                if (label.trim() === column.label) return setOpen(false)
-                if (await onRename(label.trim())) setOpen(false)
-              }}
-            >
-              <Popover.Title className="wbt-sr">Edit {column.label} column</Popover.Title>
-              <label className="wbt-field">
-                <span>Column name</span>
-                <span className="wbt-inline">
-                  <input
-                    className="wbt-input"
-                    autoFocus
-                    value={label}
-                    onChange={(e) => setLabel(e.target.value)}
-                    maxLength={40}
-                  />
-                  <button
-                    type="submit"
-                    className="wbt-btn wbt-btn-primary wbt-btn-sm"
-                    disabled={!label.trim()}
-                  >
-                    Rename
-                  </button>
-                </span>
-              </label>
-            </form>
-            <div className="wbt-menu-list">
-              <button type="button" className="wbt-menu-item" disabled={first} onClick={() => onMove(-1)}>
-                <ArrowLeft size={15} aria-hidden /> Move left
-              </button>
-              <button type="button" className="wbt-menu-item" disabled={last} onClick={() => onMove(1)}>
-                <ArrowRight size={15} aria-hidden /> Move right
-              </button>
-              <button
-                type="button"
-                className="wbt-menu-item"
-                onClick={async () => {
-                  if (await onArchive()) setOpen(false)
-                }}
-              >
-                <Archive size={15} aria-hidden /> Archive column
-              </button>
-            </div>
-          </Popover.Popup>
-        </Popover.Positioner>
-      </Popover.Portal>
-    </Popover.Root>
+      </PopoverTrigger>
+      <PopoverContent align="start" sideOffset={6} className="wbt-pop wbt-pop-sm">
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault()
+            if (!label.trim()) return
+            if (label.trim() === column.label) return setOpen(false)
+            if (await onRename(label.trim())) setOpen(false)
+          }}
+        >
+          <PopoverTitle className="wbt-sr">Edit {column.label} column</PopoverTitle>
+          <label className="wbt-field">
+            <span>Column name</span>
+            <span className="wbt-inline">
+              <Input
+                className="wbt-input"
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                maxLength={40}
+              />
+              <Button type="submit" className="wbt-btn wbt-btn-primary wbt-btn-sm" disabled={!label.trim()}>
+                Rename
+              </Button>
+            </span>
+          </label>
+        </form>
+        <div className="wbt-menu-list">
+          <Button type="button" className="wbt-menu-item" disabled={first} onClick={() => onMove(-1)}>
+            <ArrowLeft size={15} aria-hidden /> Move left
+          </Button>
+          <Button type="button" className="wbt-menu-item" disabled={last} onClick={() => onMove(1)}>
+            <ArrowRight size={15} aria-hidden /> Move right
+          </Button>
+          <Button
+            type="button"
+            className="wbt-menu-item"
+            onClick={async () => {
+              if (await onArchive()) setOpen(false)
+            }}
+          >
+            <Archive size={15} aria-hidden /> Archive column
+          </Button>
+        </div>
+      </PopoverContent>
+    </Popover>
   )
 }
 
@@ -482,7 +484,7 @@ export function FieldCell({
   if (editing)
     return (
       <span className="wbt-cell-edit">
-        <input
+        <Input
           ref={ref}
           className={`wbt-cell-input${problem ? ' is-bad' : ''}`}
           value={draft}
@@ -519,7 +521,7 @@ export function FieldCell({
           {value.replace(/^https:\/\/(www\.)?/, '').slice(0, 28)}
         </a>
       ) : null}
-      <button
+      <Button
         ref={trigger}
         type="button"
         className={`wbt-cell-btn${value ? '' : ' is-empty'}${column.type === 'url' && value ? ' is-compact' : ''}`}
@@ -538,7 +540,7 @@ export function FieldCell({
         ) : (
           value || <span aria-hidden>—</span>
         )}
-      </button>
+      </Button>
     </span>
   )
 }

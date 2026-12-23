@@ -1,4 +1,17 @@
-import { useCallback, useRef, useState, useEffect, type ReactNode } from 'react'
+import { Button } from '@ui-sdk/react/button'
+import { Input } from '@ui-sdk/react/input'
+import { useCallback, useRef, useState, type ReactNode } from 'react'
+import { Dialog, DialogClose, DialogContent, DialogTitle } from '@ui-sdk/react/dialog'
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  createConfirm,
+} from '@ui-sdk/react/alert-dialog'
+import { Checkbox as Control, CheckboxIndicator } from '@ui-sdk/react/checkbox'
+import { Link } from '@tanstack/react-router'
 import { X, Copy, Check } from 'lucide-react'
 export async function api<T>(path: string, body?: unknown): Promise<T> {
   const res = await fetch(
@@ -13,39 +26,94 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
 }
 export function Brand() {
   return (
-    <a className="brand" href="/">
+    <Link className="brand" to="/time-tracking">
       <img width="39" height="34" src="/wave.svg" alt="" />
       WaveBook
-    </a>
+    </Link>
   )
 }
 export function Modal({
+  initialFocus,
   title,
   onClose,
   children,
 }: {
+  initialFocus?: string
   title: string
   onClose: () => void
   children: ReactNode
 }) {
-  const ref = useRef<HTMLDialogElement>(null)
-  useEffect(() => {
-    const el = ref.current!
-    el.showModal()
-    return () => el.close()
-  }, [])
   return (
-    <dialog ref={ref} className="wb-dialog" aria-label={title} onCancel={onClose}>
-      <div className="row between">
-        <h2>{title}</h2>
-        <button aria-label="Close" className="icon" onClick={onClose}>
-          <X />
-        </button>
-      </div>
-      {children}
-    </dialog>
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose()
+      }}
+    >
+      <DialogContent className="wb-dialog" initialFocus={initialFocus}>
+        <div className="row between">
+          <DialogTitle>{title}</DialogTitle>
+          <DialogClose aria-label="Close" className="icon">
+            <X />
+          </DialogClose>
+        </div>
+        {children}
+      </DialogContent>
+    </Dialog>
   )
 }
+
+type Question = { title: string; description: string; action: string }
+
+export function useConfirmation() {
+  const [ask] = useState(() => createConfirm<Question>())
+  const dialog = (
+    <AlertDialog controller={ask.controller}>
+      <AlertDialogContent<Question> className="wb-dialog">
+        {({ payload }) => (
+          <>
+            <AlertDialogTitle>{payload?.title}</AlertDialogTitle>
+            <AlertDialogDescription className="mb">{payload?.description}</AlertDialogDescription>
+            <div className="row justify-end">
+              <AlertDialogClose className="btn">Cancel</AlertDialogClose>
+              <AlertDialogClose className="btn primary" value="confirm">
+                {payload?.action}
+              </AlertDialogClose>
+            </div>
+          </>
+        )}
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+  return [ask, dialog] as const
+}
+
+export function Checkbox({
+  checked,
+  onChange,
+  name,
+  required,
+}: {
+  checked?: boolean
+  onChange?: (selected: boolean) => void
+  name?: string
+  required?: boolean
+}) {
+  return (
+    <Control
+      className="wb-checkbox"
+      name={name}
+      required={required}
+      checked={checked}
+      onCheckedChange={(next) => onChange?.(next === true)}
+    >
+      <CheckboxIndicator>
+        <Check aria-hidden size={15} />
+      </CheckboxIndicator>
+    </Control>
+  )
+}
+
 export function useTask() {
   const [error, setError] = useState(''),
     [busy, setBusy] = useState(false)
@@ -78,8 +146,8 @@ export function CopyLink({ url }: { url: string }) {
   const [copied, set] = useState(false)
   return (
     <div className="copy row">
-      <input aria-label="Link" className="field" value={url} readOnly onFocus={(e) => e.target.select()} />
-      <button
+      <Input aria-label="Link" className="field" value={url} readOnly onFocus={(e) => e.target.select()} />
+      <Button
         className="btn"
         onClick={async (e) => {
           try {
@@ -93,7 +161,7 @@ export function CopyLink({ url }: { url: string }) {
       >
         {copied ? <Check /> : <Copy />}
         {copied ? 'Copied' : 'Copy link'}
-      </button>
+      </Button>
     </div>
   )
 }

@@ -35,6 +35,23 @@ async function fixture(fn) {
     try {
       const page = await browser.newPage()
       page.setDefaultTimeout(12000)
+      const alias = 'http://localhost:5173'
+      await page.goto(alias + '/?view=setup#clients')
+      await page.waitForURL(origin + '/clients')
+      await page.getByLabel('Setup key', { exact: true }).waitFor()
+      for (const path of ['/s/example', '/connect?state=test', '/invoices', '/?view=setup']) {
+        const res = await page.request.get(alias + path, { maxRedirects: 0 })
+        assert.equal(res.status(), 302)
+        assert.equal(res.headers().location, origin + path)
+      }
+      for (const path of ['/api/status', '/.well-known/oauth-authorization-server']) {
+        const res = await page.request.get(alias + path, { maxRedirects: 0 })
+        assert.equal(res.status(), 503)
+        assert.match((await res.json()).error, /WAVEBOOK_ORIGIN/)
+      }
+      const post = await page.request.post(alias + '/api/setup', { data: {}, maxRedirects: 0 })
+      assert.equal(post.status(), 503)
+      console.log('Local page redirect and strict API origin ok')
       await page.goto(origin)
       await page.getByLabel('Setup key', { exact: true }).fill(config.WAVEBOOK_SETUP_KEY)
       await page.getByLabel('Your name').fill('Demo Owner')

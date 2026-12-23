@@ -4,7 +4,22 @@ import { tanstackStart } from '@tanstack/react-start/plugin/vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
-const shared = ['lucide-react', '@base-ui/react/menu', '@base-ui/react/dialog', '@base-ui/react/popover']
+const shared = [
+  'lucide-react',
+  '@ui-sdk/react/button',
+  '@ui-sdk/react/input',
+  '@ui-sdk/react/textarea',
+  '@ui-sdk/react/menu',
+  '@ui-sdk/react/dialog',
+  '@ui-sdk/react/popover',
+  '@ui-sdk/react/alert-dialog',
+  '@ui-sdk/react/checkbox',
+  '@ui-sdk/react/collapsible',
+  '@ui-sdk/react/autocomplete',
+  '@ui-sdk/react/radio',
+  '@ui-sdk/react/select',
+  '@ui-sdk/react/date-picker',
+]
 export default defineConfig({
   resolve: { dedupe: ['react', 'react-dom'] },
   optimizeDeps: { include: [...shared, 'pdf-lib', '@pdf-lib/fontkit'] },

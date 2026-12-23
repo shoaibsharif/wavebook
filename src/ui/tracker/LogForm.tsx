@@ -1,9 +1,13 @@
+import { Button } from '@ui-sdk/react/button'
+import { Input } from '@ui-sdk/react/input'
 import { useId, useState, type FormEvent, type RefObject } from 'react'
-import { CalendarDays, ChevronDown, CornerDownLeft, GitPullRequest, Plus, Loader2 } from 'lucide-react'
+import { CornerDownLeft, GitPullRequest, Plus, Loader2 } from 'lucide-react'
 import type { Client, WorkInput } from '../../lib/types'
-import { defaultDate, isHttps, parseHours, shortDate, splitUrls } from './util'
+import { defaultDate, isHttps, parseHours, splitUrls } from './util'
+import { LogClient, LogDate, LogProject } from './LogPickers'
 
 type Props = {
+  showPrs: boolean
   clients: Client[]
   clientId: string
   setClientId: (id: string) => void
@@ -13,7 +17,7 @@ type Props = {
   onLog: (input: WorkInput) => Promise<boolean>
 }
 
-export function LogForm({ clients, clientId, setClientId, month, today, descRef, onLog }: Props) {
+export function LogForm({ showPrs, clients, clientId, setClientId, month, today, descRef, onLog }: Props) {
   const id = useId()
   const [description, setDescription] = useState('')
   const [date, setDate] = useState(() => defaultDate(month, today))
@@ -71,7 +75,7 @@ export function LogForm({ clients, clientId, setClientId, month, today, descRef,
       <div className="wbt-log-card">
         <label className="wbt-log-field wbt-log-desc">
           <span className="wbt-log-label">Description</span>
-          <input
+          <Input
             ref={descRef}
             className="wbt-log-input"
             value={description}
@@ -81,69 +85,38 @@ export function LogForm({ clients, clientId, setClientId, month, today, descRef,
             maxLength={200}
           />
         </label>
-        <label className="wbt-log-field wbt-log-client">
-          <span className="wbt-log-label">Client</span>
-          <span className="wbt-log-select">
-            <select
-              className="wbt-log-input"
-              value={clientId}
-              onChange={(e) => setClientId(e.target.value)}
-              disabled={!clients.length}
-            >
-              {clients.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-            <ChevronDown aria-hidden size={16} />
-          </span>
-        </label>
-        <label className="wbt-log-field wbt-log-date">
-          <span className="wbt-log-label">Date</span>
-          <span className="wbt-log-with-icon wbt-log-datebox">
-            <CalendarDays aria-hidden size={17} />
-            <span aria-hidden className="wbt-log-dateText">
-              {shortDate(date)}
+        <LogClient clients={clients} value={clientId} onChange={setClientId} />
+        <LogDate
+          value={date}
+          today={today}
+          onChange={(value) => {
+            setDate(value)
+            setDateTouched(true)
+          }}
+        />
+        {(showPrs || prs !== '') && (
+          <label className="wbt-log-field wbt-log-prs">
+            <span className="wbt-log-label">Pull requests</span>
+            <span className="wbt-log-with-icon">
+              <GitPullRequest aria-hidden size={17} />
+              <Input
+                className="wbt-log-input"
+                value={prs}
+                onChange={(e) => setPrs(e.target.value)}
+                placeholder="Paste PR links"
+                autoComplete="off"
+                inputMode="url"
+                aria-describedby={`${id}-prs`}
+              />
             </span>
-            <input
-              type="date"
-              className="wbt-log-dateInput"
-              value={date}
-              required
-              onChange={(e) => {
-                setDate(e.target.value)
-                setDateTouched(true)
-              }}
-              onClick={(e) => {
-                try {
-                  e.currentTarget.showPicker?.()
-                } catch {}
-              }}
-            />
-          </span>
-        </label>
-        <label className="wbt-log-field wbt-log-prs">
-          <span className="wbt-log-label">Pull requests</span>
-          <span className="wbt-log-with-icon">
-            <GitPullRequest aria-hidden size={17} />
-            <input
-              className="wbt-log-input"
-              value={prs}
-              onChange={(e) => setPrs(e.target.value)}
-              placeholder="Paste PR links"
-              autoComplete="off"
-              inputMode="url"
-              aria-describedby={`${id}-prs`}
-            />
-          </span>
-          <span id={`${id}-prs`} className="wbt-sr">
-            Separate multiple https links with spaces or commas
-          </span>
-        </label>
+            <span id={`${id}-prs`} className="wbt-sr">
+              Separate multiple https links with spaces or commas
+            </span>
+          </label>
+        )}
         <label className="wbt-log-field wbt-log-hours">
           <span className="wbt-log-label">Hours</span>
-          <input
+          <Input
             className="wbt-log-input"
             value={hoursText}
             onChange={(e) => setHoursText(e.target.value)}
@@ -152,31 +125,16 @@ export function LogForm({ clients, clientId, setClientId, month, today, descRef,
             autoComplete="off"
           />
         </label>
-        <button type="submit" className="wbt-btn wbt-btn-primary wbt-log-submit" disabled={busy || !client}>
+        <Button type="submit" className="wbt-btn wbt-btn-primary wbt-log-submit" disabled={busy || !client}>
           {busy ? <Loader2 className="wbt-spin" aria-hidden size={18} /> : <Plus aria-hidden size={19} />}
           Log hours
-        </button>
+        </Button>
         {more && (
           <div className="wbt-log-more">
-            <label className="wbt-log-field">
-              <span className="wbt-log-label">Project</span>
-              <input
-                className="wbt-log-input"
-                value={project}
-                onChange={(e) => setProject(e.target.value)}
-                placeholder="Optional"
-                list={`${id}-projects`}
-                autoComplete="off"
-              />
-              <datalist id={`${id}-projects`}>
-                {client?.projects.map((p) => (
-                  <option key={p} value={p} />
-                ))}
-              </datalist>
-            </label>
+            <LogProject projects={client?.projects ?? []} value={project} onChange={setProject} />
             <label className="wbt-log-field">
               <span className="wbt-log-label">Note</span>
-              <input
+              <Input
                 className="wbt-log-input"
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
@@ -188,14 +146,14 @@ export function LogForm({ clients, clientId, setClientId, month, today, descRef,
         )}
       </div>
       <div className="wbt-log-foot">
-        <button
+        <Button
           type="button"
           className="wbt-link-btn"
           aria-expanded={more}
           onClick={() => setMore((m) => !m)}
         >
           {more ? 'Hide project & note' : 'Add project & note'}
-        </button>
+        </Button>
         {problem ? (
           <p role="alert" className="wbt-log-problem">
             {problem}
