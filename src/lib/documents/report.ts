@@ -121,7 +121,7 @@ export function drawReport(kit: Kit, report: Report) {
         y -= 24
       }
       const sub = report.version
-        ? `${month}  ·  Version ${report.version}  ·  Published ${dateLabel(report.publishedAt)}`
+        ? `${month}  ·  Version ${report.version}  ·  Saved ${dateLabel(report.publishedAt)}`
         : month
       page.drawText(clean(sub), { x: MARGIN, y: y + 4, size: 10, font: kit.regular, color: color.muted })
       y -= 18

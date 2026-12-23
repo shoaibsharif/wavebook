@@ -386,10 +386,11 @@ export class Store {
         )
         return { id: a.id }
       }
+      case 'saveVersion':
       case 'publish': {
         this.client(a.clientId)
         if (a.expectedRevision !== this.meta('revision'))
-          throw new InputError('The work log changed since this preview. Refresh it before publishing.')
+          throw new InputError('The work log changed since this preview. Refresh it before saving.')
         const state = this.read()
         const userCols = new Map(state.columns.map((c) => [c.id, c]))
         for (const cid of a.columnIds) {
@@ -400,7 +401,7 @@ export class Store {
         }
         const [from, to] = monthBounds(a.month)
         const rows = state.entries.filter((e) => e.clientId === a.clientId && e.date >= from && e.date < to)
-        if (rows.length === 0) throw new InputError('There is no work to publish for this client and month')
+        if (rows.length === 0) throw new InputError('There is no work to save for this client and month')
         const version =
           Number(
             this.one<{ v: number | null }>(
@@ -430,6 +431,7 @@ export class Store {
             e.revision,
             e.minutes,
           )
+        if (a.op === 'saveVersion') return { id }
         this.insertLink(id, minted!)
         return { id, token: minted!.token }
       }
@@ -462,13 +464,13 @@ export class Store {
         const entries = this.read().entries
         if (!a.acceptChanges && this.changed(pub.id, pub.client_id, pub.month, entries))
           throw new InputError(
-            'The work log changed since this version was published. Accept the saved version or publish a correction.',
+            'The work log changed since this version was saved. Accept the saved version or save a correction.',
           )
         const manifest = this.manifest(pub.id)
         const live = new Set(entries.map((e) => e.id))
         const gone = manifest.find((m) => !live.has(m.entryId))
         if (gone)
-          throw new InputError('An entry in this version was deleted. Publish a correction before invoicing.')
+          throw new InputError('An entry in this version was deleted. Save a correction before invoicing.')
         for (const m of manifest) {
           const claim = this.one<{ invoice_id: string }>(
             `SELECT invoice_id FROM wb_claims WHERE entry_id = ?`,
@@ -537,7 +539,7 @@ export class Store {
       `SELECT id, client_id, month FROM wb_publications WHERE id = ?`,
       id,
     )
-    if (!p) throw new InputError('Published version not found')
+    if (!p) throw new InputError('Saved version not found')
     return p
   }
 

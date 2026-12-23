@@ -193,7 +193,7 @@ test('invoice pdf appends matching report and labels drafts', async () => {
   )
 })
 
-test('one-off exports do not claim a publication date or version', async () => {
+test('one-off exports do not claim a save date or version', async () => {
   const { text } = await render(() => reportPdf(report(1, { publishedAt: '', version: 0 })))
-  assert.doesNotMatch(text, /Published|Version 0|v0/)
+  assert.doesNotMatch(text, /Saved|Published|Version 0|v0/)
 })

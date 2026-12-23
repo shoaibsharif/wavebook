@@ -190,7 +190,7 @@ function Dashboard({ status }: { status: Status }) {
             publication={publication}
             back={() => go(publication ? 'reports' : 'work')}
             onInvoice={(p) => setBilling(p.id)}
-            published={openReport}
+            onSaved={openReport}
             links={links}
             remember={(id, token) =>
               setLinks((old) => ({ ...old, [id]: token ? location.origin + '/s/' + token : '' }))
@@ -254,12 +254,12 @@ function Dashboard({ status }: { status: Status }) {
               </button>
             </div>
             <section className="panel inset">
-              <h3 className="mb">{tab === 'reports' ? 'Published work logs' : 'Invoices by work log'}</h3>
+              <h3 className="mb">{tab === 'reports' ? 'Saved work logs' : 'Invoices by work log'}</h3>
               {!(tab === 'reports' ? items : state.invoices).length && (
                 <p className="small">
                   {tab === 'reports'
-                    ? 'Use Share & export in Time tracking to publish your first work log.'
-                    : 'Open a published work log to create an invoice.'}
+                    ? 'Use Share & export in Time tracking to save your first work log.'
+                    : 'Open a saved work log to create an invoice.'}
                 </p>
               )}
               {items.map((p) => {
@@ -275,7 +275,7 @@ function Dashboard({ status }: { status: Status }) {
                         {tab === 'invoices' && invoice
                           ? (invoice.number ?? 'Draft') + ' · ' + money(invoice.amountCents, invoice.currency)
                           : [
-                              p.active ? 'Active link' : 'Link revoked',
+                              p.active ? 'Active link' : 'Private',
                               p.changed ? 'Tracker changed' : '',
                               invoice?.number ?? (invoice ? 'Draft' : ''),
                             ]

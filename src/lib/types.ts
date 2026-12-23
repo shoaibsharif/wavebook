@@ -62,7 +62,13 @@ export type Action =
   | { op: 'remove'; id: string; expectedRevision: number }
   | { op: 'addColumn'; label: string; type: Column['type'] }
   | { op: 'editColumn'; id: string; label: string; archived: boolean; position: number }
-  | { op: 'publish'; clientId: string; month: string; columnIds: string[]; expectedRevision: number }
+  | {
+      op: 'saveVersion' | 'publish'
+      clientId: string
+      month: string
+      columnIds: string[]
+      expectedRevision: number
+    }
   | { op: 'link' | 'revoke'; id: string }
   | {
       op: 'draft'

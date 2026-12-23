@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ArrowLeft, Download, EyeOff, FileSpreadsheet, Link2, FilePlus2 } from 'lucide-react'
+import { ArrowLeft, Download, EyeOff, FileSpreadsheet, Link2, FilePlus2, Lock } from 'lucide-react'
 import { columnsFor, hours, monthLabel, narrow, project } from '../lib/report'
 import type { Workspace, Run, Publication, Report } from '../lib/types'
 import { CopyLink, useTask, saveFile } from './shared'
@@ -124,7 +124,7 @@ type ShareProps = {
   publication?: Publication
   back: () => void
   onInvoice: (p: Publication) => void
-  published: (id: string) => void
+  onSaved: (id: string) => void
   links: Record<string, string>
   remember: (id: string, token?: string) => void
 }
@@ -136,7 +136,7 @@ export function Share({
   publication: p,
   back,
   onInvoice,
-  published,
+  onSaved,
   links,
   remember,
 }: ShareProps) {
@@ -146,17 +146,20 @@ export function Share({
   const ids = cols.filter((c) => selection.includes(c.id)).map((c) => c.id)
   const report =
     ids.length === 0 ? null : p ? narrow(p.report, ids) : project(state, clientId, month, ids, 0, '')
-  const share = () =>
+  const save = (op: 'saveVersion' | 'publish') =>
     act(async () => {
-      if (p?.active && !confirm('Replace this link? The old link will stop working.')) return
-      const result = await run(
-        p
-          ? { op: 'link', id: p.id }
-          : { op: 'publish', clientId, month, columnIds: ids, expectedRevision: state.revision },
-      )
-      remember(result.id, result.token)
-      published(result.id)
+      const result = await run({ op, clientId, month, columnIds: ids, expectedRevision: state.revision })
+      if (result.token) remember(result.id, result.token)
+      onSaved(result.id)
     })
+  const share = () => {
+    if (!p) return save('publish')
+    return act(async () => {
+      if (p.active && !confirm('Replace this link? The old link will stop working.')) return
+      const result = await run({ op: 'link', id: p.id })
+      remember(result.id, result.token)
+    })
+  }
   const current = p && p.active && links[p.id]
   return (
     <>
@@ -167,6 +170,16 @@ export function Share({
       <div className="page-head">
         <h1>{p ? 'Work log · v' + p.report.version : 'Share & export'}</h1>
         <div className="row wrap">
+          {!p && (
+            <button
+              className="btn"
+              onClick={() => save('saveVersion')}
+              disabled={busy || !report?.rows.length}
+            >
+              <Lock />
+              Save version
+            </button>
+          )}
           {(!p || !current) && (
             <button
               className="btn"
@@ -192,7 +205,7 @@ export function Share({
                 {p.active
                   ? 'Anyone with the link can view this version.'
                   : 'Private version. No active link.'}{' '}
-                {p.changed ? 'The tracker has changed since publication.' : ''}
+                {p.changed ? 'The tracker has changed since you saved this version.' : ''}
               </p>
             </div>
             <div className="row wrap">
@@ -254,8 +267,8 @@ export function Share({
           <p className="small row top">
             <EyeOff size={18} />
             {p
-              ? 'These choices affect downloads only. The published link keeps its original columns.'
-              : 'Hidden columns stay in your tracker. The link, CSV and PDF include only the selected columns.'}
+              ? 'These choices affect downloads only. The saved version keeps its original columns.'
+              : 'Only selected columns appear in reports and downloads. Save a private version to invoice later, or publish a link.'}
           </p>
         </aside>
         <div className="stack min-w-0">

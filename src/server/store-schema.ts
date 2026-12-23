@@ -83,7 +83,7 @@ export const actionSchema = z.discriminatedUnion('op', [
     position: z.number().int().min(0).max(10_000),
   }),
   z.strictObject({
-    op: z.literal('publish'),
+    op: z.enum(['saveVersion', 'publish']),
     clientId: idSchema,
     month: monthSchema,
     columnIds: z.array(idSchema).min(1).max(200).refine(unique, 'column ids must be unique'),

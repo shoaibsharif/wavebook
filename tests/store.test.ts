@@ -170,6 +170,47 @@ async function published() {
   return { ...ctx, ticket, e1, pub }
 }
 
+test('a private version can be invoiced before an optional link shares its saved columns', async () => {
+  const { store, run, clientId } = await setup()
+  await run({
+    op: 'log',
+    entry: { clientId, date: '2026-11-30', description: 'Project review', minutes: 90 },
+  })
+  const saved = await run({
+    op: 'saveVersion',
+    clientId,
+    month: '2026-11',
+    columnIds: ['description'],
+    expectedRevision: store.read().revision,
+  })
+  assert.equal(saved.token, undefined)
+  const [version] = store.read().publications
+  assert.equal(version.id, saved.id)
+  assert.equal(version.active, false)
+  assert.equal(version.report.minutes, undefined)
+  assert.deepEqual(version.report.rows, [['Project review']])
+
+  const draft = await run({
+    op: 'draft',
+    publicationId: saved.id,
+    rateCents: 10000,
+    showHours: false,
+    business: 'Me LLC',
+    details: '',
+    acceptChanges: false,
+  })
+  await run({ op: 'issue', id: draft.id })
+  const { invoices, publications } = store.read()
+  assert.equal(invoices[0].publicationId, saved.id)
+  assert.equal(invoices[0].amountCents, 15000)
+  assert.equal(publications[0].active, false)
+
+  const link = await run({ op: 'link', id: saved.id })
+  assert.ok(link.token)
+  assert.deepEqual(await store.publicReport(link.token), version.report)
+  assert.equal(store.read().publications.length, 1)
+})
+
 test('publish freezes a report, returns the token once, and links rotate and revoke', async () => {
   const { store, run, clientId, pub, e1 } = await published()
   assert.ok(pub.token)

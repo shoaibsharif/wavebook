@@ -229,7 +229,7 @@ export function Settings({ status }: { status: Status }) {
       <section className="panel stack inset">
         <h2>Business data</h2>
         <p>
-          Save your work, published versions, and invoices. Backups contain private data. Keep them in a safe
+          Back up your entries, saved reports, and invoices. Backups contain private data. Keep them in a safe
           place. Restoring requires an empty workspace. You’ll need to reconnect apps and create new links.
         </p>
         <div className="row wrap">
