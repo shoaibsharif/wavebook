@@ -64,36 +64,30 @@ export function EntryDialog({
   onSave,
   onDelete,
 }: {
-  entry: Entry | null
+  entry: Entry
   client?: Client
   onClose: () => void
   onSave: (e: Entry, input: WorkInput) => Promise<boolean>
   onDelete: (e: Entry) => Promise<boolean>
 }) {
   const id = useId()
-  const [f, setF] = useState({ description: '', date: '', project: '', hours: '', prs: '', note: '' })
+  const [f, setF] = useState(() => ({
+    description: entry.description,
+    date: entry.date,
+    project: entry.project,
+    hours: hours(entry.minutes).replace(/\.0$/, ''),
+    prs: entry.prs.join('\n'),
+    note: entry.note,
+  }))
   const [problem, setProblem] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [confirm, setConfirm] = useState(false)
-  useEffect(() => {
-    if (entry)
-      setF({
-        description: entry.description,
-        date: entry.date,
-        project: entry.project,
-        hours: hours(entry.minutes).replace(/\.0$/, ''),
-        prs: entry.prs.join('\n'),
-        note: entry.note,
-      })
-    setProblem(null)
-    setConfirm(false)
-  }, [entry])
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) =>
     setF((s) => ({ ...s, [k]: e.target.value }))
 
   async function save(ev: FormEvent) {
     ev.preventDefault()
-    if (!entry || busy) return
+    if (busy) return
     const minutes = parseHours(f.hours)
     const urls = splitUrls(f.prs)
     const bad = urls.find((u) => !isHttps(u))
@@ -117,7 +111,6 @@ export function EntryDialog({
     if (ok) onClose()
   }
   async function remove() {
-    if (!entry) return
     if (!confirm) return setConfirm(true)
     setBusy(true)
     const ok = await onDelete(entry)
@@ -126,7 +119,7 @@ export function EntryDialog({
   }
 
   return (
-    <Modal open={!!entry} onClose={onClose} title="Edit entry">
+    <Modal open onClose={onClose} title="Edit entry">
       <form className="wbt-form" onSubmit={save} noValidate>
         <label className="wbt-field">
           <span>Description</span>

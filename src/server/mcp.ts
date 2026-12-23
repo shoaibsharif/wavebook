@@ -36,7 +36,7 @@ export async function tools(request: Request, store: Store, write: boolean) {
       const entries = store
         .read()
         .entries.filter((e) => e.clientId === args.clientId && e.date.startsWith(args.month + '-'))
-        .map(({ note, ...work }) => work)
+        .map(({ note: _note, ...work }) => work)
       return result({ entries, minutes: entries.reduce((s, e) => s + e.minutes, 0) })
     },
   )

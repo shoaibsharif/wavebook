@@ -197,3 +197,10 @@ test('one-off exports do not claim a save date or version', async () => {
   const { text } = await render(() => reportPdf(report(1, { publishedAt: '', version: 0 })))
   assert.doesNotMatch(text, /Saved|Published|Version 0|v0/)
 })
+
+test('invoice details keep separate lines and strip control characters', async () => {
+  const { text } = await render(() =>
+    invoicePdf({ ...invoice, details: 'Pay\tby bank\u0000 transfer\nInclude the reference\u007f' }),
+  )
+  assert.ok(text.includes('Pay by bank transfer\nInclude the reference'))
+})

@@ -106,7 +106,7 @@ export class WorkspaceObject extends DurableObject<Env> {
         return Response.json(await this.auth.api.getOAuthServerConfig())
       }
       if (
-        ['/\.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/api/mcp'].includes(
+        ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/api/mcp'].includes(
           path,
         )
       )

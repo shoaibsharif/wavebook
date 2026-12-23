@@ -196,7 +196,7 @@ export function Settings({ status }: { status: Status }) {
   const load = async () => setApps(await api<Connection[]>('connections'))
   useEffect(() => {
     void act(load)
-  }, [])
+  }, [act])
   return (
     <div className="stack">
       <h1>Settings</h1>

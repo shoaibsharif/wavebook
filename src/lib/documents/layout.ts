@@ -32,7 +32,11 @@ export async function createKit(title: string): Promise<Kit> {
 
 // Glyph-safe text: no control characters (pdf-lib cannot draw them).
 export const clean = (text: string): string =>
-  text.replace(/\t/g, ' ').replace(/[\u0000-\u0009\u000B-\u001F\u007F]/g, '')
+  text.replace(/\p{Cc}/gu, (char) => {
+    if (char === '\t') return ' '
+    if (char === '\n') return char
+    return ''
+  })
 
 export function width(font: PDFFont, text: string, size: number): number {
   return font.widthOfTextAtSize(text, size)

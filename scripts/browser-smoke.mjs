@@ -45,9 +45,25 @@ try {
     .getByPlaceholder('Paste PR links')
     .fill('https://github.com/example/project/pull/150 https://github.com/example/project/pull/155')
   await page.locator('input[type=date]').fill('2026-11-30')
-  await page.getByPlaceholder('0.0').fill('40')
+  await page.getByPlaceholder('0.0').fill('39')
   await button('Log hours').click()
   await page.getByText('Audit and fixes', { exact: true }).first().waitFor()
+  const editor = page.getByRole('dialog', { name: 'Edit entry' })
+  async function editEntry() {
+    await button('Actions for Audit and fixes').click()
+    await page.getByRole('menuitem', { name: 'Edit entry' }).click()
+    await editor.waitFor()
+  }
+  await editEntry()
+  await editor.getByLabel('Description').fill('Discard this change')
+  await editor.getByRole('button', { name: 'Cancel' }).click()
+  await editor.waitFor({ state: 'hidden' })
+  await editEntry()
+  assert.equal(await editor.getByLabel('Description').inputValue(), 'Audit and fixes')
+  assert.equal(await editor.getByLabel('Hours').inputValue(), '39')
+  await editor.getByLabel('Hours').fill('40')
+  await editor.getByRole('button', { name: 'Save' }).click()
+  await editor.waitFor({ state: 'hidden' })
   const state = async () => await (await page.request.get(origin + '/api/workspace')).json()
   const run = async (data) => {
     const res = await page.request.post(origin + '/api/run', {
@@ -60,6 +76,8 @@ try {
   const current = await state(),
     id = current.clients.find((c) => c.name === client).id
   const entry = current.entries.find((e) => e.clientId === id)
+  assert.equal(entry.minutes, 2400)
+  console.log('Cancel, reopen and save an entry ok')
   const other = [24, 24, 3, 3, 3, 2, 2, 1, 0.5, 0.5, 0.5]
   const labels = [
     'Migrate apps to Railway',

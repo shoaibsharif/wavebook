@@ -1,4 +1,4 @@
-import { useRef, useState, useEffect, type ReactNode } from 'react'
+import { useCallback, useRef, useState, useEffect, type ReactNode } from 'react'
 import { X, Copy, Check } from 'lucide-react'
 export async function api<T>(path: string, body?: unknown): Promise<T> {
   const res = await fetch(
@@ -50,7 +50,7 @@ export function useTask() {
   const [error, setError] = useState(''),
     [busy, setBusy] = useState(false)
   const inFlight = useRef(false)
-  async function act(fn: () => Promise<unknown>) {
+  const act = useCallback(async (fn: () => Promise<unknown>) => {
     if (inFlight.current) return
     inFlight.current = true
     setError('')
@@ -63,7 +63,7 @@ export function useTask() {
       setBusy(false)
       inFlight.current = false
     }
-  }
+  }, [])
   return {
     act,
     busy,

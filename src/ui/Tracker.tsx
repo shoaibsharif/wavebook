@@ -449,13 +449,15 @@ export function Tracker({
         </>
       )}
 
-      <EntryDialog
-        entry={editing}
-        client={client}
-        onClose={() => setEditing(null)}
-        onSave={update}
-        onDelete={remove}
-      />
+      {editing && (
+        <EntryDialog
+          entry={editing}
+          client={client}
+          onClose={() => setEditing(null)}
+          onSave={update}
+          onDelete={remove}
+        />
+      )}
       <ConfirmDelete
         target={deleting && { title: deleting.description, count: 1 }}
         onClose={() => setDeleting(null)}

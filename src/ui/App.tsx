@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useCallback, useState, useEffect, useRef } from 'react'
 import { Settings as Gear, Plus, FileText, PlugZap } from 'lucide-react'
 import { api, Brand } from './shared'
 import { Account, Settings, ClientEditor, type Status } from './Account'
@@ -82,19 +82,21 @@ function Dashboard({ status }: { status: Status }) {
   const [links, setLinks] = useState<Record<string, string>>({})
   const [failure, fail] = useState('')
   const serial = useRef(0)
-  async function refresh() {
+  const refresh = useCallback(() => {
     const key = ++serial.current
-    try {
-      const next = await api<Workspace>('workspace')
-      if (key === serial.current) {
+    return api<Workspace>('workspace').then(
+      (next) => {
+        if (key !== serial.current) return
         setState(next)
         fail('')
-      }
-    } catch (e) {
-      if (e instanceof Error && e.message === 'Sign in to continue.') location.reload()
-      else fail('Could not load the workspace. Check your connection and reload.')
-    }
-  }
+      },
+      (err: unknown) => {
+        if (key !== serial.current) return
+        if (err instanceof Error && err.message === 'Sign in to continue.') location.reload()
+        else fail('Could not load the workspace. Check your connection and reload.')
+      },
+    )
+  }, [])
   useEffect(() => {
     const route = () => {
       setTab(currentTab())
@@ -106,7 +108,7 @@ function Dashboard({ status }: { status: Status }) {
     window.addEventListener('hashchange', route)
     void refresh()
     return () => window.removeEventListener('hashchange', route)
-  }, [])
+  }, [refresh])
   useEffect(() => {
     const check = async () => {
       if (document.hidden || share || edit || billing) return
@@ -122,7 +124,7 @@ function Dashboard({ status }: { status: Status }) {
       clearInterval(id)
       window.removeEventListener('focus', check)
     }
-  }, [share, edit, billing, state?.revision])
+  }, [share, edit, billing, state?.revision, refresh])
   const run: Run = async (action) => {
     const command = { ...action, requestId: crypto.randomUUID() }
     let outcome: Outcome
