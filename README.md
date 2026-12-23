@@ -19,7 +19,7 @@ npm run dev
 
 1. Open [WaveBook](http://127.0.0.1:5173). The default setup also redirects `http://localhost:5173` to this address.
 2. Copy the value of `WAVEBOOK_SETUP_KEY` from the generated `.dev.vars` into **Setup key**.
-3. Create your owner account. Save your password in a password manager. WaveBook has no email reset flow.
+3. Create your owner account. Save your password in a password manager. You can change it in **Settings** or [recover access with a one-time key](docs/self-hosting.md#change-or-reset-the-owner-password).
 4. Select **Add your first client**. Enter a name and an optional hourly rate.
 5. Describe a task, check the client and date, enter hours such as `1.5`, and select **Log hours**.
 

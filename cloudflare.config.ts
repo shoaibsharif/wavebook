@@ -15,6 +15,7 @@ export default defineConfig(({ mode }) => ({
       WAVEBOOK_ORIGIN: bindings.secret(),
       WAVEBOOK_TIMEZONE: bindings.secret(),
       WAVEBOOK_SETUP_KEY: bindings.secret(),
+      WAVEBOOK_RECOVERY: bindings.secret(),
       BETTER_AUTH_SECRET: bindings.secret(),
     },
     exports: { WorkspaceObject: exports.durableObject({ storage: 'sqlite' }) },

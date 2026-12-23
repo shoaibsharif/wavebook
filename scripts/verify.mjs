@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs'
 import { parseEnv, promisify } from 'node:util'
 import { execFile } from 'node:child_process'
 import assert from 'node:assert/strict'
+import { verifyPasswords } from './password-smoke.mjs'
 
 const origin = 'http://127.0.0.1:5173'
 const config = parseEnv(readFileSync('.dev.vars', 'utf8'))
@@ -119,3 +120,4 @@ await fixture(async (api) => {
   await api('restore', saved.backup, 409)
   console.log('Two isolated Workers, restore, claims and old link denial ok')
 })
+await verifyPasswords({ origin, login, config, backup: saved.backup })

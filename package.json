@@ -13,6 +13,7 @@
     "preview": "vite preview --host 127.0.0.1",
     "predev": "node scripts/init.mjs",
     "verify": "node scripts/verify.mjs",
+    "recovery-key": "node scripts/recovery-key.mjs",
     "prepreview": "node scripts/init.mjs",
     "lint": "oxlint --deny-warnings",
     "lint:fix": "oxlint --fix",

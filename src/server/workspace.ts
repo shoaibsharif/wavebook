@@ -10,11 +10,13 @@ import * as schema from './auth-schema'
 import initial from './auth-initial.json'
 import { Store, InputError } from './store'
 import { tools } from './mcp'
+import { ownerRecovery } from './recovery'
 
 function authFor(env: Env, storage: DurableObjectStorage, setup = false) {
   const config = options(env.WAVEBOOK_ORIGIN)
   return betterAuth({
     ...config,
+    plugins: [...config.plugins, ownerRecovery(env.WAVEBOOK_RECOVERY, storage)],
     secret: env.BETTER_AUTH_SECRET,
     emailAndPassword: { ...config.emailAndPassword, disableSignUp: !setup, autoSignIn: false },
     database: drizzleAdapter(drizzle(storage), { provider: 'sqlite', schema }),
@@ -22,7 +24,12 @@ function authFor(env: Env, storage: DurableObjectStorage, setup = false) {
       enabled: true,
       window: 60,
       max: 120,
-      customRules: { '/sign-in/email': { window: 60, max: 10 }, '/oauth2/register': { window: 60, max: 15 } },
+      customRules: {
+        '/sign-in/email': { window: 60, max: 10 },
+        '/change-password': { window: 60, max: 5 },
+        '/recover-owner': { window: 60, max: 10 },
+        '/oauth2/register': { window: 60, max: 15 },
+      },
     },
   })
 }
@@ -31,6 +38,8 @@ const authRoutes = new Set([
   'sign-in/email',
   'get-session',
   'sign-out',
+  'change-password',
+  'recover-owner',
   'jwks',
   'oauth2/register',
   'oauth2/token',
@@ -116,6 +125,24 @@ export class WorkspaceObject extends DurableObject<Env> {
     if (path.startsWith('/api/auth/')) {
       const action = path.slice('/api/auth/'.length)
       if (!authRoutes.has(action)) return fail('Not found.', 404)
+      if (action === 'recover-owner' || action === 'change-password') {
+        if (
+          !post ||
+          req.headers.get('origin') !== origin ||
+          !req.headers.get('content-type')?.startsWith('application/json')
+        )
+          return fail('Invalid origin or content type.', 403)
+        if (action === 'change-password') {
+          const body = await req.clone().json<{ revokeOtherSessions?: boolean }>()
+          if (body?.revokeOtherSessions !== true)
+            return fail('Sign out other sessions when changing password.')
+        }
+        return this.ctx.blockConcurrencyWhile(async () => {
+          const response = await this.auth.handler(req)
+          if (!response.ok || action === 'recover-owner') return response
+          return Response.json({ ok: true }, { headers: response.headers })
+        })
+      }
       if (action === 'oauth2/register' && post) {
         const body = (await req.clone().json()) as Record<string, unknown>
         if (body.jwks_uri || body.backchannel_logout_uri || body.client_id || body.software_statement)

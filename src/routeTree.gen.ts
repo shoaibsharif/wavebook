@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as WorkspaceRouteImport } from './routes/_workspace'
 import { Route as ConnectRouteImport } from './routes/connect'
+import { Route as ResetPasswordRouteImport } from './routes/reset-password'
 import { Route as WorkspaceClientsRouteImport } from './routes/_workspace.clients'
 import { Route as WorkspaceInvoicesRouteImport } from './routes/_workspace.invoices'
 import { Route as WorkspaceSettingsRouteImport } from './routes/_workspace.settings'
@@ -29,6 +30,9 @@ const WorkspaceRoute = WorkspaceRouteImport.update({
           }as any)
 const ConnectRoute = ConnectRouteImport.update({
             id: '/connect',path: '/connect',getParentRoute: () => rootRouteImport
+          }as any)
+const ResetPasswordRoute = ResetPasswordRouteImport.update({
+            id: '/reset-password',path: '/reset-password',getParentRoute: () => rootRouteImport
           }as any)
 const WorkspaceClientsRoute = WorkspaceClientsRouteImport.update({
             id: '/clients',path: '/clients',getParentRoute: () => WorkspaceRoute
@@ -56,25 +60,25 @@ const WorkspaceReportsNewRoute = WorkspaceReportsNewRouteImport.update({
           }as any)
 
 export interface FileRoutesByFullPath {
-'/': typeof IndexRoute,'/connect': typeof ConnectRoute,'/clients': typeof WorkspaceClientsRoute,'/invoices': typeof WorkspaceInvoicesRoute,'/settings': typeof WorkspaceSettingsRoute,'/time-tracking': typeof WorkspaceTimeTrackingRoute,'/s/$token': typeof STokenRoute,'/reports/$reportId': typeof WorkspaceReportsReportIdRoute,'/reports/new': typeof WorkspaceReportsNewRoute,'/reports/': typeof WorkspaceReportsIndexRoute
+'/': typeof IndexRoute,'/connect': typeof ConnectRoute,'/reset-password': typeof ResetPasswordRoute,'/clients': typeof WorkspaceClientsRoute,'/invoices': typeof WorkspaceInvoicesRoute,'/settings': typeof WorkspaceSettingsRoute,'/time-tracking': typeof WorkspaceTimeTrackingRoute,'/s/$token': typeof STokenRoute,'/reports/$reportId': typeof WorkspaceReportsReportIdRoute,'/reports/new': typeof WorkspaceReportsNewRoute,'/reports/': typeof WorkspaceReportsIndexRoute
 }
 export interface FileRoutesByTo {
-'/': typeof IndexRoute,'/connect': typeof ConnectRoute,'/clients': typeof WorkspaceClientsRoute,'/invoices': typeof WorkspaceInvoicesRoute,'/settings': typeof WorkspaceSettingsRoute,'/time-tracking': typeof WorkspaceTimeTrackingRoute,'/s/$token': typeof STokenRoute,'/reports/$reportId': typeof WorkspaceReportsReportIdRoute,'/reports/new': typeof WorkspaceReportsNewRoute,'/reports': typeof WorkspaceReportsIndexRoute
+'/': typeof IndexRoute,'/connect': typeof ConnectRoute,'/reset-password': typeof ResetPasswordRoute,'/clients': typeof WorkspaceClientsRoute,'/invoices': typeof WorkspaceInvoicesRoute,'/settings': typeof WorkspaceSettingsRoute,'/time-tracking': typeof WorkspaceTimeTrackingRoute,'/s/$token': typeof STokenRoute,'/reports/$reportId': typeof WorkspaceReportsReportIdRoute,'/reports/new': typeof WorkspaceReportsNewRoute,'/reports': typeof WorkspaceReportsIndexRoute
 }
 export interface FileRoutesById {
 '__root__': typeof rootRouteImport,
-'/': typeof IndexRoute,'/_workspace': typeof WorkspaceRouteWithChildren,'/connect': typeof ConnectRoute,'/_workspace/clients': typeof WorkspaceClientsRoute,'/_workspace/invoices': typeof WorkspaceInvoicesRoute,'/_workspace/settings': typeof WorkspaceSettingsRoute,'/_workspace/time-tracking': typeof WorkspaceTimeTrackingRoute,'/s/$token': typeof STokenRoute,'/_workspace/reports/$reportId': typeof WorkspaceReportsReportIdRoute,'/_workspace/reports/new': typeof WorkspaceReportsNewRoute,'/_workspace/reports/': typeof WorkspaceReportsIndexRoute
+'/': typeof IndexRoute,'/_workspace': typeof WorkspaceRouteWithChildren,'/connect': typeof ConnectRoute,'/reset-password': typeof ResetPasswordRoute,'/_workspace/clients': typeof WorkspaceClientsRoute,'/_workspace/invoices': typeof WorkspaceInvoicesRoute,'/_workspace/settings': typeof WorkspaceSettingsRoute,'/_workspace/time-tracking': typeof WorkspaceTimeTrackingRoute,'/s/$token': typeof STokenRoute,'/_workspace/reports/$reportId': typeof WorkspaceReportsReportIdRoute,'/_workspace/reports/new': typeof WorkspaceReportsNewRoute,'/_workspace/reports/': typeof WorkspaceReportsIndexRoute
 }
 export interface FileRouteTypes {
 fileRoutesByFullPath: FileRoutesByFullPath
-fullPaths: '/'|'/connect'|'/clients'|'/invoices'|'/settings'|'/time-tracking'|'/s/$token'|'/reports/$reportId'|'/reports/new'|'/reports/'
+fullPaths: '/'|'/connect'|'/reset-password'|'/clients'|'/invoices'|'/settings'|'/time-tracking'|'/s/$token'|'/reports/$reportId'|'/reports/new'|'/reports/'
 fileRoutesByTo: FileRoutesByTo
-to: '/'|'/connect'|'/clients'|'/invoices'|'/settings'|'/time-tracking'|'/s/$token'|'/reports/$reportId'|'/reports/new'|'/reports'
-id: '__root__'|'/'|'/_workspace'|'/connect'|'/_workspace/clients'|'/_workspace/invoices'|'/_workspace/settings'|'/_workspace/time-tracking'|'/s/$token'|'/_workspace/reports/$reportId'|'/_workspace/reports/new'|'/_workspace/reports/'
+to: '/'|'/connect'|'/reset-password'|'/clients'|'/invoices'|'/settings'|'/time-tracking'|'/s/$token'|'/reports/$reportId'|'/reports/new'|'/reports'
+id: '__root__'|'/'|'/_workspace'|'/connect'|'/reset-password'|'/_workspace/clients'|'/_workspace/invoices'|'/_workspace/settings'|'/_workspace/time-tracking'|'/s/$token'|'/_workspace/reports/$reportId'|'/_workspace/reports/new'|'/_workspace/reports/'
 fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
-IndexRoute: typeof IndexRoute,WorkspaceRoute: typeof WorkspaceRouteWithChildren,ConnectRoute: typeof ConnectRoute,STokenRoute: typeof STokenRoute
+IndexRoute: typeof IndexRoute,WorkspaceRoute: typeof WorkspaceRouteWithChildren,ConnectRoute: typeof ConnectRoute,ResetPasswordRoute: typeof ResetPasswordRoute,STokenRoute: typeof STokenRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -98,6 +102,13 @@ declare module '@tanstack/react-router' {
           path: '/connect'
           fullPath: '/connect'
           preLoaderRoute: typeof ConnectRouteImport
+          parentRoute: typeof rootRouteImport
+        }
+'/reset-password': {
+          id: '/reset-password'
+          path: '/reset-password'
+          fullPath: '/reset-password'
+          preLoaderRoute: typeof ResetPasswordRouteImport
           parentRoute: typeof rootRouteImport
         }
 '/_workspace/clients': {
@@ -172,7 +183,7 @@ const WorkspaceRouteChildren: WorkspaceRouteChildren = {
 const WorkspaceRouteWithChildren = WorkspaceRoute._addFileChildren(WorkspaceRouteChildren)
 
 const rootRouteChildren: RootRouteChildren = {
-  IndexRoute: IndexRoute,WorkspaceRoute: WorkspaceRouteWithChildren,ConnectRoute: ConnectRoute,STokenRoute: STokenRoute
+  IndexRoute: IndexRoute,WorkspaceRoute: WorkspaceRouteWithChildren,ConnectRoute: ConnectRoute,ResetPasswordRoute: ResetPasswordRoute,STokenRoute: STokenRoute
 }
 export const routeTree = rootRouteImport._addFileChildren(rootRouteChildren)._addFileTypes<FileRouteTypes>()
 

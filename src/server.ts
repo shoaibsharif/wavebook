@@ -14,6 +14,7 @@ export interface Env {
   BETTER_AUTH_SECRET: string
   WAVEBOOK_ORIGIN: string
   WAVEBOOK_SETUP_KEY?: string
+  WAVEBOOK_RECOVERY?: string
   WAVEBOOK_TIMEZONE?: string
 }
 export default {
