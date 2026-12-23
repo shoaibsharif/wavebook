@@ -1,92 +1,69 @@
-import { PDFDocument, rgb, type PDFFont } from 'pdf-lib'
-import fontkit from '@pdf-lib/fontkit'
-import { loadFonts } from './fonts'
+import type { Invoice, PublicInvoice } from '../types'
+import { computeInvoiceTotals, invoiceDisplayStatus, money } from '../invoice'
 
-export const color = {
-  ink: rgb(0.06, 0.13, 0.24), // #0F2140 deep navy
-  line: rgb(0.84, 0.89, 0.95),
-  muted: rgb(0.36, 0.42, 0.51),
+export type DocumentInvoice = Invoice | PublicInvoice
+
+export function hexToRgb(hex: string) {
+  const value = parseInt(hex.slice(1), 16)
+  return [(value >> 16) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255] as const
 }
 
-export type Kit = { doc: PDFDocument; regular: PDFFont; bold: PDFFont }
-
-export async function createKit(title: string): Promise<Kit> {
-  const doc = await PDFDocument.create()
-  doc.registerFontkit(fontkit)
-  const fonts = await loadFonts()
-  const [regular, bold] = await Promise.all([
-    doc.embedFont(fonts.regular, { subset: true }),
-    doc.embedFont(fonts.bold, { subset: true }),
-  ])
-  doc.setTitle(title)
-  return { doc, regular, bold }
+export function accentInk(hex: string) {
+  const [r, g, b] = hexToRgb(hex).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+  return r * 0.2126 + g * 0.7152 + b * 0.0722 > 0.179 ? '#101010' : '#ffffff'
 }
 
-// Glyph-safe text: no control characters (pdf-lib cannot draw them).
-export const clean = (text: string): string =>
-  text.replace(/\p{Cc}/gu, (char) => {
-    if (char === '\t') return ' '
-    if (char === '\n') return char
-    return ''
-  })
-
-export function width(font: PDFFont, text: string, size: number): number {
-  return font.widthOfTextAtSize(text, size)
+export function lineQuantity(line: DocumentInvoice['design']['lineItems'][number]) {
+  return line.minutes === undefined ? line.quantity : Number((line.minutes / 60).toFixed(4))
 }
 
-// Word wrap honouring explicit newlines; words wider than the box are broken by character.
-export function wrap(font: PDFFont, text: string, size: number, max: number): string[] {
-  const out: string[] = []
-  for (const para of clean(text).replace(/\r\n?/g, '\n').split('\n')) {
-    let line = ''
-    for (const word of para.split(/ +/)) {
-      const candidate = line ? `${line} ${word}` : word
-      if (width(font, candidate, size) <= max) {
-        line = candidate
-        continue
-      }
-      if (line) out.push(line)
-      line = ''
-      let rest = word
-      while (width(font, rest, size) > max && rest.length > 1) {
-        let lo = 1
-        let hi = rest.length - 1
-        while (lo < hi) {
-          const mid = Math.ceil((lo + hi) / 2)
-          if (width(font, rest.slice(0, mid), size) <= max) lo = mid
-          else hi = mid - 1
-        }
-        const n = lo
-        out.push(rest.slice(0, n))
-        rest = rest.slice(n)
-      }
-      line = rest
-    }
-    out.push(line)
+export function invoiceColumns(showHours: boolean) {
+  return showHours
+    ? (['description', 'quantity', 'rate', 'amount'] as const)
+    : (['description', 'amount'] as const)
+}
+
+// Use the same visible fields and integer-cent breakdown on paper and in the PDF.
+export function invoiceLayout(invoice: DocumentInvoice, today: string) {
+  const { design: d, currency, paidAt } = invoice
+  const amount = (cents: number) => money(cents, currency)
+  const { discount, tax } = d
+  const totals = computeInvoiceTotals(d.lineItems, discount, tax)
+  const adjustments: [string, string][] = []
+  if ((discount.type !== 'none' && discount.value) || tax.rate)
+    adjustments.push(['Subtotal', amount(totals.subtotalCents)])
+  if (totals.discountCents)
+    adjustments.push([
+      discount.label + (discount.type === 'percent' ? ' (' + discount.value + '%)' : ''),
+      '−' + amount(totals.discountCents),
+    ])
+  if (tax.rate)
+    adjustments.push([
+      tax.label + ' (' + tax.rate + '%)' + (tax.taxNumber.trim() ? '\n' + tax.taxNumber : ''),
+      amount(totals.taxCents),
+    ])
+  const status = invoiceDisplayStatus(invoice, today)
+  const metadata = [
+    ['Invoice no.', invoice.number || d.customNumber],
+    ['Date', d.issueDate || invoice.issuedAt?.slice(0, 10) || ''],
+    ['Due date', d.dueDate],
+    ['PO #', d.poNumber],
+  ].filter(([, value]) => value.trim())
+  return {
+    title: d.title,
+    status: status === 'sent' || status === 'issued' ? null : status,
+    metadata,
+    addresses: [
+      [d.fromLabel, invoice.business],
+      [d.billToLabel, d.billTo],
+    ].filter(([, value]) => value.trim()),
+    amountLabel: (paidAt ? 'Amount Paid' : 'Amount Due') + ' (' + currency + ')',
+    totalLabel: paidAt ? 'Total paid' : d.totalLabel,
+    total: amount(invoice.amountCents),
+    adjustments,
+    sections: [
+      [d.detailsLabel, invoice.details],
+      [d.notesLabel, d.notes],
+    ].filter(([, value]) => value.trim()),
   }
-  return out
-}
-
-export const MARGIN = 40
-
-export function footers(kit: Kit) {
-  const pages = kit.doc.getPages()
-  pages.forEach((page, i) => {
-    const { width: w } = page.getSize()
-    const size = 8
-    page.drawLine({
-      start: { x: MARGIN, y: 30 },
-      end: { x: w - MARGIN, y: 30 },
-      thickness: 0.5,
-      color: color.line,
-    })
-    const label = `Page ${i + 1} of ${pages.length}`
-    page.drawText(label, {
-      x: w - MARGIN - width(kit.regular, label, size),
-      y: 18,
-      size,
-      font: kit.regular,
-      color: color.muted,
-    })
-  })
 }

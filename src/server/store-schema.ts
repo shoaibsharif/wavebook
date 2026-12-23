@@ -185,7 +185,7 @@ const actionSchema = z.discriminatedUnion('op', [
     id,
     expectedRevision: revision.optional(),
   }),
-  z.strictObject({ op: z.literal('markPaid'), id, paymentNote: text.optional() }),
+  z.strictObject({ op: z.literal('markPaid'), id, paidAt: date.optional(), paymentNote: text.optional() }),
   z.strictObject({ op: z.enum(['markSent', 'markUnpaid', 'invoiceLink', 'invoiceRevoke']), id }),
 ])
 
@@ -211,7 +211,7 @@ export const backupSchema = z.strictObject({
       number: z.string().trim().min(1).max(100).optional(),
       issuedAt: timestamp.optional(),
       sentAt: timestamp.optional(),
-      paidAt: timestamp.optional(),
+      paidAt: z.union([date, timestamp]).optional(),
       paymentNote: text.optional(),
       design: designSchema,
       amountCents: integer,

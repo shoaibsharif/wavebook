@@ -1,94 +1,355 @@
-import type { Invoice, PublicInvoice } from '../types'
-import { computeInvoiceTotals, computeLineCents, money, resolveInvoiceDesign } from '../invoice'
-import { color, MARGIN, width, wrap, type Kit } from './layout'
+import {
+  degrees,
+  drawText,
+  PDFHexString,
+  PDFString,
+  rgb,
+  type PDFDocument,
+  type PDFFont,
+  type PDFPage,
+  type RGB,
+} from 'pdf-lib'
+import { computeLineCents, money } from '../invoice'
+import {
+  accentInk,
+  hexToRgb,
+  invoiceColumns,
+  invoiceLayout,
+  lineQuantity,
+  type DocumentInvoice,
+} from './layout'
 
 const PAGE: [number, number] = [612, 792]
-const AVAIL = PAGE[0] - 2 * MARGIN
+const left = 40,
+  right = PAGE[0] - left,
+  available = right - left
+const ink = rgb(0.12, 0.15, 0.19),
+  muted = rgb(0.32, 0.37, 0.43),
+  hairline = rgb(0.82, 0.84, 0.87)
+const japanese = /([\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff]+)/u
+const tintRgb = ({ red, green, blue }: RGB) => rgb(0.93 + 0.07 * red, 0.93 + 0.07 * green, 0.93 + 0.07 * blue)
 
-export function drawInvoice(kit: Kit, invoice: Invoice | PublicInvoice) {
-  const d = resolveInvoiceDesign(invoice)
-  const amount = (cents: number) => money(cents, invoice.currency)
-  let page = kit.doc.addPage(PAGE)
-  let y = PAGE[1] - MARGIN - 16
-  function ensure(height: number) {
-    if (y - height < MARGIN) {
-      page = kit.doc.addPage(PAGE)
-      y = PAGE[1] - MARGIN - 16
-    }
-  }
-  function block(text: string, bold = false, size = 10) {
-    const font = bold ? kit.bold : kit.regular
-    if (!text) return
-    for (const line of wrap(font, text, size, AVAIL)) {
-      ensure(size + 5)
-      page.drawText(line, { x: MARGIN, y, size, font, color: color.ink })
-      y -= size + 5
-    }
-    y -= 5
-  }
-  function section(label: string, text: string) {
-    if (!text) return
-    ensure(40)
-    block(label, true, 9)
-    block(text)
-  }
-
-  block([d.title, invoice.number || d.customNumber].filter(Boolean).join('  '), true, 21)
-  block(d.subtitle)
-  if (invoice.status === 'draft') block('Draft', true)
-  if (invoice.paidAt) block('Paid', true)
-  block(
-    [
-      d.issueDate && 'Issued ' + d.issueDate,
-      d.dueDate && 'Due ' + d.dueDate,
-      d.poNumber && 'PO ' + d.poNumber,
-    ]
-      .filter(Boolean)
-      .join('   ·   '),
+// Bundled Noto Sans covers Latin, Greek and Cyrillic, but has no Han or kana glyphs.
+// Use the PDF Japanese character collection for those runs, with viewer font substitution.
+function japaneseFont(doc: PDFDocument) {
+  const ctx = doc.context
+  const cid = ctx.register(
+    ctx.obj({
+      Type: 'Font',
+      Subtype: 'CIDFontType0',
+      BaseFont: 'HeiseiKakuGo-W5',
+      CIDSystemInfo: { Registry: PDFString.of('Adobe'), Ordering: PDFString.of('Japan1'), Supplement: 6 },
+      DW: 1000,
+    }),
   )
-  section(d.fromLabel, [d.businessName, invoice.business].filter(Boolean).join('\n'))
-  section(d.billToLabel, d.billTo)
+  return ctx.register(
+    ctx.obj({
+      Type: 'Font',
+      Subtype: 'Type0',
+      BaseFont: 'HeiseiKakuGo-W5-UniJIS-UTF16-H',
+      Encoding: 'UniJIS-UTF16-H',
+      DescendantFonts: [cid],
+    }),
+  )
+}
 
-  const labels = d.columnLabels
-  const widths = invoice.showHours ? [AVAIL - 300, 80, 105, 115] : [AVAIL - 120, 120]
-  function row(cells: string[], bold = false) {
-    const font = bold ? kit.bold : kit.regular
-    const columns = cells.map((text, index) => wrap(font, text, 9, widths[index] - 8))
-    const count = Math.max(...columns.map((lines) => lines.length))
-    for (let line = 0; line < count; line++) {
-      ensure(14)
-      let x = MARGIN
-      columns.forEach((lines, index) => {
-        const text = lines[line] ?? ''
-        const align = index === 0 ? 0 : widths[index] - width(font, text, 9)
-        if (text) page.drawText(text, { x: x + align, y, size: 9, font, color: color.ink })
-        x += widths[index]
+type Line = { text: string; font: PDFFont; size: number; color: RGB; width: number }
+function width(text: string, font: PDFFont, size: number) {
+  if (!japanese.test(text)) return font.widthOfTextAtSize(text, size)
+  return text
+    .split(japanese)
+    .reduce((sum, part, i) => sum + (i % 2 ? part.length * size : font.widthOfTextAtSize(part, size)), 0)
+}
+
+// Split long unbroken words at code point boundaries without repeatedly measuring their entire suffix.
+function wrap(text: string, font: PDFFont, size: number, max: number) {
+  const result: string[] = []
+  for (const paragraph of text.split('\n')) {
+    let line = ''
+    for (const word of paragraph.split(/ +/)) {
+      const next = line ? line + ' ' + word : word
+      if (width(next, font, size) <= max) {
+        line = next
+        continue
+      }
+      if (line) result.push(line)
+      if (width(word, font, size) <= max) {
+        line = word
+        continue
+      }
+      line = ''
+      for (const char of word) {
+        if (line && width(line + char, font, size) > max) {
+          result.push(line)
+          line = ''
+        }
+        line += char
+      }
+    }
+    result.push(line)
+  }
+  return result
+}
+
+export async function drawInvoice(
+  doc: PDFDocument,
+  invoice: DocumentInvoice,
+  today: string,
+  selectFont: (text: string, strong: boolean) => PDFFont,
+) {
+  const d = invoice.design
+  const layout = invoiceLayout(invoice, today)
+  const modern = d.template === 'modern',
+    classic = d.template === 'classic'
+  const accent = rgb(...hexToRgb(d.accent))
+  const onAccent = rgb(...hexToRgb(accentInk(d.accent)))
+  const heading = accentInk(d.accent) === '#ffffff' ? accent : ink
+  let cjk: ReturnType<typeof japaneseFont> | undefined
+  let page: PDFPage
+  let y = 0
+  function lines(text: string, max: number, size = 10, strong = false, color = ink): Line[] {
+    if (!text) return []
+    const clean = text
+      .replace(/\r\n?/g, '\n')
+      .replace(/\t/g, ' ')
+      .replace(/\p{Cc}/gu, (char) => (char === '\n' ? char : ''))
+    const font = selectFont(clean.replaceAll('\n', ''), strong)
+    return wrap(clean, font, size, max).map((text) => ({
+      text,
+      size,
+      color,
+      font,
+      width: width(text, font, size),
+    }))
+  }
+  function write(line: Line | undefined, x: number, alignRight = false) {
+    if (!line?.text) return
+    const { text, font, size, color } = line
+    if (alignRight) x -= line.width
+    const baseline = y - size
+    if (!japanese.test(text)) {
+      page.drawText(text, { x, y: baseline, font, size, color })
+      return
+    }
+    text.split(japanese).forEach((part, i) => {
+      if (!part) return
+      if (i % 2) {
+        cjk ??= japaneseFont(doc)
+        const name = page.node.newFontDictionary('Japanese', cjk)
+        const chars = PDFHexString.of(PDFHexString.fromText(part).asString().slice(4))
+        page.pushOperators(
+          ...drawText(chars, {
+            x,
+            y: baseline,
+            font: name,
+            size,
+            color,
+            rotate: degrees(0),
+            xSkew: degrees(0),
+            ySkew: degrees(0),
+          }),
+        )
+      } else page.drawText(part, { x, y: baseline, font, size, color })
+      x += width(part, font, size)
+    })
+  }
+  function rule(color = hairline, thickness = 0.55, x = left) {
+    page.drawLine({ start: { x, y }, end: { x: right, y }, color, thickness })
+  }
+  function newPage() {
+    page = doc.addPage(PAGE)
+    y = PAGE[1] - left
+    if (modern) page.drawRectangle({ x: 0, y: PAGE[1] - 6, width: PAGE[0], height: 6, color: accent })
+    if (classic) {
+      rule(heading)
+      y -= 3
+      rule(heading)
+      y -= 16
+    }
+  }
+  const footer = lines(d.footer, available - 85, 8, false, muted)
+  const longFooter = footer.length > 5
+  const bottom = 48 + (longFooter ? 0 : Math.max(0, footer.length - 1) * 11)
+  function ensure(height: number) {
+    if (y - height < bottom) newPage()
+  }
+  function block(content: Line[], x = left, alignRight = false) {
+    for (const line of content) {
+      ensure(line.size + 5)
+      write(line, x, alignRight)
+      y -= line.size + 5
+    }
+  }
+  newPage()
+  const start = y
+  if (d.headerStyle === 'name') block(lines(d.businessName, 236, 17, true))
+  if (d.headerStyle === 'logo' && d.logoDataUrl) {
+    const logo = await (d.logoDataUrl.startsWith('data:image/png')
+      ? doc.embedPng(d.logoDataUrl)
+      : doc.embedJpg(d.logoDataUrl))
+    const size = logo.scaleToFit(160, 48)
+    page!.drawImage(logo, { x: left, y: y - size.height, ...size })
+    y -= size.height
+  }
+  const brandBottom = y
+  y = start
+  block(lines(layout.title, 280, 23, true, heading), right, true)
+  block(lines(d.subtitle, 280, 10, false, muted), right, true)
+  y -= 9
+  for (const [key, value] of layout.metadata) {
+    const parts = lines(value, 157)
+    for (const [i, part] of parts.entries()) {
+      ensure(15)
+      if (!i) write(lines(key, 100, 9, false, muted)[0], right - 232)
+      write(part, right, true)
+      y -= 15
+    }
+  }
+  if (layout.status) {
+    const status = layout.status
+    ensure(20)
+    const color =
+      status === 'paid' ? rgb(0.05, 0.39, 0.26) : status === 'overdue' ? rgb(0.65, 0.17, 0.15) : muted
+    const label = lines(status[0].toUpperCase() + status.slice(1), 90, 9, true, color)[0]
+    write(lines('Status', 100, 9, false, muted)[0], right - 232)
+    const x = right - label.width - 14
+    const fill = tintRgb(color)
+    for (const center of [x + 8, right - 8]) page!.drawCircle({ x: center, y: y - 6, size: 8, color: fill })
+    page!.drawRectangle({ x: x + 8, y: y - 14, width: label.width - 2, height: 16, color: fill })
+    write(label, right - 7, true)
+    y -= 18
+  }
+  if (doc.getPageCount() === 1) y = Math.min(y, brandBottom)
+  y -= classic ? 28 : 20
+  const addresses = layout.addresses.map(([label, value]) => [
+    ...lines(label, 162, 9, true, heading),
+    ...lines(value, 162),
+  ])
+  const amount = [...lines(layout.amountLabel, 168, 9, true, heading), ...lines(layout.total, 168, 19, true)]
+  ensure(54)
+  for (let i = 0; i < Math.max(amount.length, ...addresses.map((a) => a.length)); i++) {
+    const height = i >= 1 && i < amount.length - 1 ? 24 : 15
+    ensure(height)
+    addresses.forEach((address, index) => write(address[i], left + index * 182))
+    write(amount[i], right, true)
+    y -= height
+  }
+  y -= classic ? 30 : 20
+  const widths = invoice.showHours ? [242, 86, 94, 110] : [402, 130]
+  function drawRow(cells: Line[][], i: number) {
+    let x = left
+    cells.forEach((cell, index) => {
+      write(cell[i], index ? x + widths[index] - 7 : x + 7, index !== 0)
+      x += widths[index]
+    })
+  }
+  const labels = invoiceColumns(invoice.showHours).map((key, i) =>
+    lines(d.columnLabels[key], widths[i] - 14, 9, true, heading),
+  )
+  const labelCount = Math.max(1, ...labels.map((c) => c.length))
+  const headerHeight = labelCount * 13 + 14
+  function tableHeader() {
+    if (modern)
+      page.drawRectangle({
+        x: left,
+        y: y - headerHeight,
+        width: available,
+        height: headerHeight,
+        color: tintRgb(accent),
       })
+    else rule(classic ? heading : hairline)
+    y -= 7
+    for (let i = 0; i < labelCount; i++) {
+      drawRow(labels, i)
+      y -= 13
+    }
+    y -= 7
+    rule(modern ? accent : classic ? heading : hairline, modern ? 1.3 : 0.55)
+  }
+  ensure(headerHeight + 58)
+  tableHeader()
+  for (const [index, item] of d.lineItems.entries()) {
+    const quantity = String(lineQuantity(item)) + (d.showUnit && item.unit ? ' ' + item.unit : '')
+    const cells = [
+      [
+        ...lines(item.title, widths[0] - 14, 10, true),
+        ...lines(item.description, widths[0] - 14, 9, false, muted),
+      ],
+      ...(invoice.showHours
+        ? [lines(quantity, widths[1] - 14), lines(money(item.rateCents, invoice.currency), widths[2] - 14)]
+        : []),
+      lines(money(computeLineCents(item), invoice.currency), 96, 10, true),
+    ]
+    const count = Math.max(...cells.map((c) => c.length))
+    const last = index === d.lineItems.length - 1
+    const keepWithTotal = last ? 46 + layout.adjustments.length * 18 : 0
+    if (index && y - bottom < Math.min(count * 14 + 12, 54) + keepWithTotal) {
+      newPage()
+      tableHeader()
+    }
+    y -= 6
+    for (let i = 0; i < count; i++) {
+      if (y - bottom < 20 + (i === count - 1 ? keepWithTotal : 0)) {
+        newPage()
+        tableHeader()
+        y -= 6
+      }
+      drawRow(cells, i)
       y -= 14
     }
     y -= 6
+    rule(classic ? heading : hairline)
   }
-  ensure(48)
-  row([labels.description, ...(invoice.showHours ? [labels.quantity, labels.rate] : []), labels.amount], true)
-  for (const line of d.lineItems) {
-    const quantity = line.minutes === undefined ? line.quantity : Number((line.minutes / 60).toFixed(4))
-    const units = d.showUnit && line.unit ? ' ' + line.unit : ''
-    row([
-      [line.title, line.description].filter(Boolean).join('\n'),
-      ...(invoice.showHours ? [String(quantity) + units, amount(line.rateCents)] : []),
-      amount(computeLineCents(line)),
-    ])
+  y -= 10
+  ensure(36 + layout.adjustments.length * 18)
+  for (const [label, value] of layout.adjustments) {
+    const keys = lines(label, 164, 10, false, muted)
+    const values = lines(value, 127)
+    for (let i = 0; i < Math.max(keys.length, values.length); i++) {
+      ensure(16)
+      write(keys[i], right - 310)
+      write(values[i], right - 7, true)
+      y -= 16
+    }
+    y -= 2
   }
-  const totals = computeInvoiceTotals(d.lineItems, d.discount, d.tax)
-  ensure(90)
-  page.drawLine({ start: { x: MARGIN, y }, end: { x: MARGIN + AVAIL, y }, thickness: 0.6, color: color.line })
-  y -= 20
-  if (totals.discountCents || d.tax.rate) block('Subtotal  ' + amount(totals.subtotalCents))
-  if (totals.discountCents) block(d.discount.label + '  −' + amount(totals.discountCents))
-  if (d.tax.rate) block(`${d.tax.label} (${d.tax.rate}%)  ${amount(totals.taxCents)}`)
-  if (d.tax.taxNumber) block(d.tax.taxNumber)
-  block(d.totalLabel + '  ' + amount(invoice.amountCents), true, 14)
-  section(d.detailsLabel, invoice.details)
-  section(d.notesLabel, d.notes)
-  block(d.footer, false, 9)
+  const totalColor = modern ? onAccent : heading
+  const keys = lines(layout.totalLabel, 150, 13, true, totalColor)
+  const values = lines(layout.total, 148, 13, true, totalColor)
+  const count = Math.max(keys.length, values.length)
+  const height = count * 18 + 14
+  ensure(height + 4)
+  y -= 4
+  if (modern) page!.drawRectangle({ x: right - 318, y: y - height, width: 318, height, color: accent })
+  else rule(heading, 0.75, right - 318)
+  y -= 7
+  for (let i = 0; i < count; i++) {
+    write(keys[i], right - 310)
+    write(values[i], right - 7, true)
+    y -= 18
+  }
+  y -= 7
+  for (const [label, value] of layout.sections) {
+    y -= 18
+    ensure(29)
+    block(lines(label, available, 9, true, heading))
+    block(lines(value, available))
+  }
+  if (longFooter) {
+    y -= 16
+    block(footer)
+  }
+  const pages = doc.getPages()
+  pages.forEach((p, i) => {
+    page = p
+    y = bottom - 14
+    rule()
+    y -= 7
+    write(lines('Page ' + (i + 1) + ' of ' + pages.length, 85, 8, false, muted)[0], right, true)
+    if (!longFooter)
+      for (const line of footer) {
+        write(line, left)
+        y -= 11
+      }
+  })
 }

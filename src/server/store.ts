@@ -630,8 +630,8 @@ export class Store {
     switch (a.op) {
       case 'markPaid':
         this.q(
-          'UPDATE wb_invoices SET paid_at=coalesce(paid_at,?),payment_note=?,revision=revision+1 WHERE id=?',
-          now,
+          'UPDATE wb_invoices SET paid_at=?,payment_note=?,revision=revision+1 WHERE id=?',
+          a.paidAt ?? invoice.paidAt ?? this.today(now),
           a.paymentNote ?? invoice.paymentNote ?? '',
           id,
         )

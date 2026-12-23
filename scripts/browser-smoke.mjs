@@ -92,6 +92,12 @@ try {
   }
   await nav('Settings').click()
   await page.getByLabel('Business name', { exact: true }).fill('Acme Studio')
+  await page
+    .getByLabel('Business details')
+    .fill('Acme Studio\n100 Example Avenue, Suite 4\nSpringfield, OR 97000')
+  await page
+    .getByLabel('Default payment details')
+    .fill('Please pay by bank transfer using the invoice number as the reference.')
   await page.getByRole('combobox', { name: 'Week starts on' }).click()
   await page.getByRole('option', { name: 'Monday' }).click()
   await button('Save billing defaults').click()
@@ -271,8 +277,10 @@ try {
   await override.fill('')
   await expect(dialog).toContainText('$1,960.00')
   await button('Create draft invoice').click()
-  await expect(page).toHaveURL(origin + '/invoices')
-  await expect(page.locator('.list').filter({ hasText: name })).toContainText('$1,960.00')
+  await expect(page).toHaveURL(/\/invoices\/[\w-]+$/)
+  const timeDraft = page.url()
+  await expect(page.locator('.paper-total')).toContainText('$1,960.00')
+  await expect(page.getByLabel('Bill to', { exact: true })).toHaveValue(/Kettle/)
   await nav('Time tracking').click()
   const billed = page.locator('.day-row').filter({ hasText: note })
   await expect(billed).toContainText('Billed')
@@ -281,6 +289,234 @@ try {
   await button('Week').click()
   await expect(dev).toHaveJSProperty('readOnly', true)
   console.log('Selected invoice, timer pause/reload/resume/log, all formats, draft, billed locks ok')
+  const evidence = process.env.WAVEBOOK_SCREENSHOTS
+  async function capture(file, height, width = 1360) {
+    await page.setViewportSize({ width, height })
+    await page.evaluate(async () => {
+      await document.fonts.ready
+      window.scrollTo(0, 0)
+    })
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), file + ' overflows')
+    if (evidence) await page.screenshot({ path: join(evidence, 'pr4-' + file + '.png') })
+  }
+  const field = (label) => page.getByLabel(label, { exact: true })
+  const confirm = async (action) => {
+    await button(action).click()
+    await page.getByRole('alertdialog').getByRole('button', { name: action, exact: true }).click()
+  }
+  const offset = (days) => new Date(Date.parse(today) + days * 86400000).toISOString().slice(0, 10)
+  await nav('Invoices').click()
+  await button('From unbilled time').click()
+  await expect(dialog.getByRole('radio', { name: /Kettle/ })).toBeDisabled()
+  await button('Cancel').click()
+  await button('New invoice').click()
+  await dialog.getByRole('combobox', { name: 'Client' }).click()
+  await page.getByRole('option', { name, exact: true }).click()
+  await button('Create draft invoice').click()
+  await expect(page).toHaveURL(/\/invoices\/[\w-]+$/)
+  const draftUrl = page.url()
+  assert.notEqual(timeDraft, draftUrl)
+  await expect(field('Bill to')).toHaveValue(name + '\n1 Example Road\nSeattle, WA\nbilling@example.org')
+  await expect(field('Business details')).toHaveValue(/Acme Studio/)
+  await expect(field('Invoice title')).toHaveValue('INVOICE')
+  await expect(field('Due date')).toHaveValue(offset(30))
+  await expect(page.locator('.paper-brand')).toBeEmpty()
+  await button('Net 14').click()
+  await expect(field('Due date')).toHaveValue(offset(14))
+  await button('Clear').click()
+  await expect(field('Due date')).toHaveValue('')
+  await button('Add line item').click()
+  await choose('Discount type', 'Percent %')
+  const edits = {
+    'Invoice title': 'TAX INVOICE',
+    Subtitle: 'Website redesign',
+    'Invoice #': 'INV-0042',
+    'PO #': 'PO-6231',
+    'Issue date': offset(-21),
+    'Due date': offset(-7),
+    'From label': 'Supplier',
+    'Bill to label': 'Billed to',
+    'description column label': 'Services',
+    'quantity column label': 'Hours',
+    'rate column label': 'Hourly rate',
+    'amount column label': 'Line total',
+    'Line 1 title': 'Design',
+    'Line 1 description': 'Homepage wireframes\nResponsive layouts',
+    'Line 1 quantity': '16',
+    'Line 1 unit': 'hrs',
+    'Line 1 rate': '120',
+    'Line 2 title': 'Development',
+    'Line 2 description': 'Storefront implementation',
+    'Line 2 quantity': '12',
+    'Line 2 unit': 'hrs',
+    'Line 2 rate': '140',
+    'Discount value': '10',
+    'Discount label': 'Partner discount',
+    'Tax label': 'Sales Tax',
+    'Tax rate (%)': '8.25',
+    'Tax number': 'OR-12345',
+    'Total label': 'Total due',
+    'Payment details label': 'Payment instructions',
+    'Notes label': 'Project notes',
+    Notes: 'Thank you for working with us.',
+    Footer: 'Acme Studio · Springfield, Oregon',
+    'Accent color': '#135b52',
+  }
+  for (const [label, value] of Object.entries(edits)) await field(label).fill(value)
+  await button('Move line 2 up').click()
+  await expect(field('Line 1 title')).toHaveValue('Development')
+  await expect(button('Move line 1 up')).toBeDisabled()
+  await button('Move line 1 down').click()
+  const paper = page.locator('.invoice-paper')
+  await choose('Template', 'Modern')
+  await expect(paper).toHaveCSS('border-top-width', '6px')
+  await choose('Template', 'Plain')
+  await expect(paper).toHaveCSS('border-top-width', '1px')
+  await expect(page.getByText('Unsaved changes')).toBeVisible()
+  await expect(paper.locator('.paper-total')).toContainText('$3,507.30')
+  await button('Save draft').click()
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+  await page.reload()
+  for (const [label, value] of Object.entries(edits)) await expect(field(label)).toHaveValue(value)
+  await expect(page.getByRole('combobox', { name: 'Discount type' })).toHaveText('Percent %')
+  await expect(page.getByRole('combobox', { name: 'Template' })).toHaveText('Plain')
+  await expect(paper.locator('.paper-total')).toContainText('$3,507.30')
+  await button('Save as defaults').click()
+  await expect(page.getByText('Saved as billing defaults')).toBeVisible()
+  await capture('draft-editor', 1200)
+  await capture('mobile-draft', 844, 390)
+  await page.setViewportSize({ width: 1360, height: 1100 })
+  const event = page.waitForEvent('download')
+  await button('Download PDF').click()
+  const pdf = await event
+  assert.equal(
+    readFileSync(await pdf.path())
+      .subarray(0, 5)
+      .toString(),
+    '%PDF-',
+  )
+  if (evidence) await pdf.saveAs(join(evidence, 'pr4-invoice.pdf'))
+  console.log(
+    'Direct time draft, standalone defaults, edits, reorder, discount, tax, reload, mobile and PDF ok',
+  )
+  await field('Notes').fill('Thank you for working with us. Please keep a copy for your records.')
+  await confirm('Issue invoice')
+  await expect(paper).toContainText('Please keep a copy for your records.')
+  await expect(page.locator('.invoice-header .invoice-status')).toHaveText('Overdue')
+  await expect(page.locator('main input,main textarea,main [role=combobox]')).toHaveCount(0)
+  await expect(paper).toContainText('TAX INVOICE')
+  await expect(paper).not.toContainText('WaveBook')
+  await expect(paper).toContainText('OR-12345')
+  await capture('issued-view', 1100)
+  await capture('mobile-issued', 844, 390)
+  await page.setViewportSize({ width: 1360, height: 960 })
+  await nav('Back to invoices').click()
+  const kpi = (name) => page.locator('.invoice-kpis button').filter({ hasText: name })
+  await expect(kpi('Overdue')).toContainText('$3,507.30')
+  await expect(kpi('Outstanding')).toContainText('$3,507.30')
+  await expect(kpi('Draft')).toContainText('$1,960.00')
+  await kpi('Overdue').click()
+  await expect(page).toHaveURL(/status=overdue/)
+  await expect(page.locator('.invoices-table tbody tr')).toHaveCount(1)
+  await kpi('Overdue').click()
+  await field('Search invoices').fill('PO-6231')
+  await choose('Client', name)
+  await choose('Status', 'Outstanding')
+  await button('Date Range, All Dates').click()
+  await choose('Preset', 'This Year')
+  await button('Apply').click()
+  await expect(page).toHaveURL(/from=/)
+  await page.reload()
+  await expect(field('Search invoices')).toHaveValue('PO-6231')
+  await expect(page.getByRole('combobox', { name: 'Status' })).toHaveText('Outstanding')
+  await button('Clear filters').click()
+  await nav('View').click()
+  await button('Mark as sent').click()
+  await expect(button('Mark as sent')).toHaveCount(0)
+  await button('Create share link').click()
+  await expect(field('Link')).toHaveValue(/^http:\/\/127\.0\.0\.1:\d+\/i\/[\w-]+$/)
+  const firstLink = await field('Link').inputValue()
+  await page.reload()
+  await expect(page.getByText(/An active share link exists/)).toBeVisible()
+  await confirm('Replace link')
+  await expect(field('Link')).toBeVisible()
+  assert.notEqual(await field('Link').inputValue(), firstLink)
+  await confirm('Revoke link')
+  await expect(button('Create share link')).toBeVisible()
+  async function pay() {
+    await button('Mark as paid').click()
+    await expect(dialog.getByLabel('Paid date')).toHaveValue(today)
+    await dialog.getByLabel('Paid date').fill(offset(-1))
+    await dialog.getByLabel('Payment note').fill('ACH transfer')
+    await dialog.getByRole('button', { name: 'Mark as paid' }).click()
+    await expect(page.locator('.invoice-header .invoice-status')).toHaveText('Paid')
+    await expect(page.locator('.invoice-lock')).toContainText(offset(-1) + ' · ACH transfer')
+    await expect(paper).not.toContainText('ACH transfer')
+  }
+  await pay()
+  await confirm('Mark as unpaid')
+  await expect(page.locator('.invoice-header .invoice-status')).toHaveText('Overdue')
+  await pay()
+  await nav('Back to invoices').click()
+  await expect(kpi('Overdue')).toContainText('$0.00')
+  await expect(kpi('Outstanding')).toContainText('$0.00')
+  await expect(kpi('Paid')).toContainText('$3,507.30')
+  await capture('invoices-list', 960)
+  await capture('mobile', 844, 390)
+  assert.equal(await nav('INV-0042').evaluate((el) => el.getClientRects().length), 1)
+  await page.setViewportSize({ width: 1360, height: 960 })
+  await nav('Edit draft').click()
+  await expect(page).toHaveURL(timeDraft)
+  await field('Currency').fill('EUR')
+  await button('Save draft').click()
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+  await nav('Back to invoices').click()
+  await expect(kpi('Draft')).toContainText('$0.00')
+  await choose('Currency', 'EUR')
+  await expect(kpi('Draft')).toContainText('€1,960.00')
+  await expect(kpi('Paid')).toContainText('€0.00')
+  await nav('Edit draft').click()
+  await confirm('Discard draft')
+  await expect(page).toHaveURL(origin + '/invoices')
+  await button('From unbilled time').click()
+  await expect(dialog.getByRole('radio', { name: /Kettle/ })).toBeEnabled()
+  await dialog.getByRole('radio', { name: /Kettle/ }).click()
+  await button('Review unbilled time').click()
+  await button('Create draft invoice').click()
+  await expect(field('Tax rate (%)')).toHaveValue('8.25')
+  await expect(field('Footer')).toHaveValue(edits.Footer)
+  await expect(field('Notes')).toHaveValue(edits.Notes)
+  await choose('Top-left header', 'Business name')
+  await expect(field('Business name')).toHaveValue('Acme Studio')
+  const logo = await header.locator('.brand-plain').screenshot()
+  await choose('Top-left header', 'Logo')
+  await paper
+    .locator('input[type=file]')
+    .setInputFiles({ name: 'logo.png', mimeType: 'image/png', buffer: logo })
+  await expect(paper.getByRole('img', { name: 'Business logo' })).toBeVisible()
+  await button('Remove logo').click()
+  await expect(paper.getByRole('img')).toHaveCount(0)
+  await choose('Top-left header', 'Plain (none)')
+  await choose('Font', 'Serif')
+  await choose('Template', 'Classic')
+  await page.getByRole('checkbox', { name: 'Show quantity and rate columns' }).click()
+  await expect(paper.locator('thead th')).toHaveCount(2)
+  await field('Invoice #').fill('TIME-0043')
+  await confirm('Issue invoice')
+  await expect(paper).toHaveClass(/classic serif/)
+  await expect(paper.locator('thead th')).toHaveCount(2)
+  await expect(page.getByText('6 time entries locked to this invoice.')).toBeVisible()
+  await nav('View billed time').click()
+  await expect(page).toHaveURL(/time-tracking\?view=all&status=billed/)
+  await expect(rows.filter({ hasText: note }).last()).toContainText('Billed')
+  // Leave the shared test workspace at the original zero tax rate for the domain smoke fixture.
+  await nav('Settings').click()
+  await field('Tax rate (%)').fill('0')
+  await button('Save billing defaults').click()
+  await expect(page.getByRole('status')).toHaveText('Billing defaults saved.')
+  console.log(
+    'Issue lock, overdue, list filters, link rotation, paid/unpaid, KPI currencies and discard release ok',
+  )
 } finally {
   await browser.close()
 }

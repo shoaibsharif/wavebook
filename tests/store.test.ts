@@ -522,3 +522,21 @@ test('read returns 200 entries and 25 invoices with all 200 claims', async (t) =
   assert.equal(state.invoices.length, 25)
   assert.equal(state.invoices.flatMap((i) => i.entryIds).length, 200)
 })
+
+test('payment dates default locally, allow corrections and restore alongside legacy timestamps', async () => {
+  const { store, run, standalone } = await setup()
+  const id = await standalone()
+  await run({ op: 'issueInvoice', id })
+  await rejects(run({ op: 'markPaid', id, paidAt: '2026-02-29' }), /paidAt/)
+  await run({ op: 'markPaid', id })
+  assert.equal(store.read().invoices[0].paidAt, new Date().toISOString().slice(0, 10))
+  await run({ op: 'markPaid', id, paidAt: '2026-02-28', paymentNote: 'ACH transfer' })
+  await run({ op: 'markPaid', id })
+  const backup = store.backup()
+  const restored = new Store(memoryStorage())
+  restored.restore(backup)
+  assert.equal(restored.read().invoices[0].paidAt, '2026-02-28')
+  assert.equal(restored.read().invoices[0].paymentNote, 'ACH transfer')
+  backup.invoices[0].paidAt = '2026-02-28T12:00:00Z'
+  new Store(memoryStorage()).restore(backup)
+})

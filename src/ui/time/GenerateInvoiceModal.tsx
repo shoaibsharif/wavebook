@@ -156,15 +156,16 @@ function Review({
   const totals = computeInvoiceTotals(lines, discount, tax)
   const currency = client?.currency ?? billing.defaultCurrency
   async function create() {
-    await run({
+    const { id } = await run({
       op: 'draftInvoice',
+      design: { title: 'INVOICE' },
       clientId: client?.id ?? null,
       entryIds: chosen.map((e) => e.id),
       format,
       explicitRateCents,
     })
     close()
-    await navigate({ to: '/invoices' })
+    await navigate({ to: '/invoices/$invoiceId', params: { invoiceId: id } })
   }
   return (
     <div className="stack invoice-review">

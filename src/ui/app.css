@@ -1,5 +1,6 @@
 @import 'tailwindcss' source('../');
 @import './time.css';
+@import './invoice.css';
 :root {
   font-family: 'DM Sans Variable', sans-serif;
   color: #15294c;

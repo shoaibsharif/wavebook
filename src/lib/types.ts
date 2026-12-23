@@ -122,7 +122,7 @@ export type Action =
 export type InvoiceChange =
   | ({ op: 'editDraft'; id: string; expectedRevision: number } & InvoiceFields)
   | { op: 'discardInvoice' | 'issueInvoice'; id: string; expectedRevision?: number }
-  | { op: 'markPaid'; id: string; paymentNote?: string }
+  | { op: 'markPaid'; id: string; paidAt?: string; paymentNote?: string }
   | { op: 'markSent' | 'markUnpaid' | 'invoiceLink' | 'invoiceRevoke'; id: string }
 
 export type Outcome = { id: string; token?: string }

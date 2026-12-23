@@ -1,27 +1,6 @@
-import { createFileRoute } from '@tanstack/react-router'
-import { useWorkspace } from '../ui/Workspace'
-import { money } from '../lib/invoice'
+import { createFileRoute, Outlet } from '@tanstack/react-router'
+
 export const Route = createFileRoute('/_workspace/invoices')({
   head: () => ({ meta: [{ title: 'Invoices' }] }),
-  component: Page,
+  component: Outlet,
 })
-
-function Page() {
-  const { state } = useWorkspace()
-  return (
-    <div className="stack">
-      <h1>Invoices</h1>
-      <div className="panel inset">
-        {!state.invoices.length && <p>No invoices yet.</p>}
-        {state.invoices.map((i) => (
-          <div className="list" key={i.id}>
-            <span>
-              {i.number ?? 'Draft'} · {i.client}
-            </span>
-            <span>{money(i.amountCents, i.currency)}</span>
-          </div>
-        ))}
-      </div>
-    </div>
-  )
-}

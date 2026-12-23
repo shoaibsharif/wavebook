@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { PDFDocument, PDFPage } from 'pdf-lib'
+import { PDFDocument, PDFPage, PDFRawStream, decodePDFRawStream } from 'pdf-lib'
 import { invoicePdf } from '../src/lib/download'
 import { buildInitialDesign } from '../src/lib/invoice'
 import type { Invoice, PublicInvoice } from '../src/lib/types'
@@ -33,12 +33,23 @@ async function render(invoice: Invoice | PublicInvoice) {
   try {
     const bytes = await invoicePdf(invoice)
     const doc = await PDFDocument.load(bytes, { updateMetadata: false })
-    const text = drawn.join('\n')
+    const text = drawn.join(' ')
     assert.doesNotMatch(
       [doc.getTitle(), doc.getProducer(), doc.getCreator(), text].join(' '),
-      /WaveBook|private/i,
+      /Wave\s*Book|private/i,
     )
-    return { text, pages: doc.getPageCount() }
+    const objects = doc.context.enumerateIndirectObjects().map(([, obj]) => obj)
+    const resources = objects
+      .map((obj) => (obj instanceof PDFRawStream ? obj.dict.toString() : obj.toString()))
+      .join(' ')
+    const streams = objects.filter(
+      (obj): obj is PDFRawStream =>
+        obj instanceof PDFRawStream && !obj.dict.toString().includes('/Subtype /Image'),
+    )
+    const content = streams
+      .map((obj) => Buffer.from(decodePDFRawStream(obj).decode()).toString('latin1'))
+      .join(' ')
+    return { text, pages: doc.getPageCount(), resources, content }
   } finally {
     PDFPage.prototype.drawText = original
   }
@@ -84,3 +95,99 @@ test('public invoice hides hours and rate when disabled, including on continuati
   assert.match(text, /\$150\.00/)
   assert.doesNotMatch(text, /Quantity|Rate|1\.5 hrs|\$100\.00/)
 })
+
+test('plain leaves the top left empty and honors cleared fields, hidden units and custom labels', async () => {
+  const { text, content } = await render({
+    ...shared,
+    business: '',
+    design: {
+      ...design,
+      title: 'INVOICE',
+      businessName: 'Hidden sender',
+      billTo: '',
+      showUnit: false,
+      columnLabels: { description: 'Service', quantity: 'Count', rate: 'Price', amount: 'Value' },
+      detailsLabel: 'Bank instructions',
+      notes: 'Hello',
+      notesLabel: 'Memo',
+      subtitle: 'Milestone',
+      poNumber: 'PO-7',
+    },
+  })
+  assert.doesNotMatch(text, /Hidden sender|Agency|From|Bill to|hrs/)
+  assert.doesNotMatch(content, /612 0 l/)
+  for (const needle of [
+    'INVOICE',
+    'Milestone',
+    'PO-7',
+    'Service Count Price Value',
+    'Bank instructions',
+    'Memo Hello',
+    'Page 1 of 1',
+  ])
+    assert(text.includes(needle), needle)
+})
+
+const png =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+test('modern PDF embeds a PNG and renders a discounted, taxed and paid invoice', async () => {
+  const { text, resources, content } = await render({
+    ...shared,
+    paidAt: today,
+    amountCents: 14614,
+    design: {
+      ...design,
+      template: 'modern',
+      accent: '#236789',
+      headerStyle: 'logo',
+      logoDataUrl: png,
+      discount: { type: 'percent', value: 10, label: 'Partner' },
+      tax: { label: 'Sales Tax', rate: 8.25, taxNumber: 'OR-12345' },
+      lineItems: [{ ...line, description: 'Discovery\nResearch' }],
+    },
+  })
+  assert.match(resources, /\/Subtype \/Image/)
+  assert.match(content, /612 0 l/)
+  for (const needle of [
+    'Paid',
+    'Amount Paid (USD)',
+    'Discovery Research',
+    'Subtotal $150.00',
+    'Partner (10%) −$15.00',
+    'Sales Tax (8.25%)',
+    'OR-12345',
+    '$11.14',
+    'Total paid $146.14',
+  ])
+    assert(text.includes(needle), needle)
+  assert.doesNotMatch(text, /Amount Due/)
+})
+
+for (const font of ['serif', 'mono'] as const) {
+  test('classic ' + font + ' uses Unicode fallback, fixed discount and repeated headers', async () => {
+    const { text, resources, content, pages } = await render({
+      ...shared,
+      amountCents: 14000,
+      design: {
+        ...design,
+        template: 'classic',
+        font,
+        headerStyle: 'name',
+        businessName: 'Ångström Labs 日本',
+        discount: { type: 'fixed', value: 1000, label: 'Credit' },
+        footer: 'Thank you',
+        lineItems: [{ ...line, description: 'Work\n'.repeat(120) + 'Завершено' }],
+      },
+    })
+    assert(pages >= 3)
+    assert.match(resources, font === 'serif' ? /Times-Roman/ : /Courier/)
+    assert.match(resources, /NotoSans/)
+    assert.match(text, /Ångström Labs/)
+    assert.match(content, /<65E5672C> Tj/i)
+    assert.match(text, /Завершено/)
+    assert.match(text, /Credit −\$10.00 Total \$140.00/)
+    assert.equal(text.match(/Description Quantity Rate Amount/g)?.length, pages)
+    assert.equal(text.match(/Thank you/g)?.length, pages)
+    assert(text.includes('Page ' + pages + ' of ' + pages))
+  })
+}
