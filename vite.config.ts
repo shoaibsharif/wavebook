@@ -9,7 +9,12 @@ export default defineConfig({
   resolve: { dedupe: ['react', 'react-dom'] },
   optimizeDeps: { include: [...shared, 'pdf-lib', '@pdf-lib/fontkit'] },
   environments: { ssr: { optimizeDeps: { include: shared } } },
-  plugins: [cloudflare({ viteEnvironment: { name: 'ssr' } }), tanstackStart(), react(), tailwindcss()],
+  plugins: [
+    cloudflare({ viteEnvironment: { name: 'ssr' } }),
+    tanstackStart({ router: { enableRouteTreeFormatting: false } }),
+    react(),
+    tailwindcss(),
+  ],
   server: { port: 5173, strictPort: true },
   preview: { port: 5173, strictPort: true },
 })

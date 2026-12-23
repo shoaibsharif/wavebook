@@ -9,12 +9,12 @@ Use one installation per business. The Worker serves the app and MCP endpoint. A
 3. In [cloudflare.config.ts](../cloudflare.config.ts), set `worker.name` to a unique name. Choose a hostname that will reach this Worker. For a workers.dev installation, use your account's subdomain.
 4. Create an untracked file called `.env.production.local` in the repository root. Restrict access to your account. Fill in the four settings below.
 
-| Name | Value |
-| --- | --- |
-| `WAVEBOOK_ORIGIN` | Exact HTTPS origin such as `https://wavebook.your-subdomain.workers.dev`. Omit the path and trailing slash. |
-| `WAVEBOOK_TIMEZONE` | IANA time zone such as `America/Chicago`. This controls today's date in the tracker. |
-| `WAVEBOOK_SETUP_KEY` | A new random value for the first owner setup |
-| `BETTER_AUTH_SECRET` | A separate, stable random value for Better Auth |
+| Name                 | Value                                                                                                       |
+| -------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `WAVEBOOK_ORIGIN`    | Exact HTTPS origin such as `https://wavebook.your-subdomain.workers.dev`. Omit the path and trailing slash. |
+| `WAVEBOOK_TIMEZONE`  | IANA time zone such as `America/Chicago`. This controls today's date in the tracker.                        |
+| `WAVEBOOK_SETUP_KEY` | A new random value for the first owner setup                                                                |
+| `BETTER_AUTH_SECRET` | A separate, stable random value for Better Auth                                                             |
 
 Use the `NAME=value` format in [.dev.vars.example](../.dev.vars.example). Run `openssl rand -hex 32` twice to generate independent random values. Keep them in a password manager. Never reuse the development values or commit a populated file.
 

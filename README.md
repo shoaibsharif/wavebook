@@ -49,6 +49,8 @@ WaveBook supports one owner per installation. A TanStack Start app runs on a Clo
 
 Invoices use one hourly rate and currencies with two decimal places. WaveBook leaves email delivery, tax calculations, credits, and payments to you.
 
+Run `npm run lint` for Oxlint and `npm run format` for Oxfmt.
+
 Read the [architecture notes](docs/architecture.md) and [contribution guide](CONTRIBUTING.md) for the data model, tests, and browser checks.
 
 ## License

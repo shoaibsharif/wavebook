@@ -1,5 +1,0 @@
-src/routeTree.gen.ts
-src/server/auth-schema.ts
-src/server/auth-initial.json
-package-lock.json
-.cloudflare

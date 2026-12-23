@@ -30,11 +30,11 @@ Custom columns belong to the workspace. A new report starts with custom columns 
 
 Open **Share & export**. Clear **Pull requests** and select **Ticket**. The preview keeps the ticket number and removes PR links. Clear **Hours** to remove both the hours column and its total.
 
-| What you need | What to select | What WaveBook keeps |
-| --- | --- | --- |
-| A single file | **Download PDF** or **Export CSV** on the initial preview | The live entries only |
-| A report you can invoice later | **Save version**, then download the file | A private copy with a version number |
-| A link for your client | **Publish link**, then **Copy link** | A saved version with an active link |
+| What you need                  | What to select                                            | What WaveBook keeps                  |
+| ------------------------------ | --------------------------------------------------------- | ------------------------------------ |
+| A single file                  | **Download PDF** or **Export CSV** on the initial preview | The live entries only                |
+| A report you can invoice later | **Save version**, then download the file                  | A private copy with a version number |
+| A link for your client         | **Publish link**, then **Copy link**                      | A saved version with an active link  |
 
 For this walkthrough, choose **Save version**. Check that the report says **Private version. No active link.** Choose **Download PDF**. You can send the file yourself.
 

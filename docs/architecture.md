@@ -20,10 +20,10 @@ Edits carry the revision the writer last read. A stale revision fails, so an ass
 
 The browser preview and server both use the [report projection](../src/lib/report.ts). Saving checks the workspace revision against the preview, then writes two records together.
 
-| Record | Contents | Who uses it |
-| --- | --- | --- |
-| Report | Client, month, version, selected columns and rows, visible totals | The owner, downloads, and anyone with an active link |
-| Entry list | Entry IDs, revisions, and original minutes | The owner workspace for billing and change detection |
+| Record     | Contents                                                          | Who uses it                                          |
+| ---------- | ----------------------------------------------------------------- | ---------------------------------------------------- |
+| Report     | Client, month, version, selected columns and rows, visible totals | The owner, downloads, and anyone with an active link |
+| Entry list | Entry IDs, revisions, and original minutes                        | The owner workspace for billing and change detection |
 
 **Save version** creates both records. **Publish link** also creates a random link. Only a digest of the token goes into the link table. Replacing the link invalidates the old address. The public endpoint returns only the saved report.
 

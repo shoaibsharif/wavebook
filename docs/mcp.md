@@ -22,13 +22,13 @@ Open **Time tracking** and select Northstar. The tracker checks for changes when
 
 ## Tool reference
 
-| Tool | Scope | Result |
-| --- | --- | --- |
-| `list_clients` | `work:read` | Client IDs, names, and project names |
-| `list_columns` | `work:read` | Active custom column IDs, labels, and types |
-| `list_work` | `work:read` | Entries and total minutes for a `clientId` and `month` in `YYYY-MM` |
-| `log_work` | `work:read` and `work:write` | Saved entry ID, revision, and monthly total in minutes |
-| `update_work` | `work:read` and `work:write` | Entry ID, new revision, and updated monthly total in minutes |
+| Tool           | Scope                        | Result                                                              |
+| -------------- | ---------------------------- | ------------------------------------------------------------------- |
+| `list_clients` | `work:read`                  | Client IDs, names, and project names                                |
+| `list_columns` | `work:read`                  | Active custom column IDs, labels, and types                         |
+| `list_work`    | `work:read`                  | Entries and total minutes for a `clientId` and `month` in `YYYY-MM` |
+| `log_work`     | `work:read` and `work:write` | Saved entry ID, revision, and monthly total in minutes              |
+| `update_work`  | `work:read` and `work:write` | Entry ID, new revision, and updated monthly total in minutes        |
 
 The first two tools take no arguments. Read access covers every client, including custom values excluded from reports. Each entry's private note stays out of MCP. A grant with `offline_access` allows token refresh. No tool can publish a report, create an invoice, or delete an entry.
 
@@ -43,10 +43,7 @@ This example shows the arguments for `log_work`. Replace the sample client ID an
   "date": "2026-12-23",
   "description": "Improve checkout on mobile",
   "minutes": 390,
-  "prs": [
-    "https://github.com/example/shop/pull/50",
-    "https://github.com/example/shop/pull/51"
-  ],
+  "prs": ["https://github.com/example/shop/pull/50", "https://github.com/example/shop/pull/51"],
   "fields": { "ticket_column_id": "NS-284" }
 }
 ```
@@ -66,11 +63,11 @@ The update replaces the entry. Missing optional values clear the corresponding a
 
 ## Troubleshoot a connection
 
-| Symptom | What to check |
-| --- | --- |
-| Only three tools appear | Check for read-only access in **Settings**. Disconnect and authorize again to grant writes. |
-| Authorization redirects to the wrong host | Compare `WAVEBOOK_ORIGIN` with the browser's exact scheme, hostname, and port. |
-| A remote client cannot reach the server | Use the deployed HTTPS URL. A loopback address points to the client machine. |
-| The token stops working | Check that the grant still exists. Reconnect after restoring a backup. |
+| Symptom                                   | What to check                                                                               |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------- |
+| Only three tools appear                   | Check for read-only access in **Settings**. Disconnect and authorize again to grant writes. |
+| Authorization redirects to the wrong host | Compare `WAVEBOOK_ORIGIN` with the browser's exact scheme, hostname, and port.              |
+| A remote client cannot reach the server   | Use the deployed HTTPS URL. A loopback address points to the client machine.                |
+| The token stops working                   | Check that the grant still exists. Reconnect after restoring a backup.                      |
 
 The [integration test](../scripts/local-smoke.mjs) uses the official TypeScript MCP SDK to verify discovery, token refresh, edits, and retries.
