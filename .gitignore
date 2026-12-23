@@ -1,0 +1,17 @@
+node_modules/
+.env*
+.dev.vars*
+!.dev.vars.example
+.wrangler/
+.output/
+dist/
+.tanstack/
+.vite/
+test-results/
+*.log
+coverage/
+playwright-report/
+*.local
+backup*.json
+.cf/
+.cloudflare/
