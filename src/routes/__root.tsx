@@ -9,7 +9,7 @@ export const Route = createRootRoute({
     meta: [
       { charSet: 'utf-8' },
       { name: 'viewport', content: 'width=device-width, initial-scale=1' },
-      { title: 'WaveBook · Time tracking and invoices' },
+      { title: 'Time tracking and invoices' },
       { name: 'referrer', content: 'no-referrer' },
     ],
     links: [{ rel: 'icon', href: '/wave.svg' }],

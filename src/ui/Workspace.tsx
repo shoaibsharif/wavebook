@@ -1,9 +1,10 @@
 import { createContext, useContext, useEffect, useState } from 'react'
 import { Link, Outlet, useRouter } from '@tanstack/react-router'
-import { Settings as Gear, PlugZap } from 'lucide-react'
+import { Select, SelectContent, SelectLabel, SelectTrigger, SelectValue } from '@ui-sdk/react/select'
+import { Settings as Gear, PlugZap, ChevronDown } from 'lucide-react'
 import type { Client, Outcome, Run, Workspace } from '../lib/types'
 import { ClientEditor, type Status } from './Account'
-import { api, Brand } from './shared'
+import { api } from './shared'
 
 type Owner = Status & { owner: string }
 type WorkspaceContext = {
@@ -22,6 +23,7 @@ export function useWorkspace() {
 
 export function WorkspaceLayout({ status, state }: { status: Owner; state: Workspace }) {
   const router = useRouter()
+  const businessName = state.billing.businessName.trim()
   const [dialog, setDialog] = useState<Client | 'new'>()
   useEffect(
     () =>
@@ -64,12 +66,16 @@ export function WorkspaceLayout({ status, state }: { status: Owner; state: Works
   return (
     <>
       <header className="bar">
-        <Brand />
+        {businessName && (
+          <Link className="brand-plain" to="/time-tracking">
+            {businessName}
+          </Link>
+        )}
         <nav aria-label="Workspace">
           <Link to="/clients">Clients</Link>
           <Link to="/time-tracking">Time tracking</Link>
-          <Link to="/reports">Reports</Link>
           <Link to="/invoices">Invoices</Link>
+          <Link to="/reports">Reports</Link>
         </nav>
         <div className="row tools">
           <Link to="/settings" aria-label="Connect MCP" title="Connect MCP" className="icon">
@@ -88,9 +94,47 @@ export function WorkspaceLayout({ status, state }: { status: Owner; state: Works
           <Outlet />
         </Context.Provider>
         {dialog && (
-          <ClientEditor client={dialog === 'new' ? undefined : dialog} run={run} close={close} done={close} />
+          <ClientEditor
+            defaultCurrency={state.billing.defaultCurrency}
+            client={dialog === 'new' ? undefined : dialog}
+            run={run}
+            close={close}
+            done={close}
+          />
         )}
       </main>
     </>
+  )
+}
+
+export function SelectField<T extends string>({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string
+  value: T
+  options: Record<T, string>
+  onChange: (value: T) => void
+}) {
+  const items = (Object.keys(options) as T[]).map((key) => ({ value: key, label: options[key] }))
+  return (
+    <Select<T>
+      items={items}
+      value={value}
+      onValueChange={(next) => {
+        if (next !== null) onChange(next)
+      }}
+    >
+      <div className="select-field">
+        <SelectLabel>{label}</SelectLabel>
+        <SelectTrigger className="field row between">
+          <SelectValue />
+          <ChevronDown size={17} />
+        </SelectTrigger>
+      </div>
+      <SelectContent className="select-menu" sideOffset={5} />
+    </Select>
   )
 }

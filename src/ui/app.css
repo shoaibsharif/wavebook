@@ -246,9 +246,14 @@ h3 {
   min-width: 0;
 }
 label:has(.field) {
+  flex: 1;
+}
+label:has(.field),
+.select-field,
+.field-label {
+  min-width: 0;
   font-size: 14px;
   font-weight: 600;
-  flex: 1;
 }
 label > .field {
   display: block;
@@ -348,6 +353,197 @@ label > .field {
 .text-link:hover {
   text-decoration: underline;
 }
+.brand-plain {
+  min-width: 0;
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.035em;
+  color: var(--ink);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.actions {
+  gap: 9px;
+}
+.actions .btn {
+  min-height: 38px;
+  padding: 7px 17px;
+  font-size: 14px;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #edf4ff;
+  color: #2b528e;
+  font-size: 13px;
+  font-weight: 600;
+}
+.badge.archived {
+  background: #f2f3f6;
+  color: var(--sub);
+}
+.client-details {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px 5%;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.client-details > div {
+  min-width: 0;
+}
+.client-details .small {
+  margin-bottom: 5px;
+}
+.client-contact {
+  width: 42%;
+  color: var(--sub);
+}
+.client-contact .row {
+  font-size: 15px;
+  gap: 9px;
+}
+.client-contact .top {
+  margin-top: 7px;
+}
+.client-contact .top svg {
+  margin-top: 3px;
+}
+.client-contact span {
+  white-space: pre-line;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.project-list {
+  border-top: 1px solid var(--line);
+  padding-top: 18px;
+}
+.project-list .list:nth-child(2) {
+  border-top: none;
+}
+.field-label {
+  display: block;
+}
+.select-field .field,
+.logo-controls,
+.accent-controls {
+  margin-top: 6px;
+}
+.select-menu {
+  background: white;
+  border-radius: 10px;
+  padding: 5px;
+  width: var(--anchor-width);
+  max-height: var(--available-height);
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  box-shadow: 0 8px 24px #092d591a;
+}
+.select-menu [role='option'] {
+  padding: 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.select-menu [data-selected] {
+  color: var(--blue);
+  font-weight: 600;
+}
+.select-menu [data-highlighted] {
+  background: #eff5ff;
+}
+.billing-form {
+  min-width: 0;
+  margin-top: 16px;
+  gap: 16px;
+}
+.billing-section {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+.billing-section h3 {
+  margin-bottom: 8px;
+}
+.billing-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 24px;
+}
+.business-fields > .stack {
+  justify-content: space-between;
+}
+.logo-controls img {
+  height: 48px;
+  max-height: 48px;
+  max-width: 100px;
+  object-fit: contain;
+  border-radius: 6px;
+}
+.logo-controls .btn:focus-within,
+.picker:focus-within {
+  outline: 3px solid #8ebaff;
+  outline-offset: 3px;
+}
+.default-fields {
+  grid-template-columns: 1fr 1fr 1fr 1.25fr 1fr;
+  align-items: end;
+}
+.appearance-fields {
+  grid-template-columns: 1fr 1fr 2fr;
+}
+.tax-fields {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.accent-controls,
+.swatches {
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.accent-controls .field {
+  flex: 1;
+  min-width: 110px;
+}
+.swatch {
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  width: 32px;
+  height: 32px;
+  color: white;
+}
+.swatch[aria-pressed='true'] {
+  box-shadow:
+    0 0 0 2px white,
+    0 0 0 3px var(--sub);
+}
+.picker {
+  position: relative;
+  border: 1px solid #b9cae1;
+  color: var(--ink);
+}
+.picker input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+@media (max-width: 1000px) {
+  .default-fields {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .appearance-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .appearance-fields > :last-child {
+    grid-column: 1 / -1;
+  }
+}
 @media (max-width: 940px) {
   .bar {
     gap: 18px;
@@ -358,9 +554,6 @@ label > .field {
   }
   .avatar {
     margin-left: 0;
-  }
-  .tools a:first-child {
-    display: none;
   }
 }
 @media (max-width: 760px) {
@@ -377,8 +570,21 @@ label > .field {
     gap: 4px;
     font-size: 14px;
   }
-  .bar .brand:only-child {
-    padding-bottom: 12px;
+  .bar .brand-plain {
+    max-width: calc(100% - 134px);
+  }
+  .client-contact {
+    width: 100%;
+  }
+  .billing-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .appearance-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .actions .btn {
+    min-height: 40px;
+    padding: 8px 14px;
   }
   .main {
     padding-top: 23px;

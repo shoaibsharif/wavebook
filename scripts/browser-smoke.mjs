@@ -1,6 +1,6 @@
 import { chromium, expect } from '@playwright/test'
 import assert from 'node:assert/strict'
-const origin = 'http://127.0.0.1:5173'
+const origin = 'http://127.0.0.1:' + Number(process.env.WAVEBOOK_TEST_PORT ?? 5173)
 assert.equal((await (await fetch(origin + '/api/status')).json()).test, true)
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
 const page = await browser.newPage({ viewport: { width: 1360, height: 1160 } })
@@ -19,12 +19,19 @@ try {
   await expect(page.getByRole('heading', { name: 'Invoices', exact: true })).toBeVisible()
   await expect(page).toHaveURL(origin + '/invoices')
   await expect(nav('Invoices')).toHaveAttribute('aria-current', 'page')
+  const header = page.locator('header.bar')
+  await expect(header).not.toContainText('WaveBook')
+  await expect(header.locator('img[src="/wave.svg"]')).toHaveCount(0)
+  await expect(header.locator('nav a')).toHaveText(['Clients', 'Time tracking', 'Invoices', 'Reports'])
   await nav('Reports').click()
   await expect(page).toHaveURL(origin + '/reports')
+  await expect(page.getByRole('heading', { name: 'Reports', exact: true })).toBeVisible()
   await page.goBack()
   await expect(page).toHaveURL(origin + '/invoices')
+  await expect(page.getByRole('heading', { name: 'Invoices', exact: true })).toBeVisible()
   await page.goForward()
   await expect(page).toHaveURL(origin + '/reports')
+  await expect(page.getByRole('heading', { name: 'Reports', exact: true })).toBeVisible()
   await page.reload()
   await expect(page.getByRole('heading', { name: 'Reports', exact: true })).toBeVisible()
   await page.goto(origin + '/#invoices')
@@ -39,9 +46,46 @@ try {
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('Client name').fill('RM2')
   await dialog.getByLabel('Billing email').fill('billing@example.org')
+  await dialog.getByLabel('Billing address').fill('1 Example Road\nSeattle, WA')
+  await dialog.getByLabel('Default hourly rate').fill('125')
+  await dialog.getByLabel('Payment terms (days)').fill('30')
   await dialog.getByRole('button', { name: 'Add client' }).click()
-  await expect(page.getByRole('heading', { name: 'RM2' })).toBeVisible()
-  console.log('Sign-in, navigation, history, bookmarks and client creation ok')
+  const client = page.locator('section').filter({ has: page.getByRole('heading', { name: 'RM2' }) })
+  await client.getByRole('button', { name: 'Add project' }).click()
+  await dialog.getByLabel('Project name').fill('Website redesign')
+  await dialog.getByRole('combobox', { name: 'Billing method' }).click()
+  await page.getByRole('option', { name: 'Service rates' }).click()
+  await dialog.getByRole('button', { name: 'Add project' }).click()
+  await expect(client).toContainText('Website redesign')
+  await page.reload()
+  for (const text of [
+    'billing@example.org',
+    '1 Example Road',
+    'Seattle, WA',
+    '$125.00/hr USD',
+    'Net 30',
+    'Website redesign',
+    'Service rates',
+  ]) {
+    await expect(client).toContainText(text)
+  }
+  await nav('Settings').click()
+  await page.getByLabel('Business name', { exact: true }).fill('Acme Studio')
+  await page.getByRole('combobox', { name: 'Week starts on' }).click()
+  await page.getByRole('option', { name: 'Monday' }).click()
+  await button('Save billing defaults').click()
+  await expect(page.getByRole('status')).toHaveText('Billing defaults saved.')
+  await button('Add service').click()
+  await dialog.getByLabel('Service name').fill('Copywriting')
+  await dialog.getByLabel('Hourly rate').fill('120')
+  await dialog.getByRole('button', { name: 'Add service' }).click()
+  const service = page.locator('.list').filter({ hasText: 'Copywriting' })
+  await expect(service).toContainText('$120.00/hr')
+  await page.reload()
+  await expect(service).toContainText('Billable')
+  await expect(header.locator('.brand-plain')).toHaveText('Acme Studio')
+  await expect(page.getByRole('combobox', { name: 'Week starts on' })).toHaveText('Monday')
+  console.log('Sign-in, navigation, history, bookmarks, clients, projects, billing defaults and services ok')
 } finally {
   await browser.close()
 }

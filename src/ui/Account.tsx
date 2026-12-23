@@ -1,9 +1,20 @@
+import { Dialog, DialogClose, DialogContent, DialogTitle } from '@ui-sdk/react/dialog'
+import { X } from 'lucide-react'
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  createConfirm,
+} from '@ui-sdk/react/alert-dialog'
 import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
+import { Textarea } from '@ui-sdk/react/textarea'
 import { Link } from '@tanstack/react-router'
 import { useEffect, useState, type ReactNode } from 'react'
 import type { Client, Run } from '../lib/types'
-import { api, Brand, Checkbox, Modal, CopyLink, useTask, useConfirmation } from './shared'
+import { api, Brand, Checkbox, CopyLink, RateField, useTask } from './shared'
 export type Status = { owner?: string; setup: boolean; today: string; timezone: string }
 type Redirect = { url?: string }
 function AuthPanel({ children }: { children: ReactNode }) {
@@ -234,13 +245,46 @@ export function ResetPassword() {
     </AuthPanel>
   )
 }
+export function Modal({
+  initialFocus,
+  title,
+  onClose,
+  children,
+}: {
+  initialFocus?: string
+  title: string
+  onClose: () => void
+  children: ReactNode
+}) {
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose()
+      }}
+    >
+      <DialogContent className="wb-dialog" initialFocus={initialFocus}>
+        <div className="row between">
+          <DialogTitle>{title}</DialogTitle>
+          <DialogClose aria-label="Close" className="icon">
+            <X />
+          </DialogClose>
+        </div>
+        {children}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 export function ClientEditor({
   client,
+  defaultCurrency,
   run,
   done,
   close,
 }: {
   client?: Client
+  defaultCurrency: string
   run: Run
   done: (id: string) => void
   close: () => void
@@ -258,6 +302,8 @@ export function ClientEditor({
             rateCents: Math.round(Number(data.get('rate')) * 100),
             currency: String(data.get('currency')).toUpperCase(),
             email: String(data.get('email')).trim(),
+            billingAddress: String(data.get('billingAddress')).trim(),
+            paymentTermsDays: data.get('terms') === '' ? null : Number(data.get('terms')),
           }
           act(async () => {
             const result = await run(
@@ -269,25 +315,24 @@ export function ClientEditor({
       >
         <label>
           Client name
-          <Input className="field" required name="name" defaultValue={client?.name} />
+          <Input className="field" required name="name" maxLength={200} defaultValue={client?.name} />
         </label>
         <label>
           Billing email
-          <Input className="field" type="email" name="email" defaultValue={client?.email} />
+          <Input className="field" type="email" name="email" maxLength={320} defaultValue={client?.email} />
+        </label>
+        <label>
+          Billing address
+          <Textarea
+            className="field"
+            rows={3}
+            name="billingAddress"
+            maxLength={10000}
+            defaultValue={client?.billingAddress}
+          />
         </label>
         <div className="row">
-          <label>
-            Hourly rate
-            <Input
-              className="field"
-              name="rate"
-              type="number"
-              min="0"
-              step="0.01"
-              placeholder="Optional"
-              defaultValue={client && String(client.rateCents / 100)}
-            />
-          </label>
+          <RateField label="Default hourly rate" cents={client?.rateCents} />
           <label>
             Currency
             <Input
@@ -296,10 +341,24 @@ export function ClientEditor({
               required
               pattern="[A-Za-z]{3}"
               maxLength={3}
-              defaultValue={client?.currency ?? 'USD'}
+              defaultValue={client?.currency ?? defaultCurrency}
             />
           </label>
         </div>
+        <label>
+          Payment terms (days)
+          <Input
+            className="field"
+            type="number"
+            name="terms"
+            min="0"
+            max="365"
+            step="1"
+            placeholder="Business default"
+            defaultValue={client?.paymentTermsDays?.toString()}
+          />
+        </label>
+        <p className="small">Leave blank to use the business default. Enter 0 for due on receipt.</p>
         {error}
         <Button type="submit" disabled={busy} className="btn primary">
           {client ? 'Save client' : 'Add client'}
@@ -308,8 +367,33 @@ export function ClientEditor({
     </Modal>
   )
 }
+type Question = { title: string; description: string; action: string }
+
+function useConfirmation() {
+  const [ask] = useState(() => createConfirm<Question>())
+  const dialog = (
+    <AlertDialog controller={ask.controller}>
+      <AlertDialogContent<Question> className="wb-dialog">
+        {({ payload }) => (
+          <>
+            <AlertDialogTitle>{payload?.title}</AlertDialogTitle>
+            <AlertDialogDescription className="mb">{payload?.description}</AlertDialogDescription>
+            <div className="row justify-end">
+              <AlertDialogClose className="btn">Cancel</AlertDialogClose>
+              <AlertDialogClose className="btn primary" value="confirm">
+                {payload?.action}
+              </AlertDialogClose>
+            </div>
+          </>
+        )}
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+  return [ask, dialog] as const
+}
+
 type Connection = { id: string; name: string; scopes: string }
-export function Settings({ status }: { status: Status }) {
+export function Settings({ status, children }: { status: Status; children: ReactNode }) {
   const [password, setPassword] = useState<'idle' | 'editing' | 'saved'>('idle')
   const [ask, confirmation] = useConfirmation()
   const [apps, setApps] = useState<Connection[]>([])
@@ -322,6 +406,7 @@ export function Settings({ status }: { status: Status }) {
     <div className="stack">
       {confirmation}
       <h1>Settings</h1>
+      {children}
       <section className="panel inset row between wrap">
         <div>
           <h2>Password</h2>

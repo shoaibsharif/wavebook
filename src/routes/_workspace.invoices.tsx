@@ -2,7 +2,7 @@ import { createFileRoute } from '@tanstack/react-router'
 import { useWorkspace } from '../ui/Workspace'
 import { money } from '../lib/invoice'
 export const Route = createFileRoute('/_workspace/invoices')({
-  head: () => ({ meta: [{ title: 'Invoices · WaveBook' }] }),
+  head: () => ({ meta: [{ title: 'Invoices' }] }),
   component: Page,
 })
 

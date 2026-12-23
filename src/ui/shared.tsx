@@ -1,18 +1,9 @@
 import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
-import { useCallback, useRef, useState, type ReactNode } from 'react'
-import { Dialog, DialogClose, DialogContent, DialogTitle } from '@ui-sdk/react/dialog'
-import {
-  AlertDialog,
-  AlertDialogClose,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogTitle,
-  createConfirm,
-} from '@ui-sdk/react/alert-dialog'
+import { useCallback, useRef, useState } from 'react'
 import { Checkbox as Control, CheckboxIndicator } from '@ui-sdk/react/checkbox'
 import { Link } from '@tanstack/react-router'
-import { X, Copy, Check } from 'lucide-react'
+import { Copy, Check } from 'lucide-react'
 export async function api<T>(path: string, body?: unknown): Promise<T> {
   const res = await fetch(
     '/api/' + path,
@@ -32,62 +23,6 @@ export function Brand() {
     </Link>
   )
 }
-export function Modal({
-  initialFocus,
-  title,
-  onClose,
-  children,
-}: {
-  initialFocus?: string
-  title: string
-  onClose: () => void
-  children: ReactNode
-}) {
-  return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose()
-      }}
-    >
-      <DialogContent className="wb-dialog" initialFocus={initialFocus}>
-        <div className="row between">
-          <DialogTitle>{title}</DialogTitle>
-          <DialogClose aria-label="Close" className="icon">
-            <X />
-          </DialogClose>
-        </div>
-        {children}
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-type Question = { title: string; description: string; action: string }
-
-export function useConfirmation() {
-  const [ask] = useState(() => createConfirm<Question>())
-  const dialog = (
-    <AlertDialog controller={ask.controller}>
-      <AlertDialogContent<Question> className="wb-dialog">
-        {({ payload }) => (
-          <>
-            <AlertDialogTitle>{payload?.title}</AlertDialogTitle>
-            <AlertDialogDescription className="mb">{payload?.description}</AlertDialogDescription>
-            <div className="row justify-end">
-              <AlertDialogClose className="btn">Cancel</AlertDialogClose>
-              <AlertDialogClose className="btn primary" value="confirm">
-                {payload?.action}
-              </AlertDialogClose>
-            </div>
-          </>
-        )}
-      </AlertDialogContent>
-    </AlertDialog>
-  )
-  return [ask, dialog] as const
-}
-
 export function Checkbox({
   checked,
   onChange,
@@ -173,4 +108,53 @@ export function saveFile(name: string, contents: Uint8Array | string, type: stri
   a.download = name
   a.click()
   setTimeout(() => URL.revokeObjectURL(a.href), 30000)
+}
+
+export function RateField({ label, cents }: { label: string; cents?: number }) {
+  return (
+    <label>
+      {label}
+      <Input
+        className="field"
+        name="rate"
+        type="number"
+        min="0"
+        max="10000000"
+        step="0.01"
+        defaultValue={String((cents ?? 0) / 100)}
+      />
+    </label>
+  )
+}
+
+export function useArchiveFilter<T extends { archived: boolean }>(items: T[], label = 'Show archived') {
+  const [show, setShow] = useState(false)
+  const toggle = items.some((item) => item.archived) && (
+    <label className="choice small">
+      <Checkbox checked={show} onChange={setShow} /> {label}
+    </label>
+  )
+  return { visible: show ? items : items.filter((item) => !item.archived), toggle }
+}
+
+export function ArchiveButton({
+  archived,
+  onChange,
+}: {
+  archived: boolean
+  onChange: (archived: boolean) => Promise<unknown>
+}) {
+  const { act, busy, error } = useTask()
+  return (
+    <>
+      <Button
+        className={archived ? 'btn' : 'btn danger'}
+        disabled={busy}
+        onClick={() => act(() => onChange(!archived))}
+      >
+        {archived ? 'Restore' : 'Archive'}
+      </Button>
+      {error}
+    </>
+  )
 }

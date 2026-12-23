@@ -2,7 +2,7 @@ import { createFileRoute } from '@tanstack/react-router'
 import { useWorkspace } from '../ui/Workspace'
 import { formatHMM } from '../lib/time'
 export const Route = createFileRoute('/_workspace/time-tracking')({
-  head: () => ({ meta: [{ title: 'Time tracking · WaveBook' }] }),
+  head: () => ({ meta: [{ title: 'Time tracking' }] }),
   component: Page,
 })
 
