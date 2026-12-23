@@ -1,85 +1,130 @@
-export type Client = { id: string; name: string; rateCents: number; currency: string; projects: string[] }
-export type Column = { id: string; label: string; type: 'text' | 'number' | 'url'; archived: boolean }
-export type WorkInput = {
-  clientId: string
-  date: string
-  description: string
-  minutes: number
-  project?: string
-  prs?: string[]
-  fields?: Record<string, string>
-  note?: string
+import type { BillingProfile, InvoiceDesign, InvoiceLineItem } from './invoice'
+import type { BillingMethod, TimeInvoiceFormat } from './time'
+export type { BillingProfile, InvoiceDesign, InvoiceLineItem } from './invoice'
+export type { BillingMethod, TimeInvoiceFormat } from './time'
+
+export type Client = {
+  id: string
+  name: string
+  email: string
+  billingAddress: string
+  rateCents: number
+  currency: string
+  paymentTermsDays: number | null
+  archived: boolean
 }
-export type Entry = Required<WorkInput> & { id: string; revision: number }
-export type Report = {
-  client: string
-  month: string
-  version: number
-  publishedAt: string
-  columns: { id: string; label: string; type: 'text' | 'number' | 'url' | 'prs' | 'hours' }[]
-  rows: (string | string[])[][]
-  minutes?: number
-  prCount?: number
-}
-export type Publication = {
+export type Project = {
   id: string
   clientId: string
-  billingMinutes: number
-  report: Report
-  changed: boolean
-  active: boolean
+  name: string
+  billingMethod: BillingMethod
+  rateCents: number
+  archived: boolean
+}
+export type Service = {
+  id: string
+  name: string
+  rateCents: number
+  billable: boolean
+  archived: boolean
+}
+type TimeAssignment = {
+  clientId: string | null
+  projectId: string | null
+  serviceId: string | null
+  note: string
+  billable: boolean
+}
+export type TimeEntry = TimeAssignment & {
+  id: string
+  revision: number
+  date: string
+  minutes: number | null
+  invoiceId: string | null
+}
+export type ActiveTimer = TimeAssignment & {
+  startedAt: string | null
+  accumulatedSeconds: number
+  running: boolean
 }
 export type Invoice = {
   id: string
-  publicationId: string
+  revision: number
+  clientId: string | null
   client: string
-  month: string
-  version: number
-  currency: string
-  rateCents: number
-  minutes: number
-  amountCents: number
   status: 'draft' | 'issued'
   number?: string
   issuedAt?: string
+  sentAt?: string
+  paidAt?: string
+  paymentNote?: string
+  activeLink: boolean
+  currency: string
   showHours: boolean
   business: string
   details: string
+  design: InvoiceDesign
+  amountCents: number
+  entryIds: string[]
 }
+
+export type PublicInvoice = Pick<
+  Invoice,
+  'client' | 'paidAt' | 'currency' | 'showHours' | 'business' | 'details' | 'amountCents'
+> & {
+  status: 'issued'
+  number: string
+  issuedAt: string
+  today: string
+  design: Omit<InvoiceDesign, 'lineItems'> & { lineItems: Omit<InvoiceLineItem, 'id'>[] }
+}
+
 export type Workspace = {
   clients: Client[]
-  entries: Entry[]
-  columns: Column[]
-  publications: Publication[]
+  projects: Project[]
+  services: Service[]
+  entries: TimeEntry[]
+  timer: ActiveTimer | null
   invoices: Invoice[]
+  billing: BillingProfile
   revision: number
 }
+
+type New<T, K extends keyof T> = Pick<T, K> & Partial<Omit<T, K | 'id'>>
+type Edit<T extends { id: string }> = Pick<T, 'id'> & Partial<Omit<T, 'id'>>
+type TimeInput = Partial<TimeAssignment> & Pick<TimeEntry, 'date' | 'minutes'>
+type InvoiceFields = Partial<Pick<Invoice, 'client' | 'currency' | 'showHours' | 'business' | 'details'>> & {
+  design?: Partial<InvoiceDesign>
+}
 export type Action =
-  | { op: 'addClient'; name: string; rateCents: number; currency: string; projects: string[] }
-  | { op: 'editClient'; id: string; name: string; rateCents: number; currency: string; projects: string[] }
-  | { op: 'log'; entry: WorkInput }
-  | { op: 'update'; id: string; expectedRevision: number; entry: WorkInput }
-  | { op: 'remove'; id: string; expectedRevision: number }
-  | { op: 'addColumn'; label: string; type: Column['type'] }
-  | { op: 'editColumn'; id: string; label: string; archived: boolean; position: number }
-  | {
-      op: 'saveVersion' | 'publish'
-      clientId: string
-      month: string
-      columnIds: string[]
-      expectedRevision: number
-    }
-  | { op: 'link' | 'revoke'; id: string }
-  | {
-      op: 'draft'
-      publicationId: string
-      rateCents: number
-      showHours: boolean
-      business: string
-      details: string
-      acceptChanges: boolean
-    }
-  | { op: 'discard' | 'issue'; id: string }
+  | ({ op: 'addClient' } & New<Client, 'name'>)
+  | ({ op: 'editClient' } & Edit<Client>)
+  | ({ op: 'addProject' } & New<Project, 'name' | 'clientId'>)
+  | ({ op: 'editProject' } & Edit<Project>)
+  | ({ op: 'addService' } & New<Service, 'name'>)
+  | ({ op: 'editService' } & Edit<Service>)
+  | { op: 'updateBilling'; billing: Partial<BillingProfile> }
+  | { op: 'logTime'; entry: TimeInput }
+  | { op: 'updateTime'; id: string; expectedRevision: number; entry: Partial<TimeInput> }
+  | { op: 'setTimeMinutes'; id: string; expectedRevision: number; minutes: number | null }
+  | { op: 'removeTime'; id: string; expectedRevision: number }
+  | { op: 'copyWeek'; from: string; to: string; copyMinutes?: boolean }
+  | { op: 'setTimer'; timer: ActiveTimer | null }
+  | ({
+      op: 'draftInvoice'
+      clientId: string | null
+      entryIds?: string[]
+      format?: TimeInvoiceFormat
+      explicitRateCents?: number
+    } & InvoiceFields)
+  | InvoiceChange
+
+export type InvoiceChange =
+  | ({ op: 'editDraft'; id: string; expectedRevision: number } & InvoiceFields)
+  | { op: 'discardInvoice' | 'issueInvoice'; id: string; expectedRevision?: number }
+  | { op: 'markPaid'; id: string; paymentNote?: string }
+  | { op: 'markSent' | 'markUnpaid' | 'invoiceLink' | 'invoiceRevoke'; id: string }
+
 export type Outcome = { id: string; token?: string }
 export type Command = Action & { requestId: string }
 export type Run = (action: Action) => Promise<Outcome>

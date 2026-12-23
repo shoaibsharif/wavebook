@@ -1,6 +1,5 @@
 import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
-import { Textarea } from '@ui-sdk/react/textarea'
 import { Link } from '@tanstack/react-router'
 import { useEffect, useState, type ReactNode } from 'react'
 import type { Client, Run } from '../lib/types'
@@ -43,7 +42,8 @@ export function Account({ status, connect }: { status: Status; connect: boolean 
         <div className="stack inset">
           <h1>Connect to WaveBook</h1>
           <p>
-            Only approve a connection you started. This client can read work logs, projects and custom fields.
+            Only approve a connection you started. This client can read time entries, client names, projects
+            and services.
           </p>
           <div className="small wrap">{params.get('redirect_uri')}</div>
           {permissions.includes('work:write') && (
@@ -205,7 +205,7 @@ function PasswordForm({ recovery = false, done }: { recovery?: boolean; done: ()
       </label>
       <p className="small">
         {recovery
-          ? 'Resetting signs you out on all devices and disconnects MCP apps. Your work logs and invoices stay intact.'
+          ? 'Resetting signs you out on all devices and disconnects MCP apps. Your time entries and invoices stay intact.'
           : 'You’ll stay signed in here. Other devices will be signed out.'}
       </p>
       {error}
@@ -257,10 +257,7 @@ export function ClientEditor({
             name: String(data.get('name')).trim(),
             rateCents: Math.round(Number(data.get('rate')) * 100),
             currency: String(data.get('currency')).toUpperCase(),
-            projects: String(data.get('projects'))
-              .split('\n')
-              .map((p) => p.trim())
-              .filter(Boolean),
+            email: String(data.get('email')).trim(),
           }
           act(async () => {
             const result = await run(
@@ -275,8 +272,8 @@ export function ClientEditor({
           <Input className="field" required name="name" defaultValue={client?.name} />
         </label>
         <label>
-          Projects, one per line
-          <Textarea className="field" name="projects" rows={3} defaultValue={client?.projects.join('\n')} />
+          Billing email
+          <Input className="field" type="email" name="email" defaultValue={client?.email} />
         </label>
         <div className="row">
           <label>
@@ -341,7 +338,7 @@ export function Settings({ status }: { status: Status }) {
       </section>
       <section className="panel stack inset">
         <h2>Connected apps</h2>
-        <p>Use this MCP address to connect an assistant to your work logs.</p>
+        <p>Use this MCP address to connect an assistant to your time entries.</p>
         <CopyLink url={location.origin + '/api/mcp'} />
         {apps.length === 0 && <p className="small">No connected apps yet.</p>}
         {apps.map((app) => (
@@ -368,8 +365,9 @@ export function Settings({ status }: { status: Status }) {
       <section className="panel stack inset">
         <h2>Business data</h2>
         <p>
-          Back up your entries, saved reports, and invoices. Backups contain private data. Keep them in a safe
-          place. Restoring requires an empty workspace. You’ll need to reconnect apps and create new links.
+          Back up your clients, time entries, billing settings, and invoices. Backups contain private data.
+          Keep them in a safe place. Restoring requires an empty workspace. You’ll need to reconnect apps and
+          create new links.
         </p>
         <div className="row wrap">
           <a className="btn" href="/api/backup" download>

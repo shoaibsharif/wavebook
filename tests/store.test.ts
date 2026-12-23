@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { Store, InputError, type StoreStorage } from '../src/server/store'
 import type { Action, Outcome } from '../src/lib/types'
+import { MIGRATIONS, type Backup } from '../src/server/store-schema'
+import { line } from './fixtures'
+import { buildTimeInvoiceLines } from '../src/lib/time'
 
 /** node:sqlite adapter matching the slice of DurableObjectStorage the store uses. */
 function memoryStorage(db = new DatabaseSync(':memory:')): StoreStorage & { db: DatabaseSync } {
@@ -37,423 +40,485 @@ async function setup() {
   const storage = memoryStorage()
   const store = new Store(storage)
   const run = (a: Action, requestId = rid()): Promise<Outcome> => store.run({ ...a, requestId })
-  const client = await run({
-    op: 'addClient',
-    name: 'RM2',
-    rateCents: 10000,
-    currency: 'USD',
-    projects: ['web'],
+  const { id: clientId } = await run({ op: 'addClient', name: 'Office', rateCents: 10000 })
+  const { id: projectId } = await run({
+    op: 'addProject',
+    clientId,
+    name: 'Identity',
+    billingMethod: 'service_rate',
   })
-  return { storage, store, run, clientId: client.id }
+  const { id: serviceId } = await run({ op: 'addService', name: 'Design', rateCents: 12000 })
+  const entry = { clientId, projectId, serviceId, date: '2026-12-01', minutes: 45, note: 'Concepts' }
+  const log = async (minutes: number | null = 45) =>
+    (await run({ op: 'logTime', entry: { ...entry, minutes } })).id
+  const standalone = async (customNumber = '') =>
+    (await run({ op: 'draftInvoice', clientId, design: { customNumber, lineItems: [line] } })).id
+  return { storage, store, run, clientId, projectId, serviceId, entry, log, standalone }
 }
 
-const rejects = (p: Promise<unknown>, re: RegExp) =>
-  assert.rejects(p, (e: unknown) => e instanceof InputError && re.test(e.message))
+const rejects = (promise: Promise<unknown>, match: RegExp) =>
+  assert.rejects(promise, (e: unknown) => e instanceof InputError && match.test(e.message))
 
-test('logs work, replays by request ID and rejects conflicting reuse', async () => {
-  const { store, run, clientId } = await setup()
-  const entry = {
-    clientId,
-    date: '2026-11-12',
-    description: 'Fix login',
+test('upgrades populated v1 with foreign keys enabled, retaining claims, snapshots, IDs and exact amounts', async () => {
+  const storage = memoryStorage()
+  const { db } = storage
+  db.exec(
+    'PRAGMA foreign_keys=ON; CREATE TABLE wb_schema (version INTEGER NOT NULL); INSERT INTO wb_schema VALUES(1)',
+  )
+  for (const stmt of MIGRATIONS[0]) db.exec(stmt)
+  db.exec(`
+    INSERT INTO wb_meta VALUES('revision',17),('invoiceSeq',9);
+    INSERT INTO wb_clients VALUES ('c','Current name',7000,'EUR'), ('other','Other',1,'USD');
+    INSERT INTO wb_projects VALUES ('c','Web',0),('other','Web',0);
+    INSERT INTO wb_entries VALUES ('e','c','2026-01-10','Design',90,'Web','Handoff',4), ('f','c','2026-01-11','Meeting',1,'','',2);
+    INSERT INTO wb_columns VALUES ('col','Task','text',0,0);
+    INSERT INTO wb_entry_fields VALUES ('e','col','Storyboard');
+    INSERT INTO wb_entry_prs VALUES ('e',0,'https://example.org/1');
+    INSERT INTO wb_publications VALUES ('p','c','2026-01',1,'2026-02-01T00:00:00Z','[]','{"client":"Original name"}');
+    INSERT INTO wb_manifest VALUES ('p','e',3,81);
+    INSERT INTO wb_links VALUES ('l','p','old','2026-02-01T00:00:00Z',NULL);
+    INSERT INTO wb_invoices VALUES ('i','p','issued','INV-0009','2026-02-01T00:00:00Z','EUR',7777,81,10499,0,'Agency','Wire');
+    INSERT INTO wb_claims VALUES ('e','i');
+    INSERT INTO wb_receipts VALUES ('old','log','hash','e');
+  `)
+  const store = new Store(storage)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 2)
+  const state = store.read()
+  assert.equal(state.revision, 17)
+  assert.equal(state.services.length, 0)
+  assert.equal(state.clients[0].email, '')
+  assert.equal(state.clients[0].paymentTermsDays, null)
+  assert.equal(state.projects[0].billingMethod, 'client_rate')
+  assert.deepEqual(state.entries[0], {
+    id: 'e',
+    date: '2026-01-10',
+    clientId: 'c',
+    projectId: 'proj_1',
+    serviceId: null,
+    note: 'Design\nHandoff',
+    revision: 4,
+    billable: true,
     minutes: 90,
-    project: 'web',
-    prs: ['https://github.com/a/b/pull/150'],
+    invoiceId: 'i',
+  })
+  assert.equal(state.entries[1].note, 'Meeting')
+  assert.equal(state.entries[1].projectId, null)
+  const [invoice] = state.invoices
+  assert.deepEqual(invoice.entryIds, ['e'])
+  assert.equal(invoice.client, 'Original name')
+  assert.equal(invoice.design.billTo, 'Original name')
+  assert.equal(invoice.showHours, false)
+  assert.equal(invoice.number, 'INV-0009')
+  assert.equal(invoice.amountCents, 10499)
+  assert.equal(invoice.design.lineItems.length, 1)
+  assert.equal(invoice.design.lineItems[0].minutes, 81)
+  assert.equal(invoice.design.lineItems[0].amountOverrideCents, 10499)
+  assert.equal(invoice.activeLink, false)
+  assert.equal(store.backup().invoiceSeq, 9)
+  assert.deepEqual(new Store(storage).read(), state)
+  const restored = new Store(memoryStorage())
+  restored.restore(store.backup())
+  assert.deepEqual(restored.read(), state)
+  await rejects(
+    store.run({ op: 'removeTime', id: 'e', expectedRevision: 4, requestId: rid() }),
+    /billed by invoice i/,
+  )
+  for (const table of [
+    'wb_claims_tmp',
+    'wb_entries',
+    'wb_links',
+    'wb_publications',
+    'wb_manifest',
+    'wb_entry_fields',
+    'wb_entry_prs',
+    'wb_columns',
+  ]) {
+    assert.equal(db.prepare('SELECT name FROM sqlite_master WHERE name=?').get(table), undefined)
   }
-  const a = await run({ op: 'log', entry }, 'same')
-  const b = await run({ op: 'log', entry }, 'same')
-  assert.equal(a.id, b.id)
-  assert.equal(store.read().entries.length, 1)
-  await rejects(run({ op: 'log', entry: { ...entry, minutes: 30 } }, 'same'), /different request/)
-  await run({ op: 'log', entry }) // fresh ID, deliberate duplicate is fine
+})
+
+test('failed migration rolls back the complete transaction with the original version', () => {
+  const storage = memoryStorage()
+  const { db } = storage
+  db.exec('CREATE TABLE wb_schema (version INTEGER NOT NULL); INSERT INTO wb_schema VALUES (1)')
+  for (const stmt of MIGRATIONS[0]) db.exec(stmt)
+  db.exec('CREATE TABLE wb_invoice_links (collision TEXT)')
+  assert.throws(() => new Store(storage), /already exists/)
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 1)
+  assert.deepEqual(db.prepare('SELECT * FROM wb_entries').all(), [])
+  assert.throws(() => db.prepare('SELECT * FROM wb_time_entries'), /no such table/)
+  db.exec('UPDATE wb_schema SET version=99')
+  assert.throws(() => new Store(storage), /newer/)
+})
+
+test('strict commands, foreign keys, client-project pairing and archive updates', async () => {
+  const { run, store, entry, clientId, projectId, serviceId } = await setup()
+  const other = (await run({ op: 'addClient', name: 'Other' })).id
+  const revision = store.revision
+  for (const bad of [
+    { date: '2026-02-29' },
+    { minutes: -1 },
+    { minutes: 0.2 },
+    { minutes: 100001 },
+    { clientId: 'missing' },
+    { serviceId: 'missing' },
+    { clientId: other },
+    { projectId: 'missing' },
+    { prs: [] },
+  ])
+    await rejects(run({ op: 'logTime', entry: { ...entry, ...bad } }), /Invalid|not found|does not belong/)
+  await rejects(run({ op: 'addProject', clientId, name: 'Identity' }), /already exists/)
+  await rejects(run({ op: 'editClient', id: clientId, currency: 'xxx' }), /currency/)
+  await rejects(run({ op: 'editService', id: serviceId, rateCents: -5 }), /rateCents/)
+  assert.equal(store.revision, revision)
+  await run({ op: 'editClient', id: clientId, email: 'pay@example.org', archived: true })
+  await run({ op: 'editProject', id: projectId, name: 'New name', archived: true })
+  await run({ op: 'editService', id: serviceId, billable: false, archived: true })
+  await run({ op: 'logTime', entry })
   const s = store.read()
-  assert.equal(s.entries.length, 2)
-  assert.deepEqual(s.entries[0].prs, entry.prs)
-  assert.equal(s.entries[0].note, '')
-  assert.equal(s.revision, 3)
+  assert(s.clients[0].archived && s.projects[0].archived && s.services[0].archived)
+  assert.equal(s.entries[0].billable, false)
+  assert.equal(s.projects[0].name, 'New name')
+  assert.equal(s.clients[0].email, 'pay@example.org')
+  await rejects(run({ op: 'editProject', id: projectId, clientId: other }), /Cannot move/)
 })
 
-test('validates input strictly', async () => {
-  const { store, run, clientId } = await setup()
-  const ok = { clientId, date: '2026-11-12', description: 'x', minutes: 10 }
-  await rejects(run({ op: 'log', entry: { ...ok, date: '2026-02-30' } }), /date/)
-  await rejects(run({ op: 'log', entry: { ...ok, minutes: 1.5 } }), /minutes/)
-  await rejects(run({ op: 'log', entry: { ...ok, description: '  ' } }), /description/)
-  await rejects(run({ op: 'log', entry: { ...ok, clientId: 'nope' } }), /Client not found/)
-  await rejects(run({ op: 'log', entry: { ...ok, clientId: 'bad id!' } }), /clientId/)
-  await rejects(run({ op: 'log', entry: { ...ok, project: 'other' } }), /Project/)
-  await rejects(run({ op: 'log', entry: { ...ok, prs: ['http://x.com/1'] } }), /https/)
-  await rejects(run({ op: 'log', entry: { ...ok, fields: { col_missing: 'x' } } }), /Unknown column/)
-  await rejects(run({ op: 'log', entry: { ...ok, extra: 1 } as never }), /Invalid command/)
-  await rejects(run({ op: 'log' } as never), /entry/)
-  await rejects(run({ op: 'nope' } as never), /Invalid command/)
-  await rejects(store.run({ op: 'log', entry: ok } as never), /requestId/)
-  await rejects(
-    run({ op: 'addClient', name: 'A', rateCents: -1, currency: 'USD', projects: [] }),
-    /rateCents/,
-  )
-  await rejects(run({ op: 'addClient', name: 'A', rateCents: 1, currency: 'usd', projects: [] }), /currency/)
-  assert.equal(store.read().entries.length, 0)
-  assert.equal(store.read().revision, 1)
-})
-
-test('custom columns validate values, reorder and archive', async () => {
-  const { store, run, clientId } = await setup()
-  const ticket = await run({ op: 'addColumn', label: 'Ticket', type: 'text' })
-  const cost = await run({ op: 'addColumn', label: 'Cost', type: 'number' })
-  await rejects(
-    run({
-      op: 'log',
-      entry: { clientId, date: '2026-11-01', description: 'x', minutes: 5, fields: { [cost.id]: 'abc' } },
-    }),
-    /number/,
-  )
-  await run({
-    op: 'log',
-    entry: {
-      clientId,
-      date: '2026-11-01',
-      description: 'x',
-      minutes: 5,
-      fields: { [ticket.id]: 'RM-284', [cost.id]: '' },
-    },
-  })
-  assert.deepEqual(store.read().entries[0].fields, { [ticket.id]: 'RM-284' })
-  await run({ op: 'editColumn', id: cost.id, label: 'Cost', archived: false, position: 0 })
-  assert.deepEqual(
-    store.read().columns.map((c) => c.id),
-    [cost.id, ticket.id],
-  )
-  await run({ op: 'editColumn', id: ticket.id, label: 'Ticket #', archived: true, position: 1 })
-  await rejects(
-    run({
-      op: 'log',
-      entry: { clientId, date: '2026-11-01', description: 'y', minutes: 5, fields: { [ticket.id]: 'z' } },
-    }),
-    /archived/,
-  )
-  assert.equal(store.read().entries[0].fields[ticket.id], 'RM-284')
-})
-
-test('update and remove check revisions', async () => {
-  const { store, run, clientId } = await setup()
-  const entry = { clientId, date: '2026-11-12', description: 'a', minutes: 60 }
-  const { id } = await run({ op: 'log', entry })
-  await run({ op: 'update', id, expectedRevision: 1, entry: { ...entry, minutes: 90 } })
-  await rejects(run({ op: 'update', id, expectedRevision: 1, entry }), /revision 2/)
-  assert.equal(store.read().entries[0].minutes, 90)
-  await rejects(run({ op: 'remove', id, expectedRevision: 1 }), /revision/)
-  await run({ op: 'remove', id, expectedRevision: 2 })
+test('request replay is stable, conflicts fail, optimistic edits preserve null and zero', async () => {
+  const { run, store, entry } = await setup()
+  const { id } = await run({ op: 'logTime', entry: { ...entry, minutes: null } }, 'same')
+  assert.equal(store.read().entries[0].minutes, null)
+  assert.deepEqual(await run({ op: 'logTime', entry: { ...entry, minutes: null } }, 'same'), { id })
+  assert.equal(store.revision, 4)
+  await rejects(run({ op: 'logTime', entry }, 'same'), /different request/)
+  await run({ op: 'setTimeMinutes', id, expectedRevision: 1, minutes: 0 })
+  assert.equal(store.read().entries[0].minutes, 0)
+  await rejects(run({ op: 'removeTime', id, expectedRevision: 1 }), /revision/)
+  await run({ op: 'updateTime', id, expectedRevision: 2, entry: { note: 'Edited' } })
+  assert.equal(store.read().entries[0].revision, 3)
+  await run({ op: 'removeTime', id, expectedRevision: 3 })
   assert.equal(store.read().entries.length, 0)
 })
 
-async function published() {
-  const ctx = await setup()
-  const { run, clientId, store } = ctx
-  const ticket = await run({ op: 'addColumn', label: 'Ticket', type: 'text' })
-  const e1 = await run({
-    op: 'log',
-    entry: { clientId, date: '2026-11-03', description: 'One', minutes: 60, fields: { [ticket.id]: 'RM-1' } },
-  })
+test('timer references are validated and billing settings survive restart without seeding rows', async () => {
+  const { storage, store, run, entry } = await setup()
+  const timer = {
+    clientId: entry.clientId,
+    serviceId: entry.serviceId,
+    projectId: entry.projectId,
+    note: 'Clock',
+    billable: true,
+    startedAt: '2026-12-01T10:00:00Z',
+    accumulatedSeconds: 10,
+    running: true,
+  }
+  await rejects(run({ op: 'setTimer', timer: { ...timer, startedAt: null } }), /start time/)
+  await rejects(run({ op: 'setTimer', timer: { ...timer, serviceId: 'unknown' } }), /Service/)
+  await run({ op: 'setTimer', timer })
   await run({
-    op: 'log',
-    entry: { clientId, date: '2026-11-30', description: 'Two', minutes: 30, note: 'secret' },
+    op: 'updateBilling',
+    billing: { defaultCurrency: 'CAD', weekStart: 1, defaultHourlyRateCents: 8800 },
   })
-  await run({ op: 'log', entry: { clientId, date: '2026-12-01', description: 'Next month', minutes: 45 } })
-  const pub = await run({
-    op: 'publish',
-    clientId,
-    month: '2026-11',
-    columnIds: ['description', 'minutes'],
-    expectedRevision: store.read().revision,
-  })
-  return { ...ctx, ticket, e1, pub }
-}
-
-test('a private version can be invoiced before an optional link shares its saved columns', async () => {
-  const { store, run, clientId } = await setup()
-  await run({
-    op: 'log',
-    entry: { clientId, date: '2026-11-30', description: 'Project review', minutes: 90 },
-  })
-  const saved = await run({
-    op: 'saveVersion',
-    clientId,
-    month: '2026-11',
-    columnIds: ['description'],
-    expectedRevision: store.read().revision,
-  })
-  assert.equal(saved.token, undefined)
-  const [version] = store.read().publications
-  assert.equal(version.id, saved.id)
-  assert.equal(version.active, false)
-  assert.equal(version.report.minutes, undefined)
-  assert.deepEqual(version.report.rows, [['Project review']])
-
-  const draft = await run({
-    op: 'draft',
-    publicationId: saved.id,
-    rateCents: 10000,
-    showHours: false,
-    business: 'Me LLC',
-    details: '',
-    acceptChanges: false,
-  })
-  await run({ op: 'issue', id: draft.id })
-  const { invoices, publications } = store.read()
-  assert.equal(invoices[0].publicationId, saved.id)
-  assert.equal(invoices[0].amountCents, 15000)
-  assert.equal(publications[0].active, false)
-
-  const link = await run({ op: 'link', id: saved.id })
-  assert.ok(link.token)
-  assert.deepEqual(await store.publicReport(link.token), version.report)
-  assert.equal(store.read().publications.length, 1)
+  await run({ op: 'updateBilling', billing: { businessName: 'Solo' } })
+  const restarted = new Store(storage)
+  assert.equal(restarted.read().billing.weekStart, 1)
+  assert.deepEqual(restarted.read().timer, timer)
+  await run({ op: 'setTimer', timer: null })
+  assert.equal(store.read().timer, null)
+  await run({ op: 'addClient', name: 'Canadian client' })
+  assert.equal(store.read().clients.at(-1)?.currency, 'CAD')
+  assert.deepEqual(new Store(memoryStorage()).read().services, [])
 })
 
-test('publish freezes a report, returns the token once, and links rotate and revoke', async () => {
-  const { store, run, clientId, pub, e1 } = await published()
-  assert.ok(pub.token)
-  const report = await store.publicReport(pub.token!)
-  assert.equal(report?.version, 1)
-  assert.equal(report?.minutes, 90)
-  assert.equal(report?.rows.length, 2)
-  assert.ok(!JSON.stringify(report).includes('RM-1') && !JSON.stringify(report).includes('secret'))
-  assert.ok(!JSON.stringify(store.backup()).includes(pub.token!))
-  assert.equal(await store.publicReport('nope'), null)
-
-  // Edit after publish: link still shows v1, publication flagged changed.
-  await run({
-    op: 'update',
-    id: e1.id,
-    expectedRevision: 1,
-    entry: { clientId, date: '2026-11-03', description: 'One', minutes: 180 },
-  })
-  assert.equal((await store.publicReport(pub.token!))?.minutes, 90)
-  assert.equal(store.read().publications[0].changed, true)
-  assert.equal(store.read().publications[0].active, true)
-
-  // Stale preview is rejected and leaves nothing behind.
-  await rejects(
-    run({ op: 'publish', clientId, month: '2026-11', columnIds: ['description'], expectedRevision: 0 }),
-    /Refresh/,
+test('line editor metadata is discarded and a failed claim insert leaves no draft or receipt', async () => {
+  const { storage, run, store, clientId, log } = await setup()
+  const entryIds = [await log(), await log()]
+  const state = store.read()
+  const lineItems = buildTimeInvoiceLines('simple', state.entries, state)
+  const action: Action = { op: 'draftInvoice', clientId, entryIds, design: { lineItems } }
+  storage.db.exec(
+    `CREATE TRIGGER fail_second BEFORE INSERT ON wb_claims WHEN (SELECT COUNT(*) FROM wb_claims)=1 BEGIN SELECT RAISE(ABORT, 'claim failure'); END`,
   )
-  await rejects(
-    run({
-      op: 'publish',
-      clientId,
-      month: '2026-11',
-      columnIds: ['description', 'secret'],
-      expectedRevision: store.read().revision,
-    }),
-    /Unknown column/,
-  )
-  const v2 = await run(
-    {
-      op: 'publish',
-      clientId,
-      month: '2026-11',
-      columnIds: ['minutes'],
-      expectedRevision: store.read().revision,
-    },
-    'pub2',
-  )
-  assert.equal((await store.publicReport(v2.token!))?.version, 2)
-  const replay = await run(
-    {
-      op: 'publish',
-      clientId,
-      month: '2026-11',
-      columnIds: ['minutes'],
-      expectedRevision: store.read().revision - 1,
-    },
-    'pub2',
-  )
-  assert.equal(replay.id, v2.id)
-  assert.equal(replay.token, undefined)
-
-  const rotated = await run({ op: 'link', id: pub.id })
-  assert.equal(await store.publicReport(pub.token!), null)
-  assert.equal((await store.publicReport(rotated.token!))?.version, 1)
-  await run({ op: 'revoke', id: pub.id })
-  assert.equal(await store.publicReport(rotated.token!), null)
-  assert.equal(store.read().publications[0].active, false)
-  assert.equal((await store.publicReport(v2.token!))?.version, 2)
+  await assert.rejects(run(action, 'retry-draft'), /claim failure/)
+  assert.deepEqual(store.read(), state)
+  storage.db.exec('DROP TRIGGER fail_second')
+  const draft = await run(action, 'retry-draft')
+  const invoice = store.read().invoices[0]
+  assert.equal(invoice.id, draft.id)
+  assert.deepEqual(invoice.entryIds, entryIds)
+  assert(!('entryIds' in invoice.design.lineItems[0]))
 })
 
-test('invoices claim entries once, one draft per publication, discard releases, issue locks', async () => {
-  const { store, run, clientId, pub, e1 } = await published()
-  const body = { rateCents: 10000, showHours: true, business: 'Me LLC', details: '', acceptChanges: false }
-  const d1 = await run({ op: 'draft', publicationId: pub.id, ...body })
-  const d1again = await run({ op: 'draft', publicationId: pub.id, ...body, rateCents: 1 })
-  assert.equal(d1again.id, d1.id)
-  let inv = store.read().invoices
-  assert.equal(inv.length, 1)
-  assert.equal(inv[0].amountCents, 15000)
-  assert.equal(inv[0].minutes, 90)
-  assert.equal(inv[0].client, 'RM2')
-
-  // v2 overlaps v1's entries: rejected with no partial draft.
-  const v2 = await run({
-    op: 'publish',
-    clientId,
-    month: '2026-11',
-    columnIds: ['description'],
-    expectedRevision: store.read().revision,
-  })
-  await rejects(run({ op: 'draft', publicationId: v2.id, ...body }), new RegExp(`overlaps invoice ${d1.id}`))
-  assert.equal(store.read().invoices.length, 1)
-  await rejects(run({ op: 'remove', id: e1.id, expectedRevision: 1 }), /billed/)
-
-  await run({ op: 'discard', id: d1.id })
-  const d2 = await run({ op: 'draft', publicationId: v2.id, ...body })
-  await run({ op: 'issue', id: d2.id })
-  inv = store.read().invoices
-  assert.equal(inv[0].status, 'issued')
-  assert.equal(inv[0].number, 'INV-0001')
-  await rejects(run({ op: 'discard', id: d2.id }), /draft/)
-  await rejects(run({ op: 'issue', id: d2.id }), /already issued/)
-  await rejects(run({ op: 'draft', publicationId: pub.id, ...body }), /overlaps/)
-
-  // Changed entries require acceptance.
-  const v3 = await run({
-    op: 'publish',
-    clientId,
-    month: '2026-12',
-    columnIds: ['description'],
-    expectedRevision: store.read().revision,
-  })
-  const dec = store.read().entries.find((e) => e.date === '2026-12-01')!
-  await run({
-    op: 'update',
-    id: dec.id,
-    expectedRevision: 1,
-    entry: { clientId, date: '2026-12-01', description: 'Next', minutes: 50 },
-  })
-  await rejects(run({ op: 'draft', publicationId: v3.id, ...body }), /changed/)
-  const d3 = await run({ op: 'draft', publicationId: v3.id, ...body, acceptChanges: true })
-  assert.equal(store.read().invoices.find((i) => i.id === d3.id)?.minutes, 45)
+test('week copy resets claims and distinguishes blank and copied minutes', async () => {
+  const { run, store, log, clientId } = await setup()
+  const id = await log()
+  await run({ op: 'draftInvoice', clientId, entryIds: [id] })
+  await run({ op: 'copyWeek', from: '2026-11-29', to: '2026-12-06' })
+  await run({ op: 'copyWeek', from: '2026-11-29', to: '2026-12-13', copyMinutes: true })
+  const [, blank, copied] = store.read().entries
+  assert.equal(blank.date, '2026-12-08')
+  assert.equal(blank.minutes, null)
+  assert.equal(copied.date, '2026-12-15')
+  assert.equal(copied.minutes, 45)
+  assert.equal(copied.invoiceId, null)
+  assert.notEqual(copied.id, id)
+  await rejects(run({ op: 'copyWeek', from: '2026-12-01', to: '2026-12-02' }), /different week/)
 })
 
-test('a failing write rolls back every statement', async () => {
-  const { store, storage, clientId } = await setup()
-  const before = store.read()
-  // Force a failure after rows were written: break the receipt insert.
-  storage.db.exec('CREATE TRIGGER boom BEFORE INSERT ON wb_receipts BEGIN SELECT RAISE(ABORT, "boom"); END')
-  await assert.rejects(
-    store.run({
-      op: 'log',
-      requestId: 'x',
-      entry: { clientId, date: '2026-11-01', description: 'a', minutes: 5, prs: ['https://a.b/1'] },
-    }),
-  )
-  storage.db.exec('DROP TRIGGER boom')
-  assert.deepEqual(store.read(), before)
-  assert.equal((storage.db.prepare('SELECT COUNT(*) AS n FROM wb_entry_prs').get() as { n: number }).n, 0)
-})
-
-test('migrations are idempotent across reopen', async () => {
-  const { storage, store } = await setup()
-  const again = new Store(storage)
-  assert.deepEqual(again.read(), store.read())
-})
-
-test('backup restores into an empty workspace without links or receipts', async () => {
-  const { store, run, pub } = await published()
-  const d = await run({
-    op: 'draft',
-    publicationId: pub.id,
-    rateCents: 10000,
-    showHours: false,
-    business: 'Me',
-    details: 'x',
-    acceptChanges: false,
-  })
-  await run({ op: 'issue', id: d.id })
-  const data = JSON.parse(JSON.stringify(store.backup()))
-
-  const target = new Store(memoryStorage())
-  target.restore(data)
-  const a = store.read()
-  const b = target.read()
-  assert.deepEqual(b.entries, a.entries)
-  assert.deepEqual(b.invoices, a.invoices)
-  assert.deepEqual(b.columns, a.columns)
-  assert.equal(b.revision, a.revision)
-  assert.equal(b.publications[0].active, false)
-  assert.equal(await target.publicReport(pub.token!), null)
-  // Claims survived: the restored version can't be billed twice.
-  await rejects(
-    target.run({
-      op: 'draft',
-      requestId: 'r1',
-      publicationId: pub.id,
-      rateCents: 1,
-      showHours: true,
-      business: 'Me',
-      details: '',
-      acceptChanges: false,
-    }),
-    /overlaps/,
-  )
-  // Receipts were not restored: an old request ID is new here.
-  const fresh = await target.run({ op: 'link', requestId: 'whatever', id: pub.id })
-  assert.ok(fresh.token)
-
-  // Second restore into non-empty storage is refused.
-  assert.throws(() => target.restore(data), /empty workspace/)
-})
-
-test('restore rejects malformed, newer and inconsistent archives before writing', async () => {
-  const { store, pub, run } = await published()
-  await run({
-    op: 'draft',
-    publicationId: pub.id,
-    rateCents: 100,
-    showHours: true,
-    business: 'Me',
-    details: '',
-    acceptChanges: false,
-  })
-  const good = JSON.parse(JSON.stringify(store.backup()))
-  const target = new Store(memoryStorage())
-  const bad = (mut: (b: any) => void, re: RegExp) => {
-    const b = structuredClone(good)
-    mut(b)
-    assert.throws(
-      () => target.restore(b),
-      (e: unknown) => e instanceof InputError && re.test(e.message),
+test('invalid batches cannot claim any time even with custom line items', async () => {
+  const { run, store, log, clientId, entry } = await setup()
+  const good = await log()
+  const other = (await run({ op: 'addClient', name: 'Other' })).id
+  const wrong = (await run({ op: 'logTime', entry: { ...entry, clientId: other, projectId: null } })).id
+  const free = (await run({ op: 'logTime', entry: { ...entry, billable: false } })).id
+  for (const invalid of [await log(null), await log(0), wrong, free, good, 'missing']) {
+    await rejects(
+      run({ op: 'draftInvoice', clientId, entryIds: [good, invalid], design: { lineItems: [line] } }),
+      /billable|another client|duplicate|not found/,
     )
   }
-  bad((b) => (b.version = 2), /Invalid backup/)
-  bad((b) => (b.format = 'other'), /Invalid backup/)
-  bad((b) => delete b.entries, /Invalid backup/)
-  bad((b) => (b.extra = 1), /Invalid backup/)
-  bad((b) => (b.entries[0].clientId = 'ghost'), /unknown client/)
-  bad((b) => (b.entries[0].date = '2026-13-01'), /Invalid backup/)
-  bad((b) => b.invoices.push({ ...b.invoices[0], id: 'dup' }), /more than one draft/)
-  bad((b) => b.invoices[0].claims.push('ghost'), /outside its version/)
-  bad((b) => (b.invoices[0].claims = []), /missing claims/)
-  bad((b) => (b.invoices[0].amountCents += 10), /invoice totals/)
-  bad((b) => b.publications[0].report.rows[0].push('hidden field'), /report columns/)
-  bad((b) => b.entries.push(b.entries[0]), /duplicate entry id/)
-  assert.throws(() => target.restore(null), InputError)
-  assert.equal(target.read().entries.length, 0)
-  assert.equal(target.read().clients.length, 0)
+  assert.equal(store.read().invoices.length, 0)
+  assert(store.read().entries.every((e) => !e.invoiceId))
+  await run({ op: 'draftInvoice', clientId, entryIds: [good], design: { lineItems: [line] } })
+  assert.equal(store.read().invoices[0].amountCents, 15000)
 })
 
-test('editing work preserves archived values without accepting mutations to them', async () => {
-  const { store, run, clientId } = await setup()
-  const ticket = await run({ op: 'addColumn', label: 'Ticket', type: 'text' })
-  const entry = { clientId, date: '2026-11-01', description: 'Review', minutes: 90 }
-  const fields = { [ticket.id]: 'RM-284' }
-  const { id } = await run({ op: 'log', entry: { ...entry, fields } })
-  await run({ op: 'editColumn', id: ticket.id, label: 'Ticket', archived: true, position: 0 })
-  await run({ op: 'update', id, expectedRevision: 1, entry: { ...entry, fields, minutes: 60 } })
-  await run({ op: 'update', id, expectedRevision: 2, entry })
-  assert.deepEqual(store.read().entries[0].fields, fields)
+test('draft claims are atomic, exclusive and locked until discard', async () => {
+  const { run, store, log, clientId } = await setup()
+  const first = await log(),
+    second = await log(),
+    third = await log()
+  const { id } = await run({ op: 'draftInvoice', clientId, entryIds: [second, first] })
+  const [invoice] = store.read().invoices
+  assert.equal(invoice.amountCents, 18000)
+  assert.equal(invoice.design.lineItems.length, 1)
+  assert.deepEqual(invoice.entryIds, [second, first])
+  assert.equal(store.read().entries[0].invoiceId, id)
+  await rejects(run({ op: 'draftInvoice', clientId, entryIds: [third, first] }), /billed by invoice/)
+  assert.equal(store.read().entries[2].invoiceId, null)
+  const target = { id: first, expectedRevision: 1 }
+  await rejects(run({ op: 'removeTime', ...target }), /billed/)
+  await rejects(run({ op: 'setTimeMinutes', ...target, minutes: 0 }), /billed/)
+  await rejects(run({ op: 'updateTime', ...target, entry: { billable: false } }), /billed/)
+  await rejects(run({ op: 'discardInvoice', id, expectedRevision: 2 }), /revision/)
+  await run({ op: 'discardInvoice', id, expectedRevision: 1 })
+  assert(store.read().entries.every((e) => !e.invoiceId))
+  await run({
+    op: 'draftInvoice',
+    clientId,
+    entryIds: [first, second],
+    format: 'detailed',
+    explicitRateCents: 100,
+  })
+  assert.equal(store.read().invoices[0].amountCents, 150)
+  assert.equal(store.read().invoices[0].design.lineItems.length, 2)
+})
+
+test('standalone drafts enforce design validation and server amounts, with optimistic revisions', async () => {
+  const { run, store, standalone, clientId } = await setup()
+  await rejects(run({ op: 'draftInvoice', clientId }), /line item/)
+  await rejects(run({ op: 'draftInvoice', clientId, design: { lineItems: [line, line] } }), /duplicate line/)
   await rejects(
-    run({ op: 'update', id, expectedRevision: 3, entry: { ...entry, fields: { [ticket.id]: 'new' } } }),
-    /archived/,
+    run({ op: 'updateBilling', billing: { logoDataUrl: 'data:image/svg+xml;base64,YQ==' } }),
+    /logo/,
   )
+  await rejects(
+    run({
+      op: 'draftInvoice',
+      clientId,
+      design: { lineItems: [{ ...line, quantity: Number.MAX_SAFE_INTEGER }] },
+    }),
+    /too large/,
+  )
+  const id = await standalone()
+  await rejects(
+    run({ op: 'editDraft', id, expectedRevision: 1, amountCents: 1 } as unknown as Action),
+    /Invalid command/,
+  )
+  await run({
+    op: 'editDraft',
+    id,
+    expectedRevision: 1,
+    design: {
+      discount: { type: 'percent', value: 20, label: 'Promo' },
+      tax: { rate: 5, label: 'Sales tax', taxNumber: '123' },
+      issueDate: '',
+    },
+  })
+  assert.equal(store.read().invoices[0].amountCents, 12600)
+  await rejects(run({ op: 'editDraft', id, expectedRevision: 1 }), /revision/)
+  await rejects(run({ op: 'issueInvoice', id, expectedRevision: 1 }), /revision/)
+  await run({ op: 'issueInvoice', id, expectedRevision: 2 })
+  const invoice = store.read().invoices[0]
+  assert.equal(invoice.revision, 3)
+  assert.equal(invoice.design.issueDate, invoice.issuedAt?.slice(0, 10))
+  await rejects(run({ op: 'editDraft', id, expectedRevision: 3 }), /draft/)
+  await rejects(run({ op: 'discardInvoice', id }), /draft/)
+  await rejects(run({ op: 'issueInvoice', id }), /draft/)
+})
+
+test('numbering trims custom numbers, skips collisions and keeps its sequence across restore', async () => {
+  const { store, run, standalone } = await setup()
+  await run({ op: 'updateBilling', billing: { invoicePrefix: 'ABC-' } })
+  const id = await standalone('  ABC-0001  ')
+  await run({ op: 'issueInvoice', id })
+  const duplicate = await standalone('ABC-0001')
+  await rejects(run({ op: 'issueInvoice', id: duplicate }), /already in use/)
+  await run({ op: 'issueInvoice', id: await standalone() })
+  assert.deepEqual(
+    store.read().invoices.map((i) => i.number),
+    ['ABC-0001', undefined, 'ABC-0002'],
+  )
+  const restored = new Store(memoryStorage())
+  restored.restore(store.backup())
+  await restored.run({
+    op: 'editDraft',
+    id: duplicate,
+    expectedRevision: 1,
+    design: { customNumber: '' },
+    requestId: rid(),
+  })
+  await restored.run({ op: 'issueInvoice', id: duplicate, requestId: rid() })
+  assert.equal(restored.read().invoices[1].number, 'ABC-0003')
+})
+
+test('issued-only payment and link actions rotate secrets and redact every nested ID', async () => {
+  const { run, store, storage, log, clientId } = await setup()
+  const entryId = await log()
+  const { id } = await run({ op: 'draftInvoice', clientId, entryIds: [entryId] })
+  for (const op of ['markSent', 'markPaid', 'markUnpaid', 'invoiceLink', 'invoiceRevoke'] as const)
+    await rejects(run({ op, id }), /issued/)
+  await run({ op: 'issueInvoice', id })
+  await run({ op: 'markSent', id })
+  const sentAt = store.read().invoices[0].sentAt
+  assert(sentAt)
+  const { token } = await run({ op: 'invoiceLink', id }, 'link')
+  assert(token)
+  assert.deepEqual(await run({ op: 'invoiceLink', id }, 'link'), { id })
+  assert.equal(store.read().invoices[0].sentAt, sentAt)
+  assert(store.read().invoices[0].activeLink)
+  const digest = storage.db.prepare('SELECT digest FROM wb_invoice_links').get()?.digest
+  assert.match(String(digest), /^[0-9a-f]{64}$/)
+  for (const bad of ['', token + '!', token.slice(0, -1), 'a'.repeat(43)])
+    assert.equal(await store.publicInvoice(bad), null)
+  await run({ op: 'markPaid', id, paymentNote: 'bank reference' })
+  const shared = await store.publicInvoice(token)
+  assert(shared?.paidAt)
+  assert.equal(shared.amountCents, 9000)
+  assert.equal(shared.design.lineItems[0].title, 'Identity — Design')
+  assert.doesNotMatch(
+    JSON.stringify(shared),
+    /"(id|revision|clientId|entryIds|sentAt|paymentNote|activeLink)":|bank reference/,
+  )
+  assert(!JSON.stringify(shared).includes(entryId))
+  const backup = JSON.stringify(store.backup())
+  assert(!backup.includes(String(digest)) && !backup.includes(token) && !backup.includes('receipts'))
+  const restored = new Store(memoryStorage())
+  restored.restore(JSON.parse(backup))
+  assert.equal(await restored.publicInvoice(token), null)
+  assert.equal(restored.read().invoices[0].activeLink, false)
+  await run({ op: 'markUnpaid', id })
+  assert.equal((await store.publicInvoice(token))?.paidAt, undefined)
+  const next = await run({ op: 'invoiceLink', id })
+  assert(next.token && next.token !== token)
+  assert.equal(await store.publicInvoice(token), null)
+  assert(await store.publicInvoice(next.token))
+  await run({ op: 'invoiceRevoke', id })
+  assert.equal(await store.publicInvoice(next.token), null)
+  assert(!store.read().invoices[0].activeLink)
+})
+
+test('backup v3 restores all records and settings once, rejects bad references, totals and duplicate claims', async () => {
+  const { store, run, log, clientId, entry, standalone } = await setup()
+  await run({
+    op: 'setTimer',
+    timer: {
+      clientId,
+      projectId: entry.projectId,
+      serviceId: entry.serviceId,
+      startedAt: null,
+      running: false,
+      accumulatedSeconds: 45,
+      billable: true,
+      note: 'Paused',
+    },
+  })
+  await run({ op: 'updateBilling', billing: { defaultNotes: 'Thanks!', weekStart: 1 } })
+  const { id } = await run({ op: 'draftInvoice', clientId, entryIds: [await log()] })
+  await run({ op: 'issueInvoice', id })
+  await run({ op: 'issueInvoice', id: await standalone() })
+  const backup = store.backup()
+  assert.equal(backup.format, 'wavebook.backup')
+  assert.equal(backup.version, 3)
+  const mutations: ((b: Backup) => void)[] = [
+    (b) => {
+      b.clients.push(b.clients[0])
+    },
+    (b) => {
+      b.projects[0].clientId = 'gone'
+    },
+    (b) => {
+      b.entries[0].projectId = 'gone'
+    },
+    (b) => {
+      b.entries[0].serviceId = 'gone'
+    },
+    (b) => {
+      b.entries[0].clientId = null
+    },
+    (b) => {
+      b.timer!.clientId = 'gone'
+    },
+    (b) => {
+      b.invoices[0].clientId = 'gone'
+    },
+    (b) => {
+      b.invoices[0].amountCents++
+    },
+    (b) => {
+      b.invoices[1].number = b.invoices[0].number
+    },
+    (b) => {
+      b.invoices[1].entryIds = b.invoices[0].entryIds
+    },
+    (b) => {
+      b.invoices[0].entryIds = ['gone']
+    },
+    (b) => {
+      b.entries[0].invoiceId = null
+    },
+    (b) => {
+      b.invoices[0].design.logoDataUrl = 'https://example.org'
+    },
+  ]
+  const restored = new Store(memoryStorage())
+  for (const mutate of mutations) {
+    const bad = structuredClone(backup)
+    mutate(bad)
+    assert.throws(() => restored.restore(bad), InputError)
+    assert.equal(restored.revision, 0)
+  }
+  assert.throws(() => restored.restore({ ...backup, version: 2 }), InputError)
+  restored.restore(backup)
+  assert.deepEqual(restored.backup(), backup)
+  assert.throws(() => restored.restore(backup), /empty workspace/)
+  const configured = new Store(memoryStorage())
+  await configured.run({ op: 'updateBilling', billing: { businessName: 'Already here' }, requestId: rid() })
+  assert.throws(() => configured.restore(backup), /empty workspace/)
+})
+
+test('read returns 200 entries and 25 invoices with all 200 claims', async (t) => {
+  const { store, log, run, clientId } = await setup()
+  for (let i = 0; i < 25; i++) {
+    const entryIds: string[] = []
+    for (let j = 0; j < 8; j++) entryIds.push(await log(30 + j))
+    await run({ op: 'draftInvoice', clientId, entryIds })
+  }
+  const start = performance.now()
+  let state = store.read()
+  for (let run = 1; run < 20; run++) state = store.read()
+  t.diagnostic(`store.read() mean over 20 reads = ${((performance.now() - start) / 20).toFixed(3)} ms`)
+  assert.equal(state.entries.length, 200)
+  assert.equal(state.invoices.length, 25)
+  assert.equal(state.invoices.flatMap((i) => i.entryIds).length, 200)
 })

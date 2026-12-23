@@ -39,7 +39,7 @@ const run = (action) => call('/api/run', { ...action, requestId: crypto.randomUU
 const state = () => call('/api/workspace')
 const clientId =
   (await state()).clients[0]?.id ??
-  (await run({ op: 'addClient', name: 'Field Office', currency: 'USD', rateCents: 10000, projects: [] })).id
+  (await run({ op: 'addClient', name: 'Field Office', currency: 'USD', rateCents: 10000 })).id
 console.log('Sign-in and workspace ok')
 const resource = origin + '/api/mcp'
 const auth = await call('/.well-known/oauth-authorization-server/api/auth')
@@ -117,10 +117,9 @@ const bot = await mcp(token.access_token)
 const args = {
   requestId: crypto.randomUUID(),
   clientId,
-  description: 'Review deployment',
+  note: 'Review deployment',
   date: '2026-11-12',
   minutes: 30,
-  prs: ['https://github.com/example/project/pull/150'],
 }
 const log = async () =>
   JSON.parse((await bot.callTool({ name: 'log_work', arguments: args })).content[0].text)

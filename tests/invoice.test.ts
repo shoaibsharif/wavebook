@@ -1,0 +1,125 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  DEFAULT_BILLING,
+  buildInitialDesign,
+  computeInvoiceTotals,
+  computeLineCents,
+  invoiceDisplayStatus,
+  invoiceDueNote,
+  isValidLogoDataUrl,
+  money,
+  monthLabel,
+  resolveInvoiceDesign,
+} from '../src/lib/invoice'
+import type { Invoice } from '../src/lib/types'
+import { billing, client, line } from './fixtures'
+
+const today = '2024-02-22'
+const design = buildInitialDesign({ client, billing, today, lineItems: [line] })
+const invoice: Invoice = {
+  id: 'i',
+  revision: 1,
+  clientId: 'c',
+  client: client.name,
+  status: 'draft',
+  activeLink: false,
+  currency: 'EUR',
+  showHours: true,
+  business: 'Studio',
+  details: '',
+  design,
+  amountCents: 15000,
+  entryIds: [],
+}
+test('initial design copies billing defaults and client terms including due on receipt', () => {
+  assert.equal(design.dueDate, '2024-02-29')
+  assert.equal(design.billTo, 'Agency\nMain Street\naccounts@example.org')
+  assert.equal(design.template, 'plain')
+  assert.equal(design.headerStyle, 'plain')
+  assert.equal(design.accent, '#1e293b')
+  assert.equal(buildInitialDesign({ client: null, billing: DEFAULT_BILLING, today }).dueDate, '2024-03-07')
+  const custom = buildInitialDesign({
+    client: { ...client, paymentTermsDays: 0 },
+    billing: {
+      ...billing,
+      defaultTemplate: 'classic',
+      defaultFont: 'mono',
+      defaultNotes: 'Thank you',
+      defaultTaxRate: 8.25,
+    },
+    today,
+  })
+  assert.equal(custom.dueDate, today)
+  assert.equal(custom.template, 'classic')
+  assert.equal(custom.font, 'mono')
+  assert.equal(custom.notes, 'Thank you')
+  assert.equal(custom.tax.rate, 8.25)
+  assert.equal(resolveInvoiceDesign({ ...invoice, design: { ...design, billTo: '' } }).billTo, client.name)
+})
+
+test('quantities use exact decimals, then minutes and explicit amount take precedence', () => {
+  assert.equal(computeLineCents({ ...line, quantity: 1.005, rateCents: 100 }), 101)
+  assert.equal(computeLineCents({ ...line, quantity: 5e-8, rateCents: 10000000 }), 1)
+  assert.equal(computeLineCents({ ...line, minutes: 1, quantity: 0.0167, rateCents: 999999 }), 16667)
+  assert.equal(computeLineCents({ ...line, minutes: 90, amountOverrideCents: 0 }), 0)
+})
+
+test('discount precedes tax, each rounds once, fixed cents cannot exceed subtotal', () => {
+  const tax = { ...design.tax, rate: 8.25 }
+  assert.deepEqual(computeInvoiceTotals([line], { type: 'percent', value: 12.5, label: '' }, tax), {
+    subtotalCents: 15000,
+    discountCents: 1875,
+    taxCents: 1083,
+    totalCents: 14208,
+  })
+  assert.deepEqual(computeInvoiceTotals([line], { type: 'fixed', value: 20000, label: '' }, tax), {
+    subtotalCents: 15000,
+    discountCents: 15000,
+    taxCents: 0,
+    totalCents: 0,
+  })
+  assert.equal(
+    computeInvoiceTotals([line], { type: 'fixed', value: 400, label: '' }, design.tax).totalCents,
+    14600,
+  )
+  assert.equal(
+    computeInvoiceTotals([{ ...line, amountOverrideCents: 10000 }], design.discount, { ...tax, rate: 1.005 })
+      .taxCents,
+    101,
+  )
+})
+
+test('display states prioritize paid, overdue, sent and issued with inclusive due date', () => {
+  const issued: Invoice = { ...invoice, status: 'issued', issuedAt: today + 'T12:00:00Z', number: 'INV-1' }
+  const sent = { ...issued, sentAt: issued.issuedAt }
+  const paid = { ...sent, paidAt: sent.sentAt }
+  assert.equal(invoiceDisplayStatus(invoice, '2024-03-01'), 'draft')
+  assert.equal(invoiceDisplayStatus(issued, today), 'issued')
+  assert.equal(invoiceDisplayStatus(sent, design.dueDate), 'sent')
+  assert.equal(invoiceDisplayStatus(sent, '2024-03-01'), 'overdue')
+  assert.equal(invoiceDisplayStatus(paid, '2024-03-01'), 'paid')
+  assert.equal(invoiceDueNote(sent, today), 'Due in 7 days')
+  assert.equal(invoiceDueNote(sent, design.dueDate), 'Due today')
+  assert.equal(invoiceDueNote(sent, '2024-03-01'), '1 day overdue')
+  assert.equal(invoiceDueNote(paid, '2024-03-01'), 'Paid')
+})
+
+test('logo accepts bounded base64 PNG and JPEG only', () => {
+  const prefix = 'data:image/png;base64,'
+  assert(isValidLogoDataUrl(prefix + 'a'.repeat(350000 - prefix.length)))
+  assert(isValidLogoDataUrl('data:image/jpeg;base64,YQ=='))
+  for (const value of [
+    prefix + 'a'.repeat(350001 - prefix.length),
+    'data:image/svg+xml;base64,YQ==',
+    prefix + 'bad!',
+    prefix,
+    'https://example.org/logo.png',
+  ])
+    assert(!isValidLogoDataUrl(value))
+})
+
+test('labels are stable across time zones', () => {
+  assert.equal(money(12345, 'USD'), '$123.45')
+  assert.equal(monthLabel('2026-12'), 'December 2026')
+})

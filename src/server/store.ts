@@ -1,24 +1,29 @@
-import { project, invoiceTotal } from '../lib/report'
+import { addDaysIso, daysBetweenIso } from '../lib/date-ranges'
+import { buildInitialDesign, computeInvoiceTotals, DEFAULT_BILLING } from '../lib/invoice'
+import { buildTimeInvoiceLines } from '../lib/time'
 import type {
   Action,
+  ActiveTimer,
+  BillingProfile,
   Client,
-  Column,
   Command,
-  Entry,
   Invoice,
+  InvoiceDesign,
+  InvoiceChange,
   Outcome,
-  Publication,
-  Report,
-  WorkInput,
+  Project,
+  PublicInvoice,
+  Service,
+  TimeEntry,
   Workspace,
 } from '../lib/types'
 import {
   BACKUP_FORMAT,
   BACKUP_VERSION,
-  BUILTIN_COLUMNS,
   InputError,
   MIGRATIONS,
   backupSchema,
+  designSchema,
   parse,
   parseCommand,
   stableStringify,
@@ -37,10 +42,6 @@ export interface StoreStorage {
 }
 
 type Minted = { token: string; digest: string }
-type Manifest = { entryId: string; revision: number; minutes: number }
-
-const MAX_TOKEN = 200
-
 async function sha256(text: string): Promise<string> {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('')
@@ -56,16 +57,63 @@ async function mintToken(): Promise<Minted> {
 }
 
 const newId = () => crypto.randomUUID()
-const monthBounds = (month: string): [string, string] => {
-  const [y, m] = month.split('-').map(Number)
-  const next = m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`
-  return [`${month}-01`, `${next}-01`]
+
+function checkedAmount(design: InvoiceDesign) {
+  const { subtotalCents, totalCents } = computeInvoiceTotals(design.lineItems, design.discount, design.tax)
+  if (!Number.isSafeInteger(subtotalCents) || !Number.isSafeInteger(totalCents))
+    throw new InputError('Invoice amount is too large')
+  return totalCents
+}
+
+function required<T>(value: T | undefined, kind: string): T {
+  if (!value) throw new InputError(kind + ' not found')
+  return value
+}
+
+function checkRevision(row: { revision: number }, expected?: number) {
+  if (expected !== undefined && row.revision !== expected)
+    throw new InputError(`Revision changed (current revision ${row.revision}). Reload and try again.`)
+}
+
+function unclaimed(entry: TimeEntry) {
+  if (entry.invoiceId) throw new InputError(`Entry is billed by invoice ${entry.invoiceId}`)
+}
+
+type StoredInvoice = Backup['invoices'][number]
+type InvoiceRow = Omit<StoredInvoice, 'design' | 'entryIds' | 'showHours'> & {
+  design: string
+  showHours: number
+  activeLink: number
+}
+const invoiceQuery = `SELECT i.id, i.revision, i.client_id AS clientId, i.client_name AS client, i.status, i.number,
+  i.issued_at AS issuedAt, i.sent_at AS sentAt, i.paid_at AS paidAt, i.payment_note AS paymentNote,
+  i.currency, i.show_hours AS showHours, i.business, i.details, i.design, i.amount_cents AS amountCents,
+  EXISTS(SELECT 1 FROM wb_invoice_links l WHERE l.invoice_id=i.id AND l.revoked_at IS NULL) AS activeLink
+  FROM wb_invoices i`
+
+function toInvoice(row: InvoiceRow, entryIds: string[]): Invoice {
+  const { number, issuedAt, sentAt, paidAt, paymentNote, ...rest } = row
+  return {
+    ...rest,
+    design: JSON.parse(row.design),
+    entryIds,
+    activeLink: !!row.activeLink,
+    showHours: !!row.showHours,
+    ...(number && { number }),
+    ...(issuedAt && { issuedAt }),
+    ...(sentAt && { sentAt }),
+    ...(paidAt && { paidAt }),
+    ...(paymentNote && { paymentNote }),
+  }
 }
 
 export class Store {
   private sql: StoreStorage['sql']
 
-  constructor(private storage: StoreStorage) {
+  constructor(
+    private storage: StoreStorage,
+    private timeZone = 'UTC',
+  ) {
     this.sql = storage.sql
     this.migrate()
   }
@@ -110,152 +158,125 @@ export class Store {
     return this.meta('revision')
   }
 
-  read(): Workspace {
-    const clients: Client[] = this.q<{ id: string; name: string; rate_cents: number; currency: string }>(
-      `SELECT id, name, rate_cents, currency FROM wb_clients ORDER BY rowid`,
-    ).map((c) => ({
-      id: c.id,
-      name: c.name,
-      rateCents: Number(c.rate_cents),
-      currency: c.currency,
-      projects: [],
-    }))
-    const byClient = new Map(clients.map((c) => [c.id, c]))
-    for (const p of this.q<{ client_id: string; name: string }>(
-      `SELECT client_id, name FROM wb_projects ORDER BY client_id, position`,
-    ))
-      byClient.get(p.client_id)?.projects.push(p.name)
+  private today(now: string) {
+    return new Intl.DateTimeFormat('sv-SE', { timeZone: this.timeZone }).format(new Date(now))
+  }
 
-    const columns: Column[] = this.q<{ id: string; label: string; type: Column['type']; archived: number }>(
-      `SELECT id, label, type, archived FROM wb_columns ORDER BY position, rowid`,
-    ).map((c) => ({ id: c.id, label: c.label, type: c.type, archived: Boolean(c.archived) }))
+  private setting<T>(key: string, fallback: T): T {
+    const row = this.one<{ value: string }>('SELECT value FROM wb_settings WHERE key=?', key)
+    return row ? JSON.parse(row.value) : fallback
+  }
 
-    const entries: Entry[] = this.q<{
-      id: string
-      client_id: string
-      date: string
-      description: string
-      minutes: number
-      project: string
-      note: string
-      revision: number
-    }>(
-      `SELECT id, client_id, date, description, minutes, project, note, revision FROM wb_entries ORDER BY date, rowid`,
+  private setSetting(key: string, value: BillingProfile | ActiveTimer | null) {
+    this.q(
+      'INSERT INTO wb_settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+      key,
+      JSON.stringify(value),
+    )
+  }
+
+  private billing(): BillingProfile {
+    return this.setting('billing', { ...DEFAULT_BILLING })
+  }
+
+  private clients(id?: string): Client[] {
+    return this.q<Omit<Client, 'archived'> & { archived: number }>(
+      `SELECT id,name,email,billing_address AS billingAddress,rate_cents AS rateCents,currency,
+       payment_terms_days AS paymentTermsDays,archived FROM wb_clients ${id ? 'WHERE id=?' : 'ORDER BY rowid'}`,
+      ...(id ? [id] : []),
+    ).map((c) => ({ ...c, archived: !!c.archived }))
+  }
+
+  private projects(id?: string): Project[] {
+    return this.q<Omit<Project, 'archived'> & { archived: number }>(
+      `SELECT id,client_id AS clientId,name,billing_method AS billingMethod,rate_cents AS rateCents,archived
+       FROM wb_projects ${id ? 'WHERE id=?' : 'ORDER BY rowid'}`,
+      ...(id ? [id] : []),
+    ).map((p) => ({ ...p, archived: !!p.archived }))
+  }
+
+  private services(id?: string): Service[] {
+    return this.q<Omit<Service, 'archived' | 'billable'> & { archived: number; billable: number }>(
+      `SELECT id,name,rate_cents AS rateCents,billable,archived FROM wb_services ${id ? 'WHERE id=?' : 'ORDER BY rowid'}`,
+      ...(id ? [id] : []),
+    ).map((s) => ({ ...s, archived: !!s.archived, billable: !!s.billable }))
+  }
+
+  private entries(where = '', ...args: string[]): TimeEntry[] {
+    return this.q<Omit<TimeEntry, 'billable'> & { billable: number }>(
+      `SELECT e.id,e.revision,e.client_id AS clientId,e.project_id AS projectId,e.service_id AS serviceId,
+       e.date,e.minutes,e.note,e.billable,c.invoice_id AS invoiceId
+       FROM wb_time_entries e LEFT JOIN wb_claims c ON c.entry_id=e.id
+       ${where} ORDER BY e.date,e.rowid`,
+      ...args,
     ).map((e) => ({
       id: e.id,
-      clientId: e.client_id,
+      revision: e.revision,
       date: e.date,
-      description: e.description,
-      minutes: Number(e.minutes),
-      project: e.project,
-      prs: [],
-      fields: {},
+      minutes: e.minutes,
       note: e.note,
-      revision: Number(e.revision),
+      billable: !!e.billable,
+      clientId: e.clientId,
+      projectId: e.projectId,
+      serviceId: e.serviceId,
+      invoiceId: e.invoiceId,
     }))
-    const byEntry = new Map(entries.map((e) => [e.id, e]))
-    for (const p of this.q<{ entry_id: string; url: string }>(
-      `SELECT entry_id, url FROM wb_entry_prs ORDER BY entry_id, position`,
-    ))
-      byEntry.get(p.entry_id)?.prs.push(p.url)
-    for (const f of this.q<{ entry_id: string; column_id: string; value: string }>(
-      `SELECT entry_id, column_id, value FROM wb_entry_fields`,
+  }
+
+  read(): Workspace {
+    const claims = new Map<string, string[]>()
+    for (const { invoice, entry } of this.q<{ invoice: string; entry: string }>(
+      'SELECT invoice_id AS invoice,entry_id AS entry FROM wb_claims ORDER BY rowid',
     )) {
-      const e = byEntry.get(f.entry_id)
-      if (e) e.fields[f.column_id] = f.value
+      const ids = claims.get(invoice) ?? []
+      ids.push(entry)
+      claims.set(invoice, ids)
     }
-
-    const active = new Set(
-      this.q<{ publication_id: string }>(
-        `SELECT DISTINCT publication_id FROM wb_links WHERE revoked_at IS NULL`,
-      ).map((r) => r.publication_id),
-    )
-    const publications: Publication[] = this.q<{
-      id: string
-      client_id: string
-      month: string
-      report: string
-    }>(`SELECT id, client_id, month, report FROM wb_publications ORDER BY rowid`).map((p) => {
-      const saved = this.manifest(p.id)
-      return {
-        id: p.id,
-        clientId: p.client_id,
-        report: JSON.parse(p.report) as Report,
-        billingMinutes: saved.reduce((sum, entry) => sum + entry.minutes, 0),
-        changed: this.changed(p.id, p.client_id, p.month, entries, saved),
-        active: active.has(p.id),
-      }
-    })
-
-    const invoices: Invoice[] = this.q<Row>(
-      `SELECT i.*, p.month, p.version, p.report FROM wb_invoices i JOIN wb_publications p ON p.id = i.publication_id ORDER BY i.rowid`,
-    ).map((i) => {
-      const inv: Invoice = {
-        id: String(i.id),
-        publicationId: String(i.publication_id),
-        client: (JSON.parse(String(i.report)) as Report).client,
-        month: String(i.month),
-        version: Number(i.version),
-        currency: String(i.currency),
-        rateCents: Number(i.rate_cents),
-        minutes: Number(i.minutes),
-        amountCents: Number(i.amount_cents),
-        status: i.status as Invoice['status'],
-        showHours: Boolean(i.show_hours),
-        business: String(i.business),
-        details: String(i.details),
-      }
-      if (i.number != null) inv.number = String(i.number)
-      if (i.issued_at != null) inv.issuedAt = String(i.issued_at)
-      return inv
-    })
-
-    return { clients, entries, columns, publications, invoices, revision: this.meta('revision') }
+    return {
+      clients: this.clients(),
+      projects: this.projects(),
+      services: this.services(),
+      entries: this.entries(),
+      invoices: this.q<InvoiceRow>(invoiceQuery + ' ORDER BY i.rowid').map((row) =>
+        toInvoice(row, claims.get(row.id) ?? []),
+      ),
+      billing: this.billing(),
+      timer: this.setting('timer', null),
+      revision: this.revision,
+    }
   }
 
-  private manifest(publicationId: string): Manifest[] {
-    return this.q<{ entry_id: string; revision: number; minutes: number }>(
-      `SELECT entry_id, revision, minutes FROM wb_manifest WHERE publication_id = ? ORDER BY rowid`,
-      publicationId,
-    ).map((m) => ({ entryId: m.entry_id, revision: Number(m.revision), minutes: Number(m.minutes) }))
-  }
-
-  /** True when the live entries for the publication's client and month differ from its saved manifest. */
-  private changed(
-    publicationId: string,
-    clientId: string,
-    month: string,
-    entries: Entry[],
-    saved = this.manifest(publicationId),
-  ): boolean {
-    const [from, to] = monthBounds(month)
-    const live = new Map(
-      entries
-        .filter((e) => e.clientId === clientId && e.date >= from && e.date < to)
-        .map((e) => [e.id, e.revision]),
+  async publicInvoice(token: string): Promise<PublicInvoice | null> {
+    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null
+    const row = this.one<InvoiceRow>(
+      invoiceQuery +
+        ` JOIN wb_invoice_links link ON link.invoice_id=i.id
+      WHERE i.status='issued' AND link.digest=? AND link.revoked_at IS NULL`,
+      await sha256(token),
     )
-    return saved.length !== live.size || saved.some((m) => live.get(m.entryId) !== m.revision)
-  }
-
-  async publicReport(token: string): Promise<Report | null> {
-    if (
-      typeof token !== 'string' ||
-      token.length < 16 ||
-      token.length > MAX_TOKEN ||
-      !/^[A-Za-z0-9_-]+$/.test(token)
-    )
-      return null
-    const digest = await sha256(token)
-    const row = this.one<{ report: string }>(
-      `SELECT p.report FROM wb_links l JOIN wb_publications p ON p.id = l.publication_id WHERE l.digest = ? AND l.revoked_at IS NULL`,
-      digest,
-    )
-    return row ? (JSON.parse(row.report) as Report) : null
+    if (!row) return null
+    const { client, number, issuedAt, paidAt, currency, showHours, business, details, design, amountCents } =
+      toInvoice(row, [])
+    // The public contract excludes even the editor's line IDs.
+    return {
+      client,
+      status: 'issued',
+      number: number!,
+      issuedAt: issuedAt!,
+      ...(paidAt && { paidAt }),
+      currency,
+      showHours,
+      business,
+      details,
+      design: { ...design, lineItems: design.lineItems.map(({ id: _id, ...line }) => line) },
+      amountCents,
+      today: this.today(new Date().toISOString()),
+    }
   }
 
   async run(command: Command): Promise<Outcome> {
     const { requestId, action } = parseCommand(command)
-    const minted = action.op === 'publish' || action.op === 'link' ? await mintToken() : undefined
+    const minted = action.op === 'invoiceLink' ? await mintToken() : undefined
     const fingerprint = await sha256(stableStringify(action))
     return this.storage.transactionSync(() => {
       const receipt = this.one<{ op: string; fingerprint: string; result_id: string }>(
@@ -280,611 +301,458 @@ export class Store {
     })
   }
 
+  private saveClient(c: Client) {
+    this.q(
+      `INSERT INTO wb_clients (id,name,email,billing_address,rate_cents,currency,payment_terms_days,archived)
+      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,email=excluded.email,
+      billing_address=excluded.billing_address,rate_cents=excluded.rate_cents,currency=excluded.currency,
+      payment_terms_days=excluded.payment_terms_days,archived=excluded.archived`,
+      c.id,
+      c.name,
+      c.email,
+      c.billingAddress,
+      c.rateCents,
+      c.currency,
+      c.paymentTermsDays,
+      +c.archived,
+    )
+  }
+
+  private saveProject(p: Project) {
+    this.q(
+      `INSERT INTO wb_projects (id,client_id,name,billing_method,rate_cents,archived)
+      VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET client_id=excluded.client_id,name=excluded.name,
+      billing_method=excluded.billing_method,rate_cents=excluded.rate_cents,archived=excluded.archived`,
+      p.id,
+      p.clientId,
+      p.name,
+      p.billingMethod,
+      p.rateCents,
+      +p.archived,
+    )
+  }
+
+  private saveService(s: Service) {
+    this.q(
+      `INSERT INTO wb_services (id,name,rate_cents,billable,archived)
+      VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,rate_cents=excluded.rate_cents,
+      billable=excluded.billable,archived=excluded.archived`,
+      s.id,
+      s.name,
+      s.rateCents,
+      +s.billable,
+      +s.archived,
+    )
+  }
+
+  private saveEntry(e: TimeEntry) {
+    this.q(
+      `INSERT INTO wb_time_entries (id,client_id,project_id,service_id,date,minutes,note,billable,revision)
+      VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET client_id=excluded.client_id,
+      project_id=excluded.project_id,service_id=excluded.service_id,date=excluded.date,minutes=excluded.minutes,
+      note=excluded.note,billable=excluded.billable,revision=excluded.revision`,
+      e.id,
+      e.clientId,
+      e.projectId,
+      e.serviceId,
+      e.date,
+      e.minutes,
+      e.note,
+      +e.billable,
+      e.revision,
+    )
+  }
+
+  private insertInvoice(i: StoredInvoice) {
+    this.q(
+      `INSERT INTO wb_invoices (id,client_id,client_name,status,number,issued_at,sent_at,paid_at,payment_note,
+      currency,show_hours,business,details,design,amount_cents,revision) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      i.id,
+      i.clientId,
+      i.client,
+      i.status,
+      i.number ?? null,
+      i.issuedAt ?? null,
+      i.sentAt ?? null,
+      i.paidAt ?? null,
+      i.paymentNote ?? '',
+      i.currency,
+      +i.showHours,
+      i.business,
+      i.details,
+      JSON.stringify(i.design),
+      i.amountCents,
+      i.revision,
+    )
+    for (const entry of i.entryIds)
+      this.q('INSERT INTO wb_claims (entry_id,invoice_id) VALUES (?,?)', entry, i.id)
+  }
+
+  private checkAssignment({ clientId, projectId, serviceId }: TimeEntry | ActiveTimer) {
+    if (clientId) required(this.clients(clientId)[0], 'Client')
+    if (projectId && required(this.projects(projectId)[0], 'Project').clientId !== clientId)
+      throw new InputError('Project does not belong to this client')
+    if (serviceId) return required(this.services(serviceId)[0], 'Service')
+  }
+
   private apply(a: Action, minted?: Minted): Outcome {
     switch (a.op) {
-      case 'addClient': {
-        const id = newId()
-        this.q(
-          `INSERT INTO wb_clients (id, name, rate_cents, currency) VALUES (?, ?, ?, ?)`,
-          id,
-          a.name,
-          a.rateCents,
-          a.currency,
-        )
-        this.writeProjects(id, a.projects)
-        return { id }
-      }
+      case 'addClient':
       case 'editClient': {
-        this.client(a.id)
-        const inUse = this.q<{ project: string }>(
-          `SELECT DISTINCT project FROM wb_entries WHERE client_id = ? AND project <> ''`,
-          a.id,
-        )
-        const missing = inUse.find((p) => !a.projects.includes(p.project))
-        if (missing) throw new InputError(`Project "${missing.project}" still has work entries`)
-        this.q(
-          `UPDATE wb_clients SET name = ?, rate_cents = ?, currency = ? WHERE id = ?`,
-          a.name,
-          a.rateCents,
-          a.currency,
-          a.id,
-        )
-        this.q(`DELETE FROM wb_projects WHERE client_id = ?`, a.id)
-        this.writeProjects(a.id, a.projects)
-        return { id: a.id }
+        const c: Client =
+          a.op === 'addClient'
+            ? {
+                id: newId(),
+                email: '',
+                billingAddress: '',
+                paymentTermsDays: null,
+                currency: this.billing().defaultCurrency,
+                rateCents: 0,
+                archived: false,
+                ...a,
+              }
+            : { ...required(this.clients(a.id)[0], 'Client'), ...a }
+        this.saveClient(c)
+        return { id: c.id }
       }
-      case 'log': {
-        const id = newId()
-        const e = this.normalizeEntry(a.entry)
-        this.q(
-          `INSERT INTO wb_entries (id, client_id, date, description, minutes, project, note, revision) VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
-          id,
-          e.clientId,
-          e.date,
-          e.description,
-          e.minutes,
-          e.project,
-          e.note,
+      case 'addProject':
+      case 'editProject': {
+        const current = a.op === 'editProject' ? required(this.projects(a.id)[0], 'Project') : undefined
+        const p: Project =
+          a.op === 'addProject'
+            ? { id: newId(), billingMethod: 'client_rate', rateCents: 0, archived: false, ...a }
+            : { ...current!, ...a }
+        required(this.clients(p.clientId)[0], 'Client')
+        if (
+          current &&
+          current.clientId !== p.clientId &&
+          (this.one('SELECT 1 FROM wb_time_entries WHERE project_id=? LIMIT 1', p.id) ||
+            this.setting<ActiveTimer | null>('timer', null)?.projectId === p.id)
         )
-        this.writeEntryChildren(id, e)
-        return { id }
+          throw new InputError('Cannot move a project with tracked time to another client')
+        if (
+          this.one(
+            'SELECT 1 FROM wb_projects WHERE client_id=? AND name=? AND id<>?',
+            p.clientId,
+            p.name,
+            p.id,
+          )
+        )
+          throw new InputError('Project name already exists for this client')
+        this.saveProject(p)
+        return { id: p.id }
       }
-      case 'update': {
-        const cur = this.entryRevision(a.id, a.expectedRevision)
-        const e = this.normalizeEntry(a.entry, a.id)
-        this.q(
-          `UPDATE wb_entries SET client_id = ?, date = ?, description = ?, minutes = ?, project = ?, note = ?, revision = ? WHERE id = ?`,
-          e.clientId,
-          e.date,
-          e.description,
-          e.minutes,
-          e.project,
-          e.note,
-          cur + 1,
-          a.id,
-        )
-        this.q(`DELETE FROM wb_entry_prs WHERE entry_id = ?`, a.id)
-        this.q(`DELETE FROM wb_entry_fields WHERE entry_id = ?`, a.id)
-        this.writeEntryChildren(a.id, e)
-        return { id: a.id }
+      case 'addService':
+      case 'editService': {
+        const s: Service =
+          a.op === 'addService'
+            ? { id: newId(), rateCents: 0, billable: true, archived: false, ...a }
+            : { ...required(this.services(a.id)[0], 'Service'), ...a }
+        this.saveService(s)
+        return { id: s.id }
       }
-      case 'remove': {
-        this.entryRevision(a.id, a.expectedRevision)
-        const claim = this.one<{ invoice_id: string }>(
-          `SELECT invoice_id FROM wb_claims WHERE entry_id = ?`,
-          a.id,
-        )
-        if (claim) throw new InputError(`Entry is billed by invoice ${claim.invoice_id}`)
-        this.q(`DELETE FROM wb_entries WHERE id = ?`, a.id)
-        return { id: a.id }
-      }
-      case 'addColumn': {
-        const id = `col_${newId().replace(/-/g, '').slice(0, 16)}`
-        const pos = Number(this.one<{ n: number }>(`SELECT COUNT(*) AS n FROM wb_columns`)?.n ?? 0)
-        this.q(
-          `INSERT INTO wb_columns (id, label, type, archived, position) VALUES (?, ?, ?, 0, ?)`,
-          id,
-          a.label,
-          a.type,
-          pos,
-        )
-        return { id }
-      }
-      case 'editColumn': {
-        const ids = this.q<{ id: string }>(`SELECT id FROM wb_columns ORDER BY position, rowid`).map(
-          (c) => c.id,
-        )
-        if (!ids.includes(a.id)) throw new InputError('Column not found')
-        const order = ids.filter((x) => x !== a.id)
-        order.splice(Math.min(a.position, order.length), 0, a.id)
-        order.forEach((cid, i) => this.q(`UPDATE wb_columns SET position = ? WHERE id = ?`, i, cid))
-        this.q(
-          `UPDATE wb_columns SET label = ?, archived = ? WHERE id = ?`,
-          a.label,
-          a.archived ? 1 : 0,
-          a.id,
-        )
-        return { id: a.id }
-      }
-      case 'saveVersion':
-      case 'publish': {
-        this.client(a.clientId)
-        if (a.expectedRevision !== this.meta('revision'))
-          throw new InputError('The work log changed since this preview. Refresh it before saving.')
-        const state = this.read()
-        const userCols = new Map(state.columns.map((c) => [c.id, c]))
-        for (const cid of a.columnIds) {
-          if ((BUILTIN_COLUMNS as readonly string[]).includes(cid)) continue
-          const col = userCols.get(cid)
-          if (!col) throw new InputError(`Unknown column ${cid}`)
-          if (col.archived) throw new InputError(`Column "${col.label}" is archived`)
+      case 'updateBilling':
+        this.setSetting('billing', { ...this.billing(), ...a.billing })
+        return { id: 'billing' }
+      case 'setTimer':
+        if (a.timer) this.checkAssignment(a.timer)
+        this.setSetting('timer', a.timer)
+        return { id: 'timer' }
+      case 'logTime': {
+        const e: TimeEntry = {
+          id: newId(),
+          revision: 1,
+          invoiceId: null,
+          clientId: null,
+          projectId: null,
+          serviceId: null,
+          note: '',
+          billable: true,
+          ...a.entry,
         }
-        const [from, to] = monthBounds(a.month)
-        const rows = state.entries.filter((e) => e.clientId === a.clientId && e.date >= from && e.date < to)
-        if (rows.length === 0) throw new InputError('There is no work to save for this client and month')
-        const version =
-          Number(
-            this.one<{ v: number | null }>(
-              `SELECT MAX(version) AS v FROM wb_publications WHERE client_id = ? AND month = ?`,
-              a.clientId,
-              a.month,
-            )?.v ?? 0,
-          ) + 1
-        const publishedAt = new Date().toISOString()
-        const report = project(state, a.clientId, a.month, a.columnIds, version, publishedAt)
-        const id = newId()
+        const service = this.checkAssignment(e)
+        e.billable = a.entry.billable ?? service?.billable ?? true
+        this.saveEntry(e)
+        return { id: e.id }
+      }
+      case 'updateTime':
+      case 'setTimeMinutes':
+      case 'removeTime': {
+        const e = required(this.entries('WHERE e.id=?', a.id)[0], 'Entry')
+        checkRevision(e, a.expectedRevision)
+        unclaimed(e)
+        if (a.op === 'removeTime') this.q('DELETE FROM wb_time_entries WHERE id=?', a.id)
+        else {
+          const updated = {
+            ...e,
+            ...(a.op === 'updateTime' ? a.entry : { minutes: a.minutes }),
+            revision: e.revision + 1,
+          }
+          this.checkAssignment(updated)
+          this.saveEntry(updated)
+        }
+        return { id: a.id }
+      }
+      case 'copyWeek': {
+        const offset = daysBetweenIso(a.from, a.to)
+        if (!offset || offset % 7)
+          throw new InputError('Choose a different week starting on the same weekday')
+        const end = addDaysIso(a.from, 6)
+        const entries = this.entries('WHERE e.date BETWEEN ? AND ?', a.from, end)
+        for (const entry of entries) {
+          const date = addDaysIso(entry.date, offset)
+          this.saveEntry({
+            ...entry,
+            id: newId(),
+            date,
+            revision: 1,
+            invoiceId: null,
+            minutes: a.copyMinutes ? entry.minutes : null,
+          })
+        }
+        return { id: a.to }
+      }
+      case 'draftInvoice':
+        return this.draft(a)
+      default:
+        return this.changeInvoice(a, minted)
+    }
+  }
+
+  private draft(a: Extract<Action, { op: 'draftInvoice' }>): Outcome {
+    const billing = this.billing()
+    const client = a.clientId ? required(this.clients(a.clientId)[0], 'Client') : null
+    const entryIds = a.entryIds ?? []
+    const initial = buildInitialDesign({ client, billing, today: this.today(new Date().toISOString()) })
+    if (entryIds.length) {
+      const selected = this.entries(
+        'WHERE e.id IN (SELECT value FROM json_each(?))',
+        JSON.stringify(entryIds),
+      )
+      const byId = new Map(selected.map((e) => [e.id, e]))
+      const entries = entryIds.map((id) => {
+        const entry = required(byId.get(id), 'Entry')
+        unclaimed(entry)
+        if (entry.clientId !== a.clientId) throw new InputError('Entry belongs to another client')
+        if (!entry.minutes || !entry.billable)
+          throw new InputError('Only billable entries with positive minutes can be invoiced')
+        return entry
+      })
+      if (!a.design?.lineItems) {
+        // Claims are the only persisted source of entry IDs, independent of later line edits.
+        initial.lineItems = buildTimeInvoiceLines(a.format ?? 'grouped', entries, {
+          clients: client ? [client] : [],
+          projects: this.projects(),
+          services: this.services(),
+          billing,
+          explicitRateCents: a.explicitRateCents,
+        }).map(({ entryIds: _entryIds, ...line }) => line)
+      }
+    }
+    const design = parse(designSchema, { ...initial, ...a.design }, 'invoice design')
+    const id = newId()
+    this.insertInvoice({
+      id,
+      revision: 1,
+      clientId: a.clientId,
+      client: a.client ?? client?.name ?? design.billTo.split('\n')[0].slice(0, 200),
+      status: 'draft',
+      currency: a.currency ?? client?.currency ?? billing.defaultCurrency,
+      showHours: a.showHours ?? true,
+      business: a.business ?? billing.businessDetails,
+      details: a.details ?? billing.defaultDetails,
+      design,
+      amountCents: checkedAmount(design),
+      entryIds,
+    })
+    return { id }
+  }
+
+  private invoiceNumber(custom: string) {
+    const used = (number: string) => this.one('SELECT 1 FROM wb_invoices WHERE number=?', number)
+    const chosen = custom.trim()
+    if (chosen) {
+      if (used(chosen)) throw new InputError('Invoice number already in use')
+      return chosen
+    }
+    const { invoicePrefix } = this.billing()
+    let seq = this.meta('invoiceSeq')
+    let number: string
+    do {
+      seq++
+      if (!Number.isSafeInteger(seq)) throw new InputError('Invoice sequence exhausted')
+      number = invoicePrefix + String(seq).padStart(4, '0')
+    } while (used(number))
+    this.setMeta('invoiceSeq', seq)
+    return number
+  }
+
+  private changeInvoice(a: InvoiceChange, minted?: Minted): Outcome {
+    const { id } = a
+    const invoice = toInvoice(
+      required(this.one<InvoiceRow>(invoiceQuery + ' WHERE i.id=?', id), 'Invoice'),
+      [],
+    )
+    const now = new Date().toISOString()
+    if (a.op === 'editDraft' || a.op === 'discardInvoice' || a.op === 'issueInvoice') {
+      if (invoice.status !== 'draft') throw new InputError('Only a draft invoice can be changed or issued')
+      checkRevision(invoice, a.expectedRevision)
+      if (a.op === 'discardInvoice') {
+        // ON DELETE CASCADE releases the claimed time in this transaction.
+        this.q('DELETE FROM wb_invoices WHERE id=?', id)
+      } else if (a.op === 'editDraft') {
+        const design = parse(designSchema, { ...invoice.design, ...a.design }, 'invoice design')
         this.q(
-          `INSERT INTO wb_publications (id, client_id, month, version, published_at, column_ids, report) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `UPDATE wb_invoices SET client_name=?,currency=?,show_hours=?,business=?,details=?,design=?,amount_cents=?,revision=revision+1 WHERE id=?`,
+          a.client ?? invoice.client,
+          a.currency ?? invoice.currency,
+          +(a.showHours ?? invoice.showHours),
+          a.business ?? invoice.business,
+          a.details ?? invoice.details,
+          JSON.stringify(design),
+          checkedAmount(design),
           id,
-          a.clientId,
-          a.month,
-          version,
-          publishedAt,
-          JSON.stringify(a.columnIds),
-          JSON.stringify(report),
         )
-        for (const e of rows)
+      } else {
+        const { design } = invoice
+        design.issueDate ||= this.today(now)
+        this.q(
+          `UPDATE wb_invoices SET status='issued',number=?,issued_at=?,design=?,revision=revision+1 WHERE id=?`,
+          this.invoiceNumber(design.customNumber),
+          now,
+          JSON.stringify(design),
+          id,
+        )
+      }
+      return { id }
+    }
+    if (invoice.status !== 'issued') throw new InputError('An issued invoice is required')
+    switch (a.op) {
+      case 'markPaid':
+        this.q(
+          'UPDATE wb_invoices SET paid_at=coalesce(paid_at,?),payment_note=?,revision=revision+1 WHERE id=?',
+          now,
+          a.paymentNote ?? invoice.paymentNote ?? '',
+          id,
+        )
+        break
+      case 'markUnpaid':
+        this.q(`UPDATE wb_invoices SET paid_at=NULL,payment_note='',revision=revision+1 WHERE id=?`, id)
+        break
+      case 'invoiceRevoke':
+      case 'invoiceLink':
+        this.q('UPDATE wb_invoice_links SET revoked_at=? WHERE invoice_id=? AND revoked_at IS NULL', now, id)
+        if (a.op === 'invoiceLink')
           this.q(
-            `INSERT INTO wb_manifest (publication_id, entry_id, revision, minutes) VALUES (?, ?, ?, ?)`,
+            'INSERT INTO wb_invoice_links (id,invoice_id,digest,created_at) VALUES (?,?,?,?)',
+            newId(),
             id,
-            e.id,
-            e.revision,
-            e.minutes,
+            minted!.digest,
+            now,
           )
-        if (a.op === 'saveVersion') return { id }
-        this.insertLink(id, minted!)
-        return { id, token: minted!.token }
-      }
-      case 'link': {
-        this.publication(a.id)
         this.q(
-          `UPDATE wb_links SET revoked_at = ? WHERE publication_id = ? AND revoked_at IS NULL`,
-          new Date().toISOString(),
-          a.id,
-        )
-        this.insertLink(a.id, minted!)
-        return { id: a.id, token: minted!.token }
-      }
-      case 'revoke': {
-        this.publication(a.id)
-        this.q(
-          `UPDATE wb_links SET revoked_at = ? WHERE publication_id = ? AND revoked_at IS NULL`,
-          new Date().toISOString(),
-          a.id,
-        )
-        return { id: a.id }
-      }
-      case 'draft': {
-        const pub = this.publication(a.publicationId)
-        const existing = this.one<{ id: string }>(
-          `SELECT id FROM wb_invoices WHERE publication_id = ? AND status = 'draft'`,
-          pub.id,
-        )
-        if (existing) return { id: existing.id }
-        const entries = this.read().entries
-        if (!a.acceptChanges && this.changed(pub.id, pub.client_id, pub.month, entries))
-          throw new InputError(
-            'The work log changed since this version was saved. Accept the saved version or save a correction.',
-          )
-        const manifest = this.manifest(pub.id)
-        const live = new Set(entries.map((e) => e.id))
-        const gone = manifest.find((m) => !live.has(m.entryId))
-        if (gone)
-          throw new InputError('An entry in this version was deleted. Save a correction before invoicing.')
-        for (const m of manifest) {
-          const claim = this.one<{ invoice_id: string }>(
-            `SELECT invoice_id FROM wb_claims WHERE entry_id = ?`,
-            m.entryId,
-          )
-          if (claim) throw new InputError(`This version overlaps invoice ${claim.invoice_id}`)
-        }
-        const client = this.client(pub.client_id)
-        const minutes = manifest.reduce((s, m) => s + m.minutes, 0)
-        const amount = invoiceTotal(minutes, a.rateCents)
-        if (!Number.isSafeInteger(amount)) throw new InputError('Invoice amount is too large')
-        const id = newId()
-        this.q(
-          `INSERT INTO wb_invoices (id, publication_id, status, currency, rate_cents, minutes, amount_cents, show_hours, business, details) VALUES (?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?)`,
+          'UPDATE wb_invoices SET sent_at=coalesce(sent_at,?),revision=revision+1 WHERE id=?',
+          a.op === 'invoiceLink' ? now : null,
           id,
-          pub.id,
-          client.currency,
-          a.rateCents,
-          minutes,
-          amount,
-          a.showHours ? 1 : 0,
-          a.business,
-          a.details,
         )
-        for (const m of manifest)
-          this.q(`INSERT INTO wb_claims (entry_id, invoice_id) VALUES (?, ?)`, m.entryId, id)
-        return { id }
-      }
-      case 'discard': {
-        if (this.invoiceStatus(a.id) !== 'draft')
-          throw new InputError('Only a draft invoice can be discarded')
-        this.q(`DELETE FROM wb_claims WHERE invoice_id = ?`, a.id)
-        this.q(`DELETE FROM wb_invoices WHERE id = ?`, a.id)
-        return { id: a.id }
-      }
-      case 'issue': {
-        if (this.invoiceStatus(a.id) !== 'draft') throw new InputError('Invoice is already issued')
-        const seq = this.meta('invoiceSeq') + 1
-        this.setMeta('invoiceSeq', seq)
-        this.q(
-          `UPDATE wb_invoices SET status = 'issued', number = ?, issued_at = ? WHERE id = ?`,
-          `INV-${String(seq).padStart(4, '0')}`,
-          new Date().toISOString(),
-          a.id,
-        )
-        return { id: a.id }
-      }
+        if (a.op === 'invoiceLink') return { id, token: minted!.token }
+        break
+      case 'markSent':
+        this.q('UPDATE wb_invoices SET sent_at=coalesce(sent_at,?),revision=revision+1 WHERE id=?', now, id)
+        break
     }
+    return { id }
   }
 
-  private client(id: string): Client {
-    const c = this.one<{ id: string; name: string; rate_cents: number; currency: string }>(
-      `SELECT * FROM wb_clients WHERE id = ?`,
-      id,
-    )
-    if (!c) throw new InputError('Client not found')
-    const projects = this.q<{ name: string }>(
-      `SELECT name FROM wb_projects WHERE client_id = ? ORDER BY position`,
-      id,
-    ).map((p) => p.name)
-    return { id: c.id, name: c.name, rateCents: Number(c.rate_cents), currency: c.currency, projects }
-  }
-
-  private publication(id: string) {
-    const p = this.one<{ id: string; client_id: string; month: string }>(
-      `SELECT id, client_id, month FROM wb_publications WHERE id = ?`,
-      id,
-    )
-    if (!p) throw new InputError('Saved version not found')
-    return p
-  }
-
-  private invoiceStatus(id: string): string {
-    const i = this.one<{ status: string }>(`SELECT status FROM wb_invoices WHERE id = ?`, id)
-    if (!i) throw new InputError('Invoice not found')
-    return i.status
-  }
-
-  private entryRevision(id: string, expected: number): number {
-    const e = this.one<{ revision: number }>(`SELECT revision FROM wb_entries WHERE id = ?`, id)
-    if (!e) throw new InputError('Entry not found')
-    if (Number(e.revision) !== expected)
-      throw new InputError(`Entry changed (current revision ${e.revision}). Reload and try again.`)
-    return Number(e.revision)
-  }
-
-  private writeProjects(clientId: string, projects: string[]) {
-    projects.forEach((name, i) =>
-      this.q(`INSERT INTO wb_projects (client_id, name, position) VALUES (?, ?, ?)`, clientId, name, i),
-    )
-  }
-
-  private insertLink(publicationId: string, minted: Minted) {
-    this.q(
-      `INSERT INTO wb_links (id, publication_id, digest, created_at) VALUES (?, ?, ?, ?)`,
-      newId(),
-      publicationId,
-      minted.digest,
-      new Date().toISOString(),
-    )
-  }
-
-  private normalizeEntry(input: WorkInput, entryId?: string): Required<WorkInput> {
-    const client = this.client(input.clientId)
-    const proj = input.project ?? ''
-    if (proj && !client.projects.includes(proj))
-      throw new InputError(`Project "${proj}" does not belong to ${client.name}`)
-    const fields: Record<string, string> = {}
-    if (entryId) {
-      const archived = this.q<{ column_id: string; value: string }>(
-        'SELECT f.column_id, f.value FROM wb_entry_fields f JOIN wb_columns c ON c.id=f.column_id WHERE f.entry_id=? AND c.archived=1',
-        entryId,
-      )
-      for (const f of archived) fields[f.column_id] = f.value
-    }
-    for (const [cid, raw] of Object.entries(input.fields ?? {})) {
-      if (fields[cid] === raw) continue
-      const col = this.one<{ type: string; archived: number; label: string }>(
-        `SELECT type, archived, label FROM wb_columns WHERE id = ?`,
-        cid,
-      )
-      if (!col) throw new InputError(`Unknown column ${cid}`)
-      if (col.archived) throw new InputError(`Column "${col.label}" is archived`)
-      if (raw === '') continue
-      if (col.type === 'number' && !/^-?\d+(\.\d+)?$/.test(raw))
-        throw new InputError(`Column "${col.label}" needs a number`)
-      if (col.type === 'url') {
-        let ok = false
-        try {
-          ok = new URL(raw).protocol === 'https:'
-        } catch {}
-        if (!ok) throw new InputError(`Column "${col.label}" needs an https URL`)
-      }
-      fields[cid] = raw
-    }
-    return {
-      clientId: input.clientId,
-      date: input.date,
-      description: input.description,
-      minutes: input.minutes,
-      project: proj,
-      prs: input.prs ?? [],
-      fields,
-      note: input.note ?? '',
-    }
-  }
-
-  private writeEntryChildren(id: string, e: Required<WorkInput>) {
-    e.prs.forEach((url, i) =>
-      this.q(`INSERT INTO wb_entry_prs (entry_id, position, url) VALUES (?, ?, ?)`, id, i, url),
-    )
-    for (const [cid, value] of Object.entries(e.fields))
-      this.q(`INSERT INTO wb_entry_fields (entry_id, column_id, value) VALUES (?, ?, ?)`, id, cid, value)
-  }
-
-  /** Portable business data. Excludes share-link digests, request receipts and any credentials. */
   backup(): Backup {
-    const s = this.read()
-    const pubs = this.q<{
-      id: string
-      client_id: string
-      month: string
-      version: number
-      published_at: string
-      column_ids: string
-      report: string
-    }>(`SELECT * FROM wb_publications ORDER BY rowid`)
-    const invoices = this.q<Row>(`SELECT * FROM wb_invoices ORDER BY rowid`)
+    const state = this.read()
     return {
       format: BACKUP_FORMAT,
       version: BACKUP_VERSION,
-      revision: s.revision,
       invoiceSeq: this.meta('invoiceSeq'),
-      clients: s.clients,
-      columns: s.columns,
-      entries: s.entries.map(
-        ({ id, revision, clientId, date, description, minutes, project: p, prs, fields, note }) => ({
-          id,
-          revision,
-          clientId,
-          date,
-          description,
-          minutes,
-          project: p,
-          prs,
-          fields,
-          note,
-        }),
-      ),
-      publications: pubs.map((p) => ({
-        id: p.id,
-        clientId: p.client_id,
-        month: p.month,
-        version: Number(p.version),
-        publishedAt: p.published_at,
-        columnIds: JSON.parse(p.column_ids),
-        report: JSON.parse(p.report),
-        manifest: this.manifest(p.id),
-      })),
-      invoices: invoices.map((i) => ({
-        id: String(i.id),
-        publicationId: String(i.publication_id),
-        status: i.status as 'draft' | 'issued',
-        number: i.number == null ? null : String(i.number),
-        issuedAt: i.issued_at == null ? null : String(i.issued_at),
-        currency: String(i.currency),
-        rateCents: Number(i.rate_cents),
-        minutes: Number(i.minutes),
-        amountCents: Number(i.amount_cents),
-        showHours: Boolean(i.show_hours),
-        business: String(i.business),
-        details: String(i.details),
-        claims: this.q<{ entry_id: string }>(
-          `SELECT entry_id FROM wb_claims WHERE invoice_id = ? ORDER BY rowid`,
-          String(i.id),
-        ).map((c) => c.entry_id),
-      })),
+      ...state,
+      invoices: state.invoices.map(({ activeLink: _activeLink, ...invoice }) => invoice),
     }
   }
 
-  restore(data: unknown): void {
-    const b = parse(backupSchema, data, 'backup')
-    verifyBackup(b)
+  restore(data: unknown) {
+    const backup = parse(backupSchema, data, 'backup')
+    verifyBackup(backup)
     this.storage.transactionSync(() => {
-      for (const t of [
+      for (const table of [
         'wb_clients',
-        'wb_columns',
-        'wb_entries',
-        'wb_publications',
+        'wb_projects',
+        'wb_services',
+        'wb_time_entries',
         'wb_invoices',
-        'wb_links',
+        'wb_settings',
         'wb_receipts',
+        'wb_meta',
       ]) {
-        if (this.one(`SELECT 1 AS x FROM ${t} LIMIT 1`))
+        if (this.one(`SELECT 1 FROM ${table} LIMIT 1`))
           throw new InputError('Restore requires an empty workspace')
       }
-      for (const c of b.clients) {
-        this.q(
-          `INSERT INTO wb_clients (id, name, rate_cents, currency) VALUES (?, ?, ?, ?)`,
-          c.id,
-          c.name,
-          c.rateCents,
-          c.currency,
-        )
-        this.writeProjects(c.id, c.projects)
-      }
-      b.columns.forEach((c, i) =>
-        this.q(
-          `INSERT INTO wb_columns (id, label, type, archived, position) VALUES (?, ?, ?, ?, ?)`,
-          c.id,
-          c.label,
-          c.type,
-          c.archived ? 1 : 0,
-          i,
-        ),
-      )
-      for (const e of b.entries) {
-        this.q(
-          `INSERT INTO wb_entries (id, client_id, date, description, minutes, project, note, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          e.id,
-          e.clientId,
-          e.date,
-          e.description,
-          e.minutes,
-          e.project,
-          e.note,
-          e.revision,
-        )
-        this.writeEntryChildren(e.id, e)
-      }
-      for (const p of b.publications) {
-        this.q(
-          `INSERT INTO wb_publications (id, client_id, month, version, published_at, column_ids, report) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          p.id,
-          p.clientId,
-          p.month,
-          p.version,
-          p.publishedAt,
-          JSON.stringify(p.columnIds),
-          JSON.stringify(p.report),
-        )
-        for (const m of p.manifest)
-          this.q(
-            `INSERT INTO wb_manifest (publication_id, entry_id, revision, minutes) VALUES (?, ?, ?, ?)`,
-            p.id,
-            m.entryId,
-            m.revision,
-            m.minutes,
-          )
-      }
-      for (const i of b.invoices) {
-        this.q(
-          `INSERT INTO wb_invoices (id, publication_id, status, number, issued_at, currency, rate_cents, minutes, amount_cents, show_hours, business, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          i.id,
-          i.publicationId,
-          i.status,
-          i.number,
-          i.issuedAt,
-          i.currency,
-          i.rateCents,
-          i.minutes,
-          i.amountCents,
-          i.showHours ? 1 : 0,
-          i.business,
-          i.details,
-        )
-        for (const c of i.claims)
-          this.q(`INSERT INTO wb_claims (entry_id, invoice_id) VALUES (?, ?)`, c, i.id)
-      }
-      this.setMeta('revision', b.revision)
-      this.setMeta('invoiceSeq', b.invoiceSeq)
+      for (const c of backup.clients) this.saveClient(c)
+      for (const p of backup.projects) this.saveProject(p)
+      for (const s of backup.services) this.saveService(s)
+      for (const e of backup.entries) this.saveEntry(e)
+      for (const i of backup.invoices) this.insertInvoice(i)
+      this.setSetting('billing', backup.billing)
+      this.setSetting('timer', backup.timer)
+      this.setMeta('invoiceSeq', backup.invoiceSeq)
+      this.setMeta('revision', backup.revision)
     })
   }
 }
 
-/** Referential checks the schema can't express. Throws InputError before anything is written. */
 function verifyBackup(b: Backup) {
-  const fail = (msg: string): never => {
-    throw new InputError(`Invalid backup: ${msg}`)
+  function fail(reason: string): never {
+    throw new InputError('Invalid backup: ' + reason)
   }
-  const dupes = (xs: string[], what: string) => {
-    if (new Set(xs).size !== xs.length) fail(`duplicate ${what}`)
+  function unique(values: string[], kind: string) {
+    if (new Set(values).size !== values.length) fail('duplicate ' + kind)
   }
-  dupes(
-    b.clients.map((c) => c.id),
-    'client id',
-  )
-  dupes(
-    b.columns.map((c) => c.id),
-    'column id',
-  )
-  dupes(
-    b.entries.map((e) => e.id),
-    'entry id',
-  )
-  dupes(
-    b.publications.map((p) => p.id),
-    'publication id',
-  )
-  dupes(
-    b.invoices.map((i) => i.id),
-    'invoice id',
-  )
-  dupes(
-    b.publications.map((p) => `${p.clientId}/${p.month}/${p.version}`),
-    'publication version',
-  )
-  const clients = new Map(b.clients.map((c) => [c.id, c]))
-  const columns = new Set(b.columns.map((c) => c.id))
-  for (const c of b.columns)
-    if ((BUILTIN_COLUMNS as readonly string[]).includes(c.id)) fail(`column id ${c.id} is reserved`)
-  const entries = new Set(b.entries.map((e) => e.id))
-  for (const e of b.entries) {
-    const c = clients.get(e.clientId) ?? fail(`entry ${e.id} has unknown client`)
-    if (e.project && !c.projects.includes(e.project)) fail(`entry ${e.id} has unknown project`)
-    for (const cid of Object.keys(e.fields))
-      if (!columns.has(cid)) fail(`entry ${e.id} has unknown column ${cid}`)
-  }
-  const pubs = new Map(b.publications.map((p) => [p.id, p]))
-  for (const p of b.publications) {
-    if (!clients.has(p.clientId)) fail(`publication ${p.id} has unknown client`)
-    if (p.report.month !== p.month || p.report.version !== p.version)
-      fail(`publication ${p.id} report does not match its version`)
-    const { columns: fields, rows } = p.report
-    if (
-      !fields.length ||
-      !p.manifest.length ||
-      p.manifest.length !== rows.length ||
-      fields.length !== p.columnIds.length ||
-      fields.some((field, index) => field.id !== p.columnIds[index]) ||
-      rows.some((row) => row.length !== fields.length)
+  for (const rows of [b.clients, b.projects, b.services, b.entries, b.invoices])
+    unique(
+      rows.map((r) => r.id),
+      'id',
     )
-      fail('inconsistent report columns or rows')
-    dupes(p.columnIds, 'report column')
-    if (
-      p.columnIds.includes('minutes')
-        ? p.report.minutes !== p.manifest.reduce((s, m) => s + m.minutes, 0)
-        : p.report.minutes !== undefined
-    )
-      fail('invalid report hours')
-    if (!p.columnIds.includes('prs') && p.report.prCount !== undefined) fail('unexpected pull request count')
-    dupes(
-      p.manifest.map((m) => m.entryId),
-      `manifest entry in ${p.id}`,
-    )
+  unique(
+    b.projects.map((p) => p.clientId + '/' + p.name),
+    'project name',
+  )
+  const clients = new Set(b.clients.map((c) => c.id))
+  const services = new Set(b.services.map((s) => s.id))
+  const projects = new Map(b.projects.map((p) => [p.id, p.clientId]))
+  const entries = new Map(b.entries.map((e) => [e.id, e]))
+  for (const project of b.projects) if (!clients.has(project.clientId)) fail('unknown project client')
+  for (const item of [...b.entries, b.timer]) {
+    if (!item) continue
+    if (item.clientId && !clients.has(item.clientId)) fail('unknown client')
+    if (item.projectId && projects.get(item.projectId) !== item.clientId)
+      fail('unknown or mismatched project')
+    if (item.serviceId && !services.has(item.serviceId)) fail('unknown service')
   }
-  const drafts = new Set<string>()
-  const claimed = new Set<string>()
   const numbers = new Set<string>()
+  const claims = new Map<string, string>()
   for (const i of b.invoices) {
-    const p = pubs.get(i.publicationId) ?? fail(`invoice ${i.id} has unknown publication`)
+    if (i.clientId && !clients.has(i.clientId)) fail('unknown invoice client')
     if (i.status === 'draft') {
-      if (drafts.has(i.publicationId)) fail(`more than one draft for publication ${i.publicationId}`)
-      drafts.add(i.publicationId)
-      if (i.number != null || i.issuedAt != null) fail(`draft invoice ${i.id} has a number`)
+      if (i.number || i.issuedAt || i.sentAt || i.paidAt || i.paymentNote)
+        fail('unexpected draft status fields')
     } else {
-      if (!i.number || !i.issuedAt) fail(`issued invoice ${i.id} is missing its number`)
-      if (numbers.has(i.number!)) fail(`duplicate invoice number ${i.number}`)
-      numbers.add(i.number!)
+      if (!i.number || !i.issuedAt) fail('missing invoice number or issue date')
+      if (numbers.has(i.number)) fail('duplicate invoice number')
+      numbers.add(i.number)
     }
-    const manifest = new Set(p.manifest.map((m) => m.entryId))
-    for (const c of i.claims) {
-      if (!manifest.has(c)) fail(`invoice ${i.id} claims an entry outside its version`)
-      if (!entries.has(c)) fail(`invoice ${i.id} claims a missing entry`)
-      if (claimed.has(c)) fail(`entry ${c} is billed twice`)
-      claimed.add(c)
+    if (checkedAmount(i.design) !== i.amountCents) fail('incorrect invoice amount')
+    for (const id of i.entryIds) {
+      if (claims.has(id)) fail('duplicate claim')
+      const e = entries.get(id)
+      if (!e || e.clientId !== i.clientId || !e.billable || !e.minutes) fail('invalid claimed entry')
+      claims.set(id, i.id)
     }
-    if (i.claims.length !== manifest.size) fail('invoice has missing claims')
-    if (
-      i.minutes !== p.manifest.reduce((s, m) => s + m.minutes, 0) ||
-      i.amountCents !== invoiceTotal(i.minutes, i.rateCents)
-    )
-      fail('incorrect invoice totals')
-    if (i.number && (!/^INV-\d+$/.test(i.number) || Number(i.number.slice(4)) > b.invoiceSeq))
-      fail('invalid invoice number')
   }
+  for (const e of b.entries)
+    if ((claims.get(e.id) ?? null) !== e.invoiceId) fail('inconsistent invoice claim')
 }

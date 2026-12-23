@@ -62,7 +62,7 @@ export class WorkspaceObject extends DurableObject<Env> {
         sql.exec('INSERT INTO auth_migrations VALUES(1)')
       }
     })
-    this.store = new Store(storage)
+    this.store = new Store(storage, env.WAVEBOOK_TIMEZONE || 'UTC')
     this.auth = authFor(env, storage)
   }
   private get owner() {
@@ -150,9 +150,9 @@ export class WorkspaceObject extends DurableObject<Env> {
       }
       return this.auth.handler(req)
     }
-    if (path.startsWith('/api/shared/') && req.method === 'GET') {
-      const report = await this.store.publicReport(path.slice('/api/shared/'.length))
-      return report ? Response.json(report) : fail('This report is no longer available.', 404)
+    if (path.startsWith('/api/shared-invoice/') && req.method === 'GET') {
+      const invoice = await this.store.publicInvoice(path.slice('/api/shared-invoice/'.length))
+      return invoice ? Response.json(invoice) : fail('This invoice is no longer available.', 404)
     }
     if (path === '/api/status' && req.method === 'GET') {
       const session = await this.auth.api.getSession({ headers: req.headers })

@@ -1,4 +1,5 @@
 import './init.mjs'
+import { verifyInvoice, verifyRestore } from './domain-smoke.mjs'
 import { chromium } from '@playwright/test'
 import { createServer } from 'vite'
 import { randomUUID } from 'node:crypto'
@@ -40,7 +41,7 @@ async function fixture(fn) {
       await page.goto(alias + '/?view=setup#clients')
       await page.waitForURL(origin + '/clients')
       await page.getByLabel('Setup key', { exact: true }).waitFor()
-      for (const path of ['/s/example', '/connect?state=test', '/invoices', '/?view=setup']) {
+      for (const path of ['/clients', '/connect?state=test', '/invoices', '/?view=setup']) {
         const res = await page.request.get(alias + path, { maxRedirects: 0 })
         assert.equal(res.status(), 302)
         assert.equal(res.headers().location, origin + path)
@@ -59,7 +60,7 @@ async function fixture(fn) {
       await page.getByLabel('Email').fill(login.email)
       await page.getByLabel('Password').fill(login.password)
       await page.getByRole('button', { name: 'Create owner account' }).click()
-      await page.getByRole('button', { name: 'Add your first client' }).waitFor()
+      await page.getByRole('heading', { name: 'Time tracking' }).waitFor()
       console.log('Browser setup and sign-in ok')
     } finally {
       await browser.close()
@@ -84,40 +85,7 @@ const saved = await fixture(async (api) => {
       throw e
     }
   }
-  const state = await api('workspace')
-  const publication = state.publications.at(-1)
-  const { token } = await api('run', { op: 'link', id: publication.id, requestId: randomUUID() })
-  await api('shared/' + token)
-  const backup = await api('backup')
-  assert(!JSON.stringify(backup).includes(token))
-  return { backup, token }
+  return verifyInvoice(api, origin)
 })
-await fixture(async (api) => {
-  await api('restore', saved.backup)
-  await api('shared/' + saved.token, undefined, 404)
-  const data = await api('workspace')
-  assert.deepEqual(await api('backup'), saved.backup)
-  assert.equal(data.invoices[0].amountCents, 1035000)
-  assert.equal(
-    data.publications.some((p) => p.active),
-    false,
-  )
-  const denied = await api(
-    'run',
-    {
-      op: 'draft',
-      requestId: randomUUID(),
-      publicationId: data.invoices[0].publicationId,
-      business: 'Test',
-      details: '',
-      acceptChanges: true,
-      rateCents: 10000,
-      showHours: true,
-    },
-    409,
-  )
-  assert.match(denied.error, /overlap/i)
-  await api('restore', saved.backup, 409)
-  console.log('Two isolated Workers, restore, claims and old link denial ok')
-})
+await fixture((api) => verifyRestore(api, origin, saved))
 await verifyPasswords({ origin, login, config, backup: saved.backup })

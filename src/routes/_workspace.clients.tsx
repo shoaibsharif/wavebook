@@ -1,7 +1,7 @@
 import { Button } from '@ui-sdk/react/button'
-import { createFileRoute, Link } from '@tanstack/react-router'
+import { createFileRoute } from '@tanstack/react-router'
 import { Plus } from 'lucide-react'
-import { money } from '../lib/report'
+import { money } from '../lib/invoice'
 import { useWorkspace } from '../ui/Workspace'
 
 export const Route = createFileRoute('/_workspace/clients')({
@@ -10,7 +10,7 @@ export const Route = createFileRoute('/_workspace/clients')({
 })
 
 function Clients() {
-  const { state, month, editClient } = useWorkspace()
+  const { state, editClient } = useWorkspace()
   return (
     <>
       <div className="page-head">
@@ -27,7 +27,10 @@ function Clients() {
             <div>
               <h3>{client.name}</h3>
               <p className="small">
-                {client.projects.join(' · ') || 'No projects'}
+                {state.projects
+                  .filter((p) => p.clientId === client.id)
+                  .map((p) => p.name)
+                  .join(' · ') || 'No projects'}
                 {client.rateCents ? ' · ' + money(client.rateCents, client.currency) + '/hour' : ''}
               </p>
             </div>
@@ -35,9 +38,6 @@ function Clients() {
               <Button className="btn" onClick={() => editClient(client)}>
                 Edit
               </Button>
-              <Link className="btn" to="/time-tracking" search={{ clientId: client.id, month }}>
-                View work
-              </Link>
             </div>
           </div>
         ))}
