@@ -1,0 +1,105 @@
+import { createFileRoute, notFound, useRouter } from '@tanstack/react-router'
+import { Button } from '@ui-sdk/react/button'
+import { CircleAlert, CircleCheck, Info, Printer } from 'lucide-react'
+import { useEffect } from 'react'
+import { invoiceDisplayStatus, money } from '../lib/invoice'
+import type { PublicInvoice } from '../lib/types'
+import { DownloadInvoice, InvoiceSheet } from '../ui/InvoiceSheet'
+
+export const Route = createFileRoute('/i/$token')({
+  ssr: false,
+  gcTime: 0,
+  head: () => ({
+    meta: [{ title: 'Invoice' }],
+    links: [{ rel: 'icon', href: 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"/>' }],
+  }),
+  loader: async ({ params }): Promise<PublicInvoice | null> => {
+    if (!/^[A-Za-z0-9_-]{16,200}$/.test(params.token)) throw notFound()
+    const response = await fetch(`/api/shared-invoice/${params.token}`, { credentials: 'omit' })
+    if (response.status === 404) return null
+    if (!response.ok) throw Error('Could not open this invoice.')
+    return response.json()
+  },
+  pendingComponent: () => (
+    <main className="main" role="status">
+      Opening invoice…
+    </main>
+  ),
+  notFoundComponent: () => <Unavailable />,
+  errorComponent: () => <Unavailable message="Could not open this invoice." />,
+  component: PublicInvoicePage,
+})
+
+function Unavailable({ message = 'This invoice is no longer available.' }: { message?: string }) {
+  return (
+    <main className="main">
+      <p className="warning" role="alert">
+        {message}
+      </p>
+    </main>
+  )
+}
+
+function formatDate(iso: string) {
+  return new Date(iso.slice(0, 10)).toLocaleDateString('en-US', { dateStyle: 'medium', timeZone: 'UTC' })
+}
+
+function PaymentStatus({ invoice }: { invoice: PublicInvoice }) {
+  const {
+    paidAt,
+    design: { dueDate },
+  } = invoice
+  const amount = money(invoice.amountCents, invoice.currency)
+  function banner(tone: string, text: string, Icon = Info) {
+    return (
+      <div className={'public-invoice-banner row no-print ' + tone} role="status">
+        <Icon size={20} aria-hidden />
+        <span>{text}</span>
+      </div>
+    )
+  }
+  if (paidAt) return banner('paid', `Paid on ${formatDate(paidAt)} · ${amount}`, CircleCheck)
+  if (!dueDate) return banner('neutral', `Amount due: ${amount}`)
+  if (invoiceDisplayStatus(invoice, invoice.today) === 'overdue')
+    return banner('overdue', `${amount} overdue (due ${formatDate(dueDate)})`, CircleAlert)
+  return banner('due', `${amount} due by ${formatDate(dueDate)}`)
+}
+
+function PublicInvoicePage() {
+  const invoice = Route.useLoaderData()
+  const router = useRouter()
+  useEffect(() => {
+    function refresh() {
+      if (!document.hidden) void router.invalidate()
+    }
+    document.addEventListener('visibilitychange', refresh)
+    return () => document.removeEventListener('visibilitychange', refresh)
+  }, [router])
+
+  if (!invoice) return <Unavailable />
+  const sender = invoice.design.businessName.trim() || invoice.business.trim().split(/\r?\n/, 1)[0]
+  return (
+    <>
+      <header className="public-invoice-bar row wrap no-print">
+        {sender && <strong>{sender}</strong>}
+        <div className="row actions wrap">
+          <DownloadInvoice invoice={invoice} today={invoice.today} />
+          <Button className="btn" onClick={() => window.print()}>
+            <Printer size={18} aria-hidden />
+            Print
+          </Button>
+        </div>
+      </header>
+      <main className="main public-invoice stack">
+        <PaymentStatus invoice={invoice} />
+        {invoice.details.trim() && (
+          <section className="panel public-pay-card no-print">
+            <h2>How to pay</h2>
+            <p>{invoice.details}</p>
+          </section>
+        )}
+        <InvoiceSheet invoice={invoice} today={invoice.today} />
+      </main>
+    </>
+  )
+}

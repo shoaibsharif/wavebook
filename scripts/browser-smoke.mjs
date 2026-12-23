@@ -290,14 +290,14 @@ try {
   await expect(dev).toHaveJSProperty('readOnly', true)
   console.log('Selected invoice, timer pause/reload/resume/log, all formats, draft, billed locks ok')
   const evidence = process.env.WAVEBOOK_SCREENSHOTS
-  async function capture(file, height, width = 1360) {
-    await page.setViewportSize({ width, height })
-    await page.evaluate(async () => {
+  async function capture(file, height, width = 1360, tab = page) {
+    await tab.setViewportSize({ width, height })
+    await tab.evaluate(async () => {
       await document.fonts.ready
       window.scrollTo(0, 0)
     })
-    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), file + ' overflows')
-    if (evidence) await page.screenshot({ path: join(evidence, 'pr4-' + file + '.png') })
+    assert(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth), file + ' overflows')
+    if (evidence) await tab.screenshot({ path: join(evidence, file + '.png') })
   }
   const field = (label) => page.getByLabel(label, { exact: true })
   const confirm = async (action) => {
@@ -383,18 +383,22 @@ try {
   await expect(paper.locator('.paper-total')).toContainText('$3,507.30')
   await button('Save as defaults').click()
   await expect(page.getByText('Saved as billing defaults')).toBeVisible()
-  await capture('draft-editor', 1200)
-  await capture('mobile-draft', 844, 390)
+  await capture('pr4-draft-editor', 1200)
+  await capture('pr4-mobile-draft', 844, 390)
   await page.setViewportSize({ width: 1360, height: 1100 })
-  const event = page.waitForEvent('download')
-  await button('Download PDF').click()
-  const pdf = await event
-  assert.equal(
-    readFileSync(await pdf.path())
-      .subarray(0, 5)
-      .toString(),
-    '%PDF-',
-  )
+  async function downloadPdf(tab) {
+    const event = tab.waitForEvent('download')
+    await tab.getByRole('button', { name: 'Download PDF' }).click()
+    const pdf = await event
+    assert.equal(
+      readFileSync(await pdf.path())
+        .subarray(0, 5)
+        .toString(),
+      '%PDF-',
+    )
+    return pdf
+  }
+  const pdf = await downloadPdf(page)
   if (evidence) await pdf.saveAs(join(evidence, 'pr4-invoice.pdf'))
   console.log(
     'Direct time draft, standalone defaults, edits, reorder, discount, tax, reload, mobile and PDF ok',
@@ -407,8 +411,8 @@ try {
   await expect(paper).toContainText('TAX INVOICE')
   await expect(paper).not.toContainText('WaveBook')
   await expect(paper).toContainText('OR-12345')
-  await capture('issued-view', 1100)
-  await capture('mobile-issued', 844, 390)
+  await capture('pr4-issued-view', 1100)
+  await capture('pr4-mobile-issued', 844, 390)
   await page.setViewportSize({ width: 1360, height: 960 })
   await nav('Back to invoices').click()
   const kpi = (name) => page.locator('.invoice-kpis button').filter({ hasText: name })
@@ -440,9 +444,46 @@ try {
   await expect(page.getByText(/An active share link exists/)).toBeVisible()
   await confirm('Replace link')
   await expect(field('Link')).toBeVisible()
-  assert.notEqual(await field('Link').inputValue(), firstLink)
-  await confirm('Revoke link')
-  await expect(button('Create share link')).toBeVisible()
+  const link = await field('Link').inputValue()
+  assert.notEqual(link, firstLink)
+  const token = new URL(link).pathname.split('/').at(-1)
+  const sharedApi = '/api/shared-invoice/' + token
+  const anonymous = await browser.newContext()
+  assert.deepEqual(await anonymous.cookies(), [])
+  const apiCalls = []
+  anonymous.on('request', (request) => {
+    const { pathname } = new URL(request.url())
+    if (pathname.startsWith('/api/')) apiCalls.push(pathname)
+  })
+  const visitor = await anonymous.newPage()
+  const publicSheet = visitor.getByRole('article', { name: 'Invoice sheet' })
+  const publicBar = visitor.getByRole('banner')
+  const banner = visitor.getByRole('status')
+  const howToPay = visitor.getByRole('heading', { name: 'How to pay' })
+  async function checkPublicText() {
+    const text = await visitor.locator('body').innerText()
+    assert.doesNotMatch(text, /WaveBook|ACH transfer|[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/i)
+    assert(!text.includes(token))
+  }
+  await visitor.goto(link)
+  await expect(visitor).toHaveTitle('Invoice')
+  await expect(publicBar).toContainText('Acme Studio')
+  await expect(publicBar.getByRole('button', { name: 'Print' })).toBeVisible()
+  await expect(banner).toContainText('$3,507.30 overdue (due ')
+  await expect(howToPay).toBeVisible()
+  await expect(publicSheet).toHaveText(await paper.innerText(), { useInnerText: true })
+  await checkPublicText()
+  await capture('pr5-public-desktop', 1100, 1360, visitor)
+  await capture('pr5-public-mobile', 844, 390, visitor)
+  await visitor.emulateMedia({ media: 'print' })
+  await capture('pr5-public-print', 1056, 816, visitor)
+  await expect(publicBar).toBeHidden()
+  await expect(banner).toBeHidden()
+  await expect(howToPay).toBeHidden()
+  await expect(publicSheet).toBeVisible()
+  await visitor.emulateMedia({ media: 'screen' })
+  assert.equal((await downloadPdf(visitor)).suggestedFilename(), 'INV-0042.pdf')
+  assert.deepEqual(apiCalls, [sharedApi])
   async function pay() {
     await button('Mark as paid').click()
     await expect(dialog.getByLabel('Paid date')).toHaveValue(today)
@@ -454,6 +495,19 @@ try {
     await expect(paper).not.toContainText('ACH transfer')
   }
   await pay()
+  await visitor.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(banner).toHaveText(/^Paid on .+ · \$3,507\.30$/)
+  await checkPublicText()
+  await confirm('Revoke link')
+  await expect(button('Create share link')).toBeVisible()
+  await visitor.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(visitor.getByRole('alert')).toHaveText('This invoice is no longer available.')
+  await expect(publicSheet).toHaveCount(0)
+  await checkPublicText()
+  assert.deepEqual(apiCalls, [sharedApi, sharedApi, sharedApi])
+  assert.deepEqual(await anonymous.cookies(), [])
+  await anonymous.close()
+  console.log('Anonymous invoice, isolated API, mobile, print, PDF, payment update and revocation ok')
   await confirm('Mark as unpaid')
   await expect(page.locator('.invoice-header .invoice-status')).toHaveText('Overdue')
   await pay()
@@ -461,8 +515,8 @@ try {
   await expect(kpi('Overdue')).toContainText('$0.00')
   await expect(kpi('Outstanding')).toContainText('$0.00')
   await expect(kpi('Paid')).toContainText('$3,507.30')
-  await capture('invoices-list', 960)
-  await capture('mobile', 844, 390)
+  await capture('pr4-invoices-list', 960)
+  await capture('pr4-mobile', 844, 390)
   assert.equal(await nav('INV-0042').evaluate((el) => el.getClientRects().length), 1)
   await page.setViewportSize({ width: 1360, height: 960 })
   await nav('Edit draft').click()

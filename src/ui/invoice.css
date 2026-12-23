@@ -60,13 +60,15 @@
 }
 .invoice-status.paid,
 .invoice-kpis .paid .row span,
-.invoice-lock.paid {
+.invoice-lock.paid,
+.public-invoice-banner.paid {
   background: #e1f6eb;
   color: #126847;
 }
 .invoice-status.overdue,
 .invoice-kpis .overdue .row span,
-.invoice-lock.overdue {
+.invoice-lock.overdue,
+.public-invoice-banner.overdue {
   background: #ffede9;
   color: #aa3432;
 }
@@ -615,5 +617,89 @@ textarea.paper-field {
   }
   .line-actions .icon {
     width: 28px;
+  }
+}
+.public-invoice-bar {
+  padding: 12px 4%;
+  background: white;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 20px;
+  letter-spacing: -0.025em;
+}
+.public-invoice-bar .actions {
+  margin-left: auto;
+  letter-spacing: normal;
+}
+.main.public-invoice {
+  max-width: 888px;
+  padding-top: 24px;
+  gap: 14px;
+  overflow-wrap: anywhere;
+}
+.public-invoice-banner {
+  padding: 14px 20px;
+  border-radius: 10px;
+  font-size: 15px;
+  font-weight: 550;
+}
+.public-invoice-banner.neutral {
+  color: var(--ink);
+  background: #edf0f5;
+}
+.public-invoice-banner.due {
+  color: var(--ink);
+  background: #e4f4ff;
+}
+.public-pay-card {
+  padding: 18px 20px;
+  font-size: 15px;
+  white-space: pre-line;
+}
+.public-pay-card h2 {
+  margin-bottom: 6px;
+  font: inherit;
+  font-weight: 700;
+  letter-spacing: normal;
+}
+@media (max-width: 580px) {
+  .public-invoice-bar {
+    font-size: 16px;
+  }
+  .public-invoice-bar .actions .btn {
+    gap: 6px;
+    padding-inline: 10px;
+  }
+  .public-pay-card,
+  .public-invoice-banner {
+    padding: 14px 16px;
+  }
+}
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  :root:has(.public-invoice) {
+    background: white;
+  }
+  .main.public-invoice {
+    display: block;
+    width: auto;
+    max-width: none;
+    margin: 0.25in 0.35in 0;
+    padding: 0;
+    print-color-adjust: exact;
+  }
+  .public-invoice .invoice-paper {
+    display: block;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    overflow: visible;
+  }
+  .public-invoice :is(.paper-head, .paper-parties, tr, .paper-totals, section) {
+    break-inside: avoid;
   }
 }
