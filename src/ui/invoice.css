@@ -93,6 +93,9 @@
   justify-content: flex-end;
   white-space: nowrap;
 }
+.invoices-table .invoice-delete {
+  color: #a62b29;
+}
 .invoice-editor {
   overflow-wrap: anywhere;
 }

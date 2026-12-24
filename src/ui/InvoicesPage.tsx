@@ -1,7 +1,15 @@
 import { useState } from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  createConfirm,
+} from '@ui-sdk/react/alert-dialog'
 import { Button } from '@ui-sdk/react/button'
-import { Clock3, Plus } from 'lucide-react'
+import { Clock3, Plus, Trash2 } from 'lucide-react'
 import {
   buildInitialDesign,
   invoiceDisplayStatus,
@@ -103,11 +111,22 @@ function matches(invoice: Invoice, status: Status, today: string) {
   return invoiceDisplayStatus(invoice, today) === status
 }
 const dateStyle = { month: 'short', day: 'numeric', year: 'numeric' } as const
-function InvoiceRow({ invoice: i, today }: { invoice: Invoice; today: string }) {
+function InvoiceRow({
+  invoice: i,
+  today,
+  busy,
+  onDelete,
+}: {
+  invoice: Invoice
+  today: string
+  busy: boolean
+  onDelete: (invoice: Invoice) => void
+}) {
   const status = invoiceDisplayStatus(i, today)
   const issued = i.design.issueDate || i.issuedAt?.slice(0, 10)
   const due = i.design.dueDate
   const link = { to: '/invoices/$invoiceId', params: { invoiceId: i.id } } as const
+  const label = i.number || i.design.customNumber || 'draft invoice'
   return (
     <tr>
       <td>
@@ -140,6 +159,15 @@ function InvoiceRow({ invoice: i, today }: { invoice: Invoice; today: string }) 
             {status === 'draft' ? 'Edit draft' : 'View'}
           </Link>
           <DownloadInvoice invoice={i} today={today} compact />
+          <Button
+            className="icon invoice-delete"
+            disabled={busy}
+            aria-label={'Delete ' + label}
+            title="Delete invoice"
+            onClick={() => onDelete(i)}
+          >
+            <Trash2 size={16} />
+          </Button>
         </div>
       </td>
     </tr>
@@ -157,10 +185,25 @@ export function InvoicesPage({
 }) {
   const {
     state,
+    run,
     status: { today },
   } = useWorkspace()
   const [modal, setModal] = useState<'new' | 'time'>()
+  const { act, busy, error } = useTask()
+  const [ask] = useState(() => createConfirm<{ action: string; description: string }>())
   const { invoices, billing } = state
+  async function remove(invoice: Invoice) {
+    const isDraft = invoice.status === 'draft'
+    const label = invoice.number ? `invoice ${invoice.number}` : 'this invoice'
+    const description = isDraft
+      ? 'This will delete the draft and release any billed time entries. This cannot be undone.'
+      : invoice.paidAt || invoice.sentAt
+        ? `This invoice has already been marked ${invoice.paidAt ? 'paid' : 'sent'}. Deleting ${label} permanently removes it, revokes any active share link, and releases any billed time entries. This cannot be undone.`
+        : `This will permanently delete ${label} and release any billed time entries. This cannot be undone.`
+    if (await ask({ action: isDraft ? 'Discard draft' : 'Delete invoice', description })) {
+      await run({ op: 'discardInvoice', id: invoice.id, expectedRevision: invoice.revision })
+    }
+  }
   const currencies = [...new Set(invoices.map((i) => i.currency))]
   const currency =
     [search.currency, billing.defaultCurrency].find((c) => c && currencies.includes(c)) ??
@@ -239,6 +282,7 @@ export function InvoicesPage({
         })}
       </div>
       <section className="panel invoice-list">
+        {error}
         <FilterBar
           today={today}
           weekStart={billing.weekStart}
@@ -279,7 +323,13 @@ export function InvoicesPage({
             </thead>
             <tbody>
               {visible.map((i) => (
-                <InvoiceRow key={i.id} invoice={i} today={today} />
+                <InvoiceRow
+                  key={i.id}
+                  invoice={i}
+                  today={today}
+                  busy={busy}
+                  onDelete={(inv) => act(() => remove(inv))}
+                />
               ))}
             </tbody>
           </table>
@@ -291,6 +341,22 @@ export function InvoicesPage({
           </p>
         )}
       </section>
+      <AlertDialog controller={ask.controller}>
+        <AlertDialogContent<{ action: string; description: string }> className="wb-dialog">
+          {({ payload }) => (
+            <>
+              <AlertDialogTitle>{payload?.action}?</AlertDialogTitle>
+              <AlertDialogDescription className="mb">{payload?.description}</AlertDialogDescription>
+              <div className="row justify-end">
+                <AlertDialogClose className="btn">Cancel</AlertDialogClose>
+                <AlertDialogClose className="btn danger" value="confirm">
+                  {payload?.action}
+                </AlertDialogClose>
+              </div>
+            </>
+          )}
+        </AlertDialogContent>
+      </AlertDialog>
       {modal === 'new' && <NewInvoice close={() => setModal(undefined)} />}
       {modal === 'time' && (
         <GenerateInvoiceModal selected={[]} lookup={entryLookup(state)} close={() => setModal(undefined)} />

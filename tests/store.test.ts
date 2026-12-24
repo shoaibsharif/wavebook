@@ -352,9 +352,33 @@ test('standalone drafts enforce design validation and server amounts, with optim
   const invoice = store.read().invoices[0]
   assert.equal(invoice.revision, 3)
   assert.equal(invoice.design.issueDate, invoice.issuedAt?.slice(0, 10))
-  await rejects(run({ op: 'editDraft', id, expectedRevision: 3 }), /draft/)
-  await rejects(run({ op: 'discardInvoice', id }), /draft/)
   await rejects(run({ op: 'issueInvoice', id }), /draft/)
+  // Unsent issued invoices remain editable (including custom number updates).
+  const other = await standalone('CUSTOM-99')
+  await run({ op: 'issueInvoice', id: other })
+  await rejects(
+    run({ op: 'editDraft', id, expectedRevision: 3, design: { customNumber: 'CUSTOM-99' } }),
+    /already in use/,
+  )
+  await run({
+    op: 'editDraft',
+    id,
+    expectedRevision: 3,
+    design: { customNumber: 'INV-UPDATED', notes: 'Updated before sending' },
+  })
+  const updated = store.read().invoices.find((i) => i.id === id)!
+  assert.equal(updated.number, 'INV-UPDATED')
+  assert.equal(updated.design.notes, 'Updated before sending')
+  assert.equal(updated.revision, 4)
+  // Once sent or paid, editing is rejected while deletion remains allowed.
+  await run({ op: 'markSent', id })
+  await rejects(run({ op: 'editDraft', id, expectedRevision: 5 }), /Sent or paid/)
+  await rejects(run({ op: 'discardInvoice', id, expectedRevision: 4 }), /revision/)
+  await run({ op: 'discardInvoice', id, expectedRevision: 5 })
+  assert.equal(
+    store.read().invoices.some((i) => i.id === id),
+    false,
+  )
 })
 
 test('numbering trims custom numbers, skips collisions and keeps its sequence across restore', async () => {
@@ -426,6 +450,17 @@ test('issued-only payment and link actions rotate secrets and redact every neste
   await run({ op: 'invoiceRevoke', id })
   assert.equal(await store.publicInvoice(next.token), null)
   assert(!store.read().invoices[0].activeLink)
+  // Deleting an issued invoice revokes active share links and releases claimed time entries.
+  const finalLink = await run({ op: 'invoiceLink', id })
+  assert(finalLink.token && (await store.publicInvoice(finalLink.token)))
+  await run({ op: 'discardInvoice', id })
+  assert.equal(await store.publicInvoice(finalLink.token), null)
+  assert.equal(store.read().entries[0].invoiceId, null)
+  // Marking an unsent invoice paid directly also locks edits.
+  const { id: directPaid } = await run({ op: 'draftInvoice', clientId, entryIds: [entryId] })
+  await run({ op: 'issueInvoice', id: directPaid })
+  await run({ op: 'markPaid', id: directPaid })
+  await rejects(run({ op: 'editDraft', id: directPaid, expectedRevision: 3 }), /Sent or paid/)
 })
 
 test('backup v3 restores all records and settings once, rejects bad references, totals and duplicate claims', async () => {

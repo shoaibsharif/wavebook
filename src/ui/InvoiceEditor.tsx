@@ -11,7 +11,7 @@ import {
 import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
 import { Textarea } from '@ui-sdk/react/textarea'
-import { ArrowLeft, ArrowUp, ArrowDown, Check, LockKeyhole, Plus, Trash2, Upload } from 'lucide-react'
+import { ArrowLeft, ArrowUp, ArrowDown, Check, LockKeyhole, Pencil, Plus, Trash2, Upload } from 'lucide-react'
 import { addDaysIso } from '../lib/date-ranges'
 import { invoiceColumns, invoiceLayout, lineQuantity } from '../lib/documents/layout'
 import {
@@ -585,7 +585,28 @@ async function logoUrl(file: File) {
   return url
 }
 
-function Draft({ invoice }: { invoice: Invoice }) {
+function deletePrompt(invoice: Invoice): Question {
+  if (invoice.status === 'draft') {
+    return {
+      action: 'Discard draft',
+      description: 'This will delete the draft and release any billed time entries. This cannot be undone.',
+    }
+  }
+  const label = invoice.number ? `invoice ${invoice.number}` : 'this invoice'
+  if (invoice.paidAt || invoice.sentAt) {
+    const state = invoice.paidAt ? 'paid' : 'sent'
+    return {
+      action: 'Delete invoice',
+      description: `This invoice has already been marked ${state}. Deleting ${label} permanently removes it, revokes any active share link, and releases any billed time entries. This cannot be undone.`,
+    }
+  }
+  return {
+    action: 'Delete invoice',
+    description: `This will permanently delete ${label} and release any billed time entries. This cannot be undone.`,
+  }
+}
+
+function Editor({ invoice, onDone }: { invoice: Invoice; onDone?: () => void }) {
   const {
     run,
     status: { today },
@@ -596,8 +617,13 @@ function Draft({ invoice }: { invoice: Invoice }) {
   const [draft, setDraft] = useState<Invoice>()
   const [saved, setSaved] = useState(false)
   const form = useRef<HTMLFormElement>(null)
-  // Keep the revision captured on first edit, even if another session updates this draft.
-  const current = draft ?? invoice
+  const isDraft = invoice.status === 'draft'
+  const initial =
+    !isDraft && invoice.number && !invoice.design.customNumber
+      ? { ...invoice, design: { ...invoice.design, customNumber: invoice.number } }
+      : invoice
+  // Keep the revision captured on first edit, even if another session updates this invoice.
+  const current = draft ?? initial
   const { id, revision, currency, showHours, business, details, design: d } = current
   const { totalCents: amountCents, subtotalCents } = computeInvoiceTotals(d.lineItems, d.discount, d.tax)
   const tooLarge = !Number.isSafeInteger(amountCents) || !Number.isSafeInteger(subtotalCents)
@@ -652,21 +678,29 @@ function Draft({ invoice }: { invoice: Invoice }) {
     if (
       await ask({
         action: 'Issue invoice',
-        description: 'This will save your changes and lock the invoice. Only drafts can be edited.',
+        description:
+          'This will save your changes and assign an invoice number. You can still edit or delete it until it is sent or paid.',
       })
     ) {
       await run({ op: 'issueInvoice', id, expectedRevision: await save() })
     }
   }
   async function discard() {
-    if (
-      await ask({
-        action: 'Discard draft',
-        description: 'This will delete the draft and release any billed time entries. This cannot be undone.',
-      })
-    ) {
+    if (await ask(deletePrompt(invoice))) {
       await run({ op: 'discardInvoice', id, expectedRevision: revision })
       await navigate({ to: '/invoices', ignoreBlocker: true })
+    }
+  }
+  async function cancel() {
+    if (
+      !draft ||
+      (await ask({
+        action: 'Discard unsaved changes',
+        description: 'Your unsaved invoice changes will be lost.',
+      }))
+    ) {
+      setDraft(undefined)
+      onDone?.()
     }
   }
   async function defaults() {
@@ -697,27 +731,59 @@ function Draft({ invoice }: { invoice: Invoice }) {
         <span className="small" role="status">
           {draft ? 'Unsaved changes' : 'Saved'}
         </span>
-        <Button
-          className="btn"
-          disabled={busy || !draft || tooLarge}
-          onClick={() => {
-            if (form.current?.reportValidity()) act(save)
-          }}
-        >
-          Save draft
-        </Button>
-        <DownloadInvoice
-          invoice={live}
-          today={today}
-          disabled={busy || tooLarge}
-          validate={() => form.current?.reportValidity() ?? false}
-        />
-        <Button className="btn danger" disabled={busy} onClick={() => act(discard)}>
-          Discard draft
-        </Button>
-        <Button className="btn primary" disabled={busy || tooLarge} onClick={() => act(issue)}>
-          Issue invoice
-        </Button>
+        {isDraft ? (
+          <>
+            <Button
+              className="btn"
+              disabled={busy || !draft || tooLarge}
+              onClick={() => {
+                if (form.current?.reportValidity()) act(save)
+              }}
+            >
+              Save draft
+            </Button>
+            <DownloadInvoice
+              invoice={live}
+              today={today}
+              disabled={busy || tooLarge}
+              validate={() => form.current?.reportValidity() ?? false}
+            />
+            <Button className="btn danger" disabled={busy} onClick={() => act(discard)}>
+              Discard draft
+            </Button>
+            <Button className="btn primary" disabled={busy || tooLarge} onClick={() => act(issue)}>
+              Issue invoice
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button className="btn" disabled={busy} onClick={() => act(cancel)}>
+              Cancel
+            </Button>
+            <DownloadInvoice
+              invoice={live}
+              today={today}
+              disabled={busy || tooLarge}
+              validate={() => form.current?.reportValidity() ?? false}
+            />
+            <Button className="btn danger" disabled={busy} onClick={() => act(discard)}>
+              Delete invoice
+            </Button>
+            <Button
+              className="btn primary"
+              disabled={busy || !draft || tooLarge}
+              onClick={() => {
+                if (form.current?.reportValidity())
+                  act(async () => {
+                    await save()
+                    onDone?.()
+                  })
+              }}
+            >
+              Save changes
+            </Button>
+          </>
+        )}
       </InvoiceHeading>
       {error}
       {tooLarge && (
@@ -843,15 +909,17 @@ function ShareInvoice({ invoice }: { invoice: Invoice }) {
   )
 }
 
-function Issued({ invoice }: { invoice: Invoice }) {
+function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
   const {
     run,
     status: { today },
   } = useWorkspace()
+  const navigate = useNavigate()
   const { busy, act, error } = useTask()
   const [ask, confirmation] = useConfirmation()
   const [payment, setPayment] = useState(false)
-  const { id, paidAt, paymentNote, sentAt, entryIds } = invoice
+  const { id, revision, paidAt, paymentNote, sentAt, entryIds } = invoice
+  const canEdit = !sentAt && !paidAt
   const status = invoiceDisplayStatus(invoice, today)
   const note = paidAt
     ? 'Paid ' + paidAt.slice(0, 10) + (paymentNote ? ' · ' + paymentNote : '')
@@ -864,6 +932,12 @@ function Issued({ invoice }: { invoice: Invoice }) {
       })
     )
       await run({ op: 'markUnpaid', id })
+  }
+  async function remove() {
+    if (await ask(deletePrompt(invoice))) {
+      await run({ op: 'discardInvoice', id, expectedRevision: revision })
+      await navigate({ to: '/invoices' })
+    }
   }
   const actions = paidAt ? (
     <Button className="btn" disabled={busy} onClick={() => act(unpaid)}>
@@ -884,13 +958,33 @@ function Issued({ invoice }: { invoice: Invoice }) {
   return (
     <>
       <InvoiceHeading invoice={invoice}>
+        {canEdit && (
+          <Button className="btn" disabled={busy} onClick={onEdit}>
+            <Pencil size={16} />
+            Edit invoice
+          </Button>
+        )}
         <DownloadInvoice invoice={invoice} today={today} />
+        <Button className="btn danger" disabled={busy} onClick={() => act(remove)}>
+          Delete invoice
+        </Button>
         {actions}
       </InvoiceHeading>
       {error}
       <div className={'invoice-lock ' + status}>
-        <LockKeyhole size={16} />
-        Issued and locked. Only drafts can be edited.
+        {canEdit ? (
+          <>
+            <Pencil size={16} />
+            Not sent yet. You can edit this invoice until it is sent or paid.
+          </>
+        ) : (
+          <>
+            <LockKeyhole size={16} />
+            {paidAt
+              ? 'Paid and locked. Sent and paid invoices cannot be edited.'
+              : 'Sent and locked. Only unsent invoices can be edited.'}
+          </>
+        )}
         {(status === 'overdue' || paidAt) && <strong>{note}</strong>}
       </div>
       <div className="invoice-grid">
@@ -926,7 +1020,10 @@ function Issued({ invoice }: { invoice: Invoice }) {
 
 export function InvoiceEditor({ invoiceId }: { invoiceId: string }) {
   const { state } = useWorkspace()
+  const [editingId, setEditingId] = useState<string>()
   const invoice = state.invoices.find((i) => i.id === invoiceId)
+  const canEdit = !!invoice && (invoice.status === 'draft' || (!invoice.sentAt && !invoice.paidAt))
+  const editing = !!invoice && (invoice.status === 'draft' || (canEdit && editingId === invoice.id))
   return (
     <div className="invoice-editor">
       <Link className="text-link row" to="/invoices">
@@ -935,10 +1032,10 @@ export function InvoiceEditor({ invoiceId }: { invoiceId: string }) {
       </Link>
       {!invoice ? (
         <p className="panel inset">Invoice not found.</p>
-      ) : invoice.status === 'draft' ? (
-        <Draft invoice={invoice} />
+      ) : editing ? (
+        <Editor invoice={invoice} onDone={() => setEditingId(undefined)} />
       ) : (
-        <Issued invoice={invoice} />
+        <Issued invoice={invoice} onEdit={() => setEditingId(invoice.id)} />
       )}
     </div>
   )

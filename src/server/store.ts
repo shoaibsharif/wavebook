@@ -607,36 +607,53 @@ export class Store {
       [],
     )
     const now = new Date().toISOString()
-    if (a.op === 'editDraft' || a.op === 'discardInvoice' || a.op === 'issueInvoice') {
-      if (invoice.status !== 'draft') throw new InputError('Only a draft invoice can be changed or issued')
+    if (a.op === 'discardInvoice') {
       checkRevision(invoice, a.expectedRevision)
-      if (a.op === 'discardInvoice') {
-        // ON DELETE CASCADE releases the claimed time in this transaction.
-        this.q('DELETE FROM wb_invoices WHERE id=?', id)
-      } else if (a.op === 'editDraft') {
-        const design = parse(designSchema, { ...invoice.design, ...a.design }, 'invoice design')
-        this.q(
-          `UPDATE wb_invoices SET client_name=?,currency=?,show_hours=?,business=?,details=?,design=?,amount_cents=?,revision=revision+1 WHERE id=?`,
-          a.client ?? invoice.client,
-          a.currency ?? invoice.currency,
-          +(a.showHours ?? invoice.showHours),
-          a.business ?? invoice.business,
-          a.details ?? invoice.details,
-          JSON.stringify(design),
-          checkedAmount(design),
-          id,
-        )
-      } else {
-        const { design } = invoice
-        design.issueDate ||= this.today(now)
-        this.q(
-          `UPDATE wb_invoices SET status='issued',number=?,issued_at=?,design=?,revision=revision+1 WHERE id=?`,
-          this.invoiceNumber(design.customNumber),
-          now,
-          JSON.stringify(design),
-          id,
-        )
+      // ON DELETE CASCADE releases claimed time and removes share links in this transaction.
+      this.q('DELETE FROM wb_invoices WHERE id=?', id)
+      return { id }
+    }
+    if (a.op === 'editDraft') {
+      if (invoice.status !== 'draft' && (invoice.sentAt || invoice.paidAt))
+        throw new InputError('Sent or paid invoices cannot be edited')
+      checkRevision(invoice, a.expectedRevision)
+      const design = parse(designSchema, { ...invoice.design, ...a.design }, 'invoice design')
+      let number = invoice.number ?? null
+      if (invoice.status === 'issued') {
+        design.issueDate ||= invoice.issuedAt?.slice(0, 10) || this.today(now)
+        const requested = design.customNumber.trim()
+        if (requested && requested !== invoice.number) {
+          if (this.one('SELECT 1 FROM wb_invoices WHERE number=? AND id<>?', requested, id))
+            throw new InputError('Invoice number already in use')
+          number = requested
+        }
       }
+      this.q(
+        `UPDATE wb_invoices SET client_name=?,number=?,currency=?,show_hours=?,business=?,details=?,design=?,amount_cents=?,revision=revision+1 WHERE id=?`,
+        a.client ?? invoice.client,
+        number,
+        a.currency ?? invoice.currency,
+        +(a.showHours ?? invoice.showHours),
+        a.business ?? invoice.business,
+        a.details ?? invoice.details,
+        JSON.stringify(design),
+        checkedAmount(design),
+        id,
+      )
+      return { id }
+    }
+    if (a.op === 'issueInvoice') {
+      if (invoice.status !== 'draft') throw new InputError('Only a draft invoice can be issued')
+      checkRevision(invoice, a.expectedRevision)
+      const { design } = invoice
+      design.issueDate ||= this.today(now)
+      this.q(
+        `UPDATE wb_invoices SET status='issued',number=?,issued_at=?,design=?,revision=revision+1 WHERE id=?`,
+        this.invoiceNumber(design.customNumber),
+        now,
+        JSON.stringify(design),
+        id,
+      )
       return { id }
     }
     if (invoice.status !== 'issued') throw new InputError('An issued invoice is required')
