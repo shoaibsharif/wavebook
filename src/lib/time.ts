@@ -79,7 +79,7 @@ export function buildTimeInvoiceLines(
   const services = new Map(ctx.services.map((s) => [s.id, s]))
   const groups = new Map<
     string,
-    { title: string; rows: { entry: TimeEntry; minutes: number; rate: number }[] }
+    { title: string; label: string; rows: { entry: TimeEntry; minutes: number; rate: number }[] }
   >()
   for (const [index, entry] of entries.entries()) {
     const { minutes, clientId, projectId, serviceId } = entry
@@ -97,22 +97,34 @@ export function buildTimeInvoiceLines(
       format === 'detailed'
         ? String(index)
         : JSON.stringify([projectId, format === 'grouped' ? serviceId : null])
+    const label = [project?.name, format !== 'simple' && service?.name].filter(Boolean).join(' · ')
     const title =
-      [project?.name, format !== 'simple' && service?.name].filter(Boolean).join(' — ') ||
-      'Time Tracking Services'
-    const group = groups.get(key) ?? { title, rows: [] }
+      [project?.name, format !== 'simple' && service?.name].filter(Boolean).join(' — ') || 'Services'
+    const group = groups.get(key) ?? { title, label, rows: [] }
     group.rows.push({ entry, minutes, rate: rateCents })
     groups.set(key, group)
   }
-  return Array.from(groups.values(), ({ title, rows }, index) => {
+  return Array.from(groups.values(), ({ title, label, rows }, index) => {
     const first = rows[0]
     const minutes = rows.reduce((sum, row) => sum + row.minutes, 0)
     const amount = rows.reduce((sum, row) => sum + BigInt(entryBillableCents(row.minutes, row.rate)), 0n)
     const sameRate = rows.every((row) => row.rate === first.rate)
     const rateCents = sameRate ? first.rate : Number((amount * 60n + BigInt(minutes) / 2n) / BigInt(minutes))
+    let lineTitle = title
     let description: string
-    if (format === 'detailed') description = first.entry.note || 'Logged time on ' + first.entry.date
-    else if (format === 'grouped') {
+    if (format === 'detailed') {
+      const note = first.entry.note.trim()
+      if (note) {
+        lineTitle = note
+        description = label
+      } else if (label) {
+        lineTitle = label
+        description = 'Logged time on ' + first.entry.date
+      } else {
+        lineTitle = 'Logged time on ' + first.entry.date
+        description = ''
+      }
+    } else if (format === 'grouped') {
       description = rows
         .map(({ entry, minutes }) => [entry.date, formatHMM(minutes), entry.note].filter(Boolean).join(' · '))
         .join('\n')
@@ -128,7 +140,7 @@ export function buildTimeInvoiceLines(
     const override = !sameRate || entryBillableCents(minutes, rateCents) !== Number(amount)
     return {
       id: 'line_' + (index + 1),
-      title,
+      title: lineTitle,
       description,
       quantity: format === 'detailed' ? Number((minutes / 60).toFixed(4)) : minutes / 60,
       minutes,

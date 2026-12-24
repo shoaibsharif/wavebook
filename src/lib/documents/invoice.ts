@@ -272,7 +272,7 @@ export async function drawInvoice(
     const quantity = String(lineQuantity(item)) + (d.showUnit && item.unit ? ' ' + item.unit : '')
     const cells = [
       [
-        ...lines(item.title, widths[0] - 14, 10, true),
+        ...lines(item.title, widths[0] - 14, 10, false),
         ...lines(item.description, widths[0] - 14, 9, false, muted),
       ],
       ...(invoice.showHours

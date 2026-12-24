@@ -150,7 +150,7 @@ export function InvoiceSheet({ invoice, today }: Props) {
           {d.lineItems.map((line, index) => (
             <tr key={index}>
               <td>
-                <strong>{line.title}</strong>
+                <div className="paper-item-title">{line.title}</div>
                 {line.description && <div className="paper-description">{line.description}</div>}
               </td>
               {showHours && (

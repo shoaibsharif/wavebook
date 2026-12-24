@@ -135,21 +135,22 @@ function LineEditor({ invoice, design }: Pick<EditProps, 'invoice' | 'design'>) 
             return (
               <tr key={line.id}>
                 <td>
-                  <Input
+                  <Textarea
                     aria-label={'Line ' + n + ' title'}
-                    className="paper-field font-bold"
+                    className="paper-field paper-item-title"
                     value={line.title}
+                    rows={1}
                     maxLength={10000}
-                    placeholder="Item or service"
+                    placeholder="Item or note"
                     onValueChange={(title) => edit({ title })}
                   />
                   <Textarea
                     aria-label={'Line ' + n + ' description'}
                     className="paper-field paper-description"
                     value={line.description}
-                    rows={2}
+                    rows={1}
                     maxLength={500000}
-                    placeholder="Description (optional)"
+                    placeholder="Project, service, or details (optional)"
                     onValueChange={(description) => edit({ description })}
                   />
                 </td>

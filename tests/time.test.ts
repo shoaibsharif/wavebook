@@ -79,32 +79,38 @@ test('entry values round half cents upwards with integer products', () => {
   assert.equal(entryBillableCents(100000, 999999999), 1666666665000)
 })
 
-test('detailed lines use original minutes, titles and fallbacks, skipping blanks and zeros', () => {
+test('detailed lines put notes first with project and service below, skipping blanks and zeros', () => {
   const rows = buildTimeInvoiceLines(
     'detailed',
     [
       entry,
+      { ...entry, id: 'n', minutes: 60, serviceId: null, projectId: null, note: 'Fix alert crons' },
+      { ...entry, id: 'b', minutes: 30, note: '' },
       { ...entry, id: 'x', minutes: 1, serviceId: null, projectId: null, note: '' },
       { ...entry, id: 'y', minutes: 0 },
       { ...entry, id: 'z', minutes: null },
     ],
     ctx,
   )
-  assert.equal(rows.length, 2)
+  assert.equal(rows.length, 4)
   assert.deepEqual(rows[0], {
     id: 'line_1',
-    title: 'Web — Design',
-    description: 'Review',
+    title: 'Review',
+    description: 'Web · Design',
     quantity: 1.5,
     unit: 'hrs',
     minutes: 90,
     rateCents: 8000,
     entryIds: ['e'],
   })
-  assert.equal(rows[1].title, 'Time Tracking Services')
-  assert.equal(rows[1].description, 'Logged time on 2026-01-03')
-  assert.equal(rows[1].quantity, 0.0167)
-  assert.equal(computeLineCents(rows[1]), 100)
+  assert.equal(rows[1].title, 'Fix alert crons')
+  assert.equal(rows[1].description, '')
+  assert.equal(rows[2].title, 'Web · Design')
+  assert.equal(rows[2].description, 'Logged time on 2026-01-03')
+  assert.equal(rows[3].title, 'Logged time on 2026-01-03')
+  assert.equal(rows[3].description, '')
+  assert.equal(rows[3].quantity, 0.0167)
+  assert.equal(computeLineCents(rows[3]), 100)
 })
 
 test('grouped lines preserve per-entry rounding even for identical rates', () => {

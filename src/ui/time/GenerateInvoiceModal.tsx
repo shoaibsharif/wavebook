@@ -228,7 +228,8 @@ function Review({
         {lines.map((line) => (
           <div className="list" key={line.id}>
             <div>
-              <strong>{line.title}</strong>
+              <div>{line.title}</div>
+              {format === 'detailed' && line.description && <p className="small">{line.description}</p>}
               <p className="small">
                 {formatHMM(line.minutes ?? null)} at {money(line.rateCents, currency)}/hr
               </p>

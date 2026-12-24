@@ -339,9 +339,14 @@
 .modern .paper-lines thead tr {
   border-bottom: 2px solid var(--accent);
 }
+.paper-item-title {
+  font-weight: 400;
+  white-space: pre-wrap;
+}
 .paper-description {
   color: var(--paper-muted);
   font-size: 13px;
+  white-space: pre-wrap;
 }
 .paper-totals {
   width: min(100%, 410px);
@@ -433,9 +438,6 @@ textarea.paper-field {
 .paper-lines.editing td > strong {
   display: block;
   padding: 5px 6px;
-}
-.paper-lines.editing td:first-child input {
-  font-weight: 700;
 }
 .line-actions,
 .add-line {
