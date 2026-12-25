@@ -1,5 +1,6 @@
 import { chromium, expect } from '@playwright/test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { parseEnv } from 'node:util'
 import { join } from 'node:path'
@@ -39,8 +40,17 @@ try {
   await button('Sign in').click()
   await expect(page.getByRole('heading', { name: 'Invoices', exact: true })).toBeVisible()
   await expect(page).toHaveURL(origin + '/invoices')
-  await expect(nav('Invoices')).toHaveAttribute('aria-current', 'page')
   const header = page.locator('header.bar')
+  await expect(header.locator('nav').getByRole('link', { name: 'Invoices', exact: true })).toHaveAttribute(
+    'aria-current',
+    'page',
+  )
+  const billingSwitch = page.locator('.billing-switch')
+  await expect(billingSwitch.getByRole('link')).toHaveText(['Invoices', 'Estimates', 'Recurring'])
+  await expect(billingSwitch.getByRole('link', { name: 'Invoices', exact: true })).toHaveAttribute(
+    'aria-current',
+    'page',
+  )
   await expect(header).not.toContainText('WaveBook')
   await expect(header.locator('img[src="/wave.svg"]')).toHaveCount(0)
   await expect(header.locator('nav a')).toHaveText(['Clients', 'Time tracking', 'Invoices', 'Reports'])
@@ -835,6 +845,197 @@ try {
   await confirm('Delete invoice')
   await expect(page).toHaveURL(origin + '/invoices')
   await expect(page.locator('.invoices-table')).not.toContainText('TEMP-DEL')
+
+  // ---- Milestone 2: Bulk PDF ZIP (selected + filtered), Estimates + /e/:token + Convert, Recurring + DO Alarm ----
+  // 1. Bulk PDF ZIP download (selected subset and filtered all-visible) + mobile width check.
+  await page.getByRole('checkbox', { name: 'Select INV-0042' }).click()
+  await expect(page.locator('.action-strip')).toContainText('1 invoice selected')
+  const selectedZipEvent = page.waitForEvent('download')
+  await button('Download PDFs (.zip)').click()
+  const selectedZip = await selectedZipEvent
+  assert.match(selectedZip.suggestedFilename(), /^invoices-.*\.zip$/)
+  const selectedZipPath = await selectedZip.path()
+  assert.equal(readFileSync(selectedZipPath).subarray(0, 4).toString('hex'), '504b0304')
+  const selectedUnzip = execFileSync('unzip', ['-l', selectedZipPath], { encoding: 'utf8' })
+  assert.match(selectedUnzip, /INV-0042-.*\.pdf/)
+  assert.doesNotMatch(selectedUnzip, /TIME-0043/)
+  await button('Clear').click()
+  const allZipEvent = page.waitForEvent('download')
+  await button('Download ZIP').click()
+  const allZip = await allZipEvent
+  const allZipPath = await allZip.path()
+  const allUnzipTest = execFileSync('unzip', ['-t', allZipPath], { encoding: 'utf8' })
+  assert.match(allUnzipTest, /No errors detected/)
+  const allUnzipList = execFileSync('unzip', ['-l', allZipPath], { encoding: 'utf8' })
+  assert.match(allUnzipList, /INV-0042-.*\.pdf/)
+  assert.match(allUnzipList, /TIME-0043-.*\.pdf/)
+  await page.setViewportSize({ width: 390, height: 844 })
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  await page.setViewportSize({ width: 1360, height: 960 })
+  console.log('Bulk PDF ZIP (selected + filtered, unzip -t verified) and invoices mobile width ok')
+
+  // 2. Estimates switcher, create/send/share, anonymous /e/:token (headers, PDF, print, stale 409, changes_requested, resend, accept, convert).
+  await billingSwitch.getByRole('link', { name: 'Estimates', exact: true }).click()
+  await expect(page).toHaveURL(origin + '/invoices/estimates')
+  await expect(header.locator('nav').getByRole('link', { name: 'Invoices', exact: true })).toHaveAttribute(
+    'aria-current',
+    'page',
+  )
+  await expect(billingSwitch.getByRole('link', { name: 'Estimates', exact: true })).toHaveAttribute(
+    'aria-current',
+    'page',
+  )
+  await page.setViewportSize({ width: 390, height: 844 })
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  await page.setViewportSize({ width: 1360, height: 960 })
+  await button('New estimate').click()
+  await dialog.getByRole('combobox', { name: 'Client' }).click()
+  await page.getByRole('option', { name, exact: true }).click()
+  await button('Create draft estimate').click()
+  await expect(page).toHaveURL(/\/invoices\/estimates\/[\w-]+$/)
+  const estimateUrl = page.url()
+  await field('Line 1 title').fill('Brand Strategy')
+  await field('Line 1 quantity').fill('2')
+  await field('Line 1 rate').fill('500')
+  await field('Scope & terms').fill('Two discovery workshops.')
+  await button('Save draft').click()
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+  await confirm('Mark as sent')
+  await expect(page.getByRole('heading', { name: 'Estimate EST-0001' })).toBeVisible()
+  await button('Create share link').click()
+  await expect(field('Link')).toHaveValue(/^http:\/\/127\.0\.0\.1:\d+\/e\/[\w-]+$/)
+  const estLink = await field('Link').inputValue()
+  const estToken = new URL(estLink).pathname.split('/').at(-1)
+
+  const anonEst = await browser.newContext()
+  const estVisitor = await anonEst.newPage()
+  await estVisitor.goto(estLink)
+  await expect(estVisitor).toHaveTitle('Estimate')
+  await expect(estVisitor.getByRole('banner')).toContainText('Acme Studio')
+  await expect(estVisitor.getByRole('article', { name: 'Estimate sheet' })).toContainText('EST-0001')
+  await expect(estVisitor.getByRole('article', { name: 'Estimate sheet' })).toContainText('Brand Strategy')
+  const estVisitorText = await estVisitor.locator('body').innerText()
+  assert.doesNotMatch(estVisitorText, /WaveBook|[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/i)
+  const estPdf = await downloadPdf(estVisitor)
+  assert.equal(estPdf.suggestedFilename(), 'EST-0001.pdf')
+  await estVisitor.setViewportSize({ width: 390, height: 844 })
+  assert(await estVisitor.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  await estVisitor.setViewportSize({ width: 1360, height: 960 })
+  await estVisitor.emulateMedia({ media: 'print' })
+  await expect(estVisitor.getByRole('banner')).toBeHidden()
+  await expect(estVisitor.getByRole('article', { name: 'Estimate sheet' })).toBeVisible()
+  await estVisitor.emulateMedia({ media: 'screen' })
+
+  // Verify security headers on /e/:token page and API.
+  const estPageHeaders = await estVisitor.request.get(estLink)
+  assert.equal(estPageHeaders.headers()['content-security-policy'], "frame-ancestors 'none'")
+  assert.equal(estPageHeaders.headers()['x-robots-tag'], 'noindex, nofollow')
+  assert.equal(estPageHeaders.headers()['cache-control'], 'no-store')
+
+  // Stale revision conflict (B3): owner edits rate while visitor still holds older revision.
+  await button('Edit estimate').click()
+  await field('Line 1 rate').fill('600')
+  await button('Save changes').click()
+  await expect(page.locator('.invoice-paper')).toContainText('$1,299.00')
+
+  await estVisitor.getByRole('button', { name: 'Accept estimate', exact: true }).click()
+  await estVisitor.getByLabel('Your name').fill('Jordan Lee')
+  await estVisitor.getByRole('button', { name: 'Confirm acceptance', exact: true }).click()
+  await expect(estVisitor.getByRole('alert')).toContainText('This estimate was updated')
+  await expect(estVisitor.getByRole('article', { name: 'Estimate sheet' })).toContainText('$1,299.00')
+
+  // Visitor requests changes on updated revision.
+  await estVisitor.getByRole('button', { name: 'Request changes / Decline', exact: true }).click()
+  await estVisitor.getByLabel('Your name (optional)').fill('Jordan Lee')
+  await estVisitor.getByLabel('What needs to change?').fill('Please adjust to 1.5 workshops.')
+  await estVisitor.getByRole('button', { name: 'Send change request', exact: true }).click()
+  await expect(estVisitor.getByRole('status')).toContainText('Changes requested')
+
+  // Owner revises and resends; visitor reloads and accepts.
+  await page.reload()
+  await expect(page.locator('.invoice-header .estimate-status')).toHaveText('Changes requested')
+  await expect(page.locator('main')).toContainText('Please adjust to 1.5 workshops.')
+  await button('Edit estimate').click()
+  await field('Line 1 quantity').fill('1.5')
+  await button('Save changes').click()
+  await confirm('Resend estimate')
+  await expect(page.locator('.invoice-header .estimate-status')).toHaveText('Sent')
+
+  await estVisitor.reload()
+  await estVisitor.getByRole('button', { name: 'Accept estimate', exact: true }).click()
+  await estVisitor.getByLabel('Your name').fill('Jordan Lee')
+  await estVisitor.getByRole('button', { name: 'Confirm acceptance', exact: true }).click()
+  await expect(estVisitor.getByRole('status')).toContainText('Accepted on')
+  await expect(estVisitor.getByRole('status')).toContainText('by Jordan Lee')
+  await anonEst.close()
+  assert(estToken)
+
+  // Owner reloads, sees Accepted, converts to draft invoice, verifies no double conversion.
+  await page.reload()
+  await expect(page.locator('.invoice-header .estimate-status')).toHaveText('Accepted')
+  await expect(page.locator('.invoice-lock')).toContainText('Accepted by Jordan Lee')
+  await confirm('Convert to invoice')
+  await expect(page).toHaveURL(/\/invoices\/[\w-]+$/)
+  await expect(field('Line 1 title')).toHaveValue('Brand Strategy')
+  await page.goto(estimateUrl)
+  await expect(page.locator('.invoice-header .estimate-status')).toHaveText('Invoiced')
+  await expect(page.getByRole('button', { name: 'Convert to invoice', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: /Open invoice/ })).toBeVisible()
+  console.log('Estimates lifecycle, /e/:token headers/PDF/print/conflict/changes/accept, and conversion ok')
+
+  // 3. Recurring schedules + real Miniflare Durable Object alarm execution.
+  await page.goto(origin + '/invoices/recurring')
+  await expect(page.getByRole('heading', { name: 'Recurring', exact: true })).toBeVisible()
+  await expect(header.locator('nav').getByRole('link', { name: 'Invoices', exact: true })).toHaveAttribute(
+    'aria-current',
+    'page',
+  )
+  await page.setViewportSize({ width: 390, height: 844 })
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  await page.setViewportSize({ width: 1360, height: 960 })
+
+  await button('New recurring invoice').click()
+  await dialog.getByRole('combobox', { name: 'Client' }).click()
+  await page.getByRole('option', { name, exact: true }).click()
+  await button('Create recurring schedule').click()
+  await expect(page).toHaveURL(/\/invoices\/recurring\/[\w-]+$/)
+  await field('Line 1 title').fill('Monthly Retainer')
+  await field('Line 1 rate').fill('750')
+  await choose('When due', 'Issue automatically (you still send it)')
+  await button('Save & activate').click()
+  await expect(page.locator('.invoice-header .invoice-status')).toHaveText('Active')
+
+  // Wait for real Cloudflare DO alarm() to fire (~1s) and generate exactly 1 invoice.
+  let alarmFired = false
+  for (let attempt = 0; attempt < 10; attempt++) {
+    await page.waitForTimeout(800)
+    await page.reload()
+    await page.getByRole('heading', { name: 'Generated invoices' }).waitFor()
+    if ((await page.locator('main').innerText()).includes('1 invoice generated')) {
+      alarmFired = true
+      break
+    }
+  }
+  assert(alarmFired, 'Durable Object alarm did not generate the due recurring invoice')
+  // Wait again and verify idempotency (no duplicate invoice).
+  await page.waitForTimeout(1500)
+  await page.reload()
+  await page.getByRole('heading', { name: 'Generated invoices' }).waitFor()
+  await expect(page.locator('main')).toContainText('1 invoice generated')
+  // Pause the schedule before finishing so it does not fire during subsequent smoke steps.
+  await button('Pause').click()
+  await expect(page.locator('.invoice-header .invoice-status')).toHaveText('Paused')
+  console.log('Recurring template editor, live DO alarm execution, and idempotency ok')
+
+  // 4. Client detail page shows compact Estimates and Recurring filtered links.
+  await page.goto(clientDetailUrl)
+  await expect(page.getByRole('link', { name: 'Estimates (1)', exact: true })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Recurring (1)', exact: true })).toBeVisible()
+  await page.getByRole('link', { name: 'Estimates (1)', exact: true }).click()
+  await expect(page).toHaveURL(/\/invoices\/estimates\?clientId=/)
+  await expect(page.locator('.invoices-table tbody tr')).toHaveCount(1)
+  console.log('Client detail Estimates and Recurring filtered links ok')
+
   // Leave the shared test workspace at the original zero tax rate for the domain smoke fixture.
   await nav('Settings').click()
   await field('Tax rate (%)').fill('0')

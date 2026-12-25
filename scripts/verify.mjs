@@ -117,8 +117,8 @@ try {
     }
     return verifyInvoice(api, origin)
   })
-  await fixture((api) => verifyRestore(api, origin, saved))
-  await verifyPasswords({ origin, login, config, backup: saved.backup })
+  const restoredBackup = await fixture((api) => verifyRestore(api, origin, saved))
+  await verifyPasswords({ origin, login, config, backup: restoredBackup })
 } finally {
   rmSync(envDir, { recursive: true, force: true })
 }
