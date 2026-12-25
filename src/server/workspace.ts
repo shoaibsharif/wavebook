@@ -4,6 +4,7 @@ import { drizzleAdapter } from 'better-auth/adapters/drizzle'
 import { requireMcpAuth } from '@better-auth/mcp'
 import { drizzle } from 'drizzle-orm/durable-sqlite'
 import { z } from 'zod'
+import { localToday } from '../lib/date-ranges'
 import type { Env } from '../server'
 import { options, scopes } from './options'
 import * as schema from './auth-schema'
@@ -34,6 +35,11 @@ function authFor(env: Env, storage: DurableObjectStorage, setup = false) {
   })
 }
 const fail = (error: string, status = 400) => Response.json({ error }, { status })
+function isJsonContentType(req: Request) {
+  const raw = req.headers.get('content-type')
+  if (!raw) return false
+  return raw.split(';', 1)[0].trim().toLowerCase() === 'application/json'
+}
 const authRoutes = new Set([
   'sign-in/email',
   'get-session',
@@ -48,9 +54,21 @@ const authRoutes = new Set([
   'oauth2/revoke',
   'oauth2/public-client',
 ])
+const rearmOps = new Set([
+  'createRecurring',
+  'updateRecurring',
+  'setRecurringActive',
+  'runRecurringNow',
+  'deleteRecurring',
+  'editClient',
+])
+
 export class WorkspaceObject extends DurableObject<Env> {
   private store: Store
   private auth: ReturnType<typeof authFor>
+  private timeZone: string
+  private estimateRespondHits = new Map<string, { count: number; resetAt: number }>()
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
     const { storage } = ctx
@@ -62,12 +80,74 @@ export class WorkspaceObject extends DurableObject<Env> {
         sql.exec('INSERT INTO auth_migrations VALUES(1)')
       }
     })
-    this.store = new Store(storage, env.WAVEBOOK_TIMEZONE || 'UTC')
+    this.timeZone = env.WAVEBOOK_TIMEZONE || 'UTC'
+    this.store = new Store(storage, this.timeZone)
     this.auth = authFor(env, storage)
+    // Re-arm active alarms if the deployed workspace timezone changed.
+    const savedTz = this.store.alarmTimeZone()
+    if (savedTz !== this.timeZone && this.store.nextWakeAt(Date.now()) !== null) {
+      void this.ctx.blockConcurrencyWhile(async () => {
+        await this.rearm()
+      })
+    }
   }
+
   private get owner() {
     return this.ctx.storage.sql.exec('SELECT id FROM user LIMIT 1').toArray()[0]
   }
+
+  private allowEstimateRespond(digest: string): boolean {
+    const now = Date.now()
+    if (this.estimateRespondHits.size > 200) {
+      for (const [k, v] of this.estimateRespondHits) {
+        if (v.resetAt <= now) this.estimateRespondHits.delete(k)
+      }
+    }
+    const entry = this.estimateRespondHits.get(digest)
+    if (!entry || entry.resetAt <= now) {
+      this.estimateRespondHits.set(digest, { count: 1, resetAt: now + 60_000 })
+      return true
+    }
+    if (entry.count >= 20) return false
+    entry.count++
+    return true
+  }
+
+  /** Single call site managing the Durable Object's alarm across all scheduled job sources. */
+  private async rearm(options?: { zeroWorkGuard?: boolean }) {
+    const nowMs = Date.now()
+    const wakeAt = this.store.nextWakeAt(nowMs)
+    const current = await this.ctx.storage.getAlarm()
+    if (wakeAt === null) {
+      if (current !== null) await this.ctx.storage.deleteAlarm()
+      return
+    }
+    const floor = options?.zeroWorkGuard && wakeAt <= nowMs ? nowMs + 60_000 : nowMs + 1_000
+    const desiredMs = Math.max(wakeAt, floor)
+    if (current === null || Math.abs(current - desiredMs) > 1_000) {
+      await this.ctx.storage.setAlarm(desiredMs)
+    }
+    if (this.store.alarmTimeZone() !== this.timeZone) {
+      this.store.setAlarmTimeZone(this.timeZone)
+    }
+  }
+
+  private async repairAlarmIfNeeded() {
+    const nowMs = Date.now()
+    const wakeAt = this.store.nextWakeAt(nowMs)
+    if (wakeAt === null) return
+    const current = await this.ctx.storage.getAlarm()
+    const target = Math.max(wakeAt, nowMs + 1_000)
+    if (current === null || current > target + 1_000) {
+      await this.rearm()
+    }
+  }
+
+  override async alarm(): Promise<void> {
+    const result = this.store.runDueJobs(Date.now())
+    await this.rearm({ zeroWorkGuard: result.processed === 0 && !result.hasMore })
+  }
+
   async fetch(req: Request): Promise<Response> {
     try {
       return await this.route(req)
@@ -79,6 +159,7 @@ export class WorkspaceObject extends DurableObject<Env> {
       return fail('Could not complete this request.', 500)
     }
   }
+
   private async route(req: Request) {
     const { pathname: path, origin } = new URL(req.url)
     const sql = this.ctx.storage.sql
@@ -126,11 +207,7 @@ export class WorkspaceObject extends DurableObject<Env> {
       const action = path.slice('/api/auth/'.length)
       if (!authRoutes.has(action)) return fail('Not found.', 404)
       if (action === 'recover-owner' || action === 'change-password') {
-        if (
-          !post ||
-          req.headers.get('origin') !== origin ||
-          !req.headers.get('content-type')?.startsWith('application/json')
-        )
+        if (!post || req.headers.get('origin') !== origin || !isJsonContentType(req))
           return fail('Invalid origin or content type.', 403)
         if (action === 'change-password') {
           const body = await req.clone().json<{ revokeOtherSessions?: boolean }>()
@@ -154,22 +231,38 @@ export class WorkspaceObject extends DurableObject<Env> {
       const invoice = await this.store.publicInvoice(path.slice('/api/shared-invoice/'.length))
       return invoice ? Response.json(invoice) : fail('This invoice is no longer available.', 404)
     }
+    if (path.startsWith('/api/shared-estimate/')) {
+      const rest = path.slice('/api/shared-estimate/'.length)
+      if (req.method === 'GET' && !rest.includes('/')) {
+        const estimate = await this.store.publicEstimate(rest)
+        return estimate ? Response.json(estimate) : fail('This estimate is no longer available.', 404)
+      }
+      if (post && rest.endsWith('/respond')) {
+        if (req.headers.get('origin') !== origin || !isJsonContentType(req))
+          return fail('Invalid origin or content type.', 403)
+        const token = rest.slice(0, -'/respond'.length)
+        if (token.includes('/')) return fail('This estimate is no longer available.', 404)
+        const result = await this.store.respondPublicEstimate(token, await req.json(), (digest) =>
+          this.allowEstimateRespond(digest),
+        )
+        if (result.status === 200) return Response.json(result.estimate)
+        if (result.status === 409)
+          return Response.json({ error: result.error, estimate: result.estimate }, { status: 409 })
+        return fail(result.error, result.status)
+      }
+      return fail('Not found.', 404)
+    }
     if (path === '/api/status' && req.method === 'GET') {
       const session = await this.auth.api.getSession({ headers: req.headers })
-      const timezone = this.env.WAVEBOOK_TIMEZONE || 'UTC'
       return Response.json({
         test: this.env.WORKSPACE_ID.startsWith('test-'),
         setup: !this.owner,
         owner: session?.user.id === this.owner?.id ? session?.user.name : null,
-        today: new Intl.DateTimeFormat('sv-SE', { timeZone: timezone }).format(new Date()),
-        timezone,
+        today: localToday(this.timeZone),
+        timezone: this.timeZone,
       })
     }
-    if (
-      post &&
-      (req.headers.get('origin') !== origin ||
-        !req.headers.get('content-type')?.startsWith('application/json'))
-    )
+    if (post && (req.headers.get('origin') !== origin || !isJsonContentType(req)))
       return fail('Invalid origin or content type.', 403)
     if (path === '/api/setup' && post) {
       const { key, ...body } = z
@@ -196,7 +289,10 @@ export class WorkspaceObject extends DurableObject<Env> {
     if (!session || session.user.id !== this.owner?.id) return fail('Sign in to continue.', 401)
     if (req.method === 'GET') {
       if (path === '/api/revision') return Response.json(this.store.revision)
-      if (path === '/api/workspace') return Response.json(this.store.read())
+      if (path === '/api/workspace') {
+        await this.repairAlarmIfNeeded()
+        return Response.json(this.store.read())
+      }
       if (path === '/api/connections')
         return Response.json(
           sql
@@ -211,9 +307,17 @@ export class WorkspaceObject extends DurableObject<Env> {
         })
     }
     if (post) {
-      if (path === '/api/run') return Response.json(await this.store.run(await req.json()))
+      if (path === '/api/run') {
+        const command = (await req.json()) as { op?: string } & Record<string, unknown>
+        const outcome = await this.store.run(command as never)
+        if (typeof command?.op === 'string' && rearmOps.has(command.op)) {
+          await this.rearm()
+        }
+        return Response.json(outcome)
+      }
       if (path === '/api/restore') {
         this.store.restore(await req.json())
+        await this.rearm()
         return Response.json({ ok: true })
       }
       if (path === '/api/disconnect') {

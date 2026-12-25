@@ -13,6 +13,10 @@ export type RangePresetKey =
 const DAY = 86_400_000
 const isoDay = (date: Date) => date.toISOString().slice(0, 10)
 
+export function localToday(timeZone: string, now: Date | number | string = Date.now()): string {
+  return new Intl.DateTimeFormat('sv-SE', { timeZone }).format(now instanceof Date ? now : new Date(now))
+}
+
 export function isIsoDay(value: string) {
   return (
     /^\d{4}-\d{2}-\d{2}$/.test(value) &&

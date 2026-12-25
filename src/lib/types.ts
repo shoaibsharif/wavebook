@@ -9,6 +9,7 @@ import type {
 import type { BillingMethod, TimeInvoiceFormat } from './time'
 export type {
   BillingProfile,
+  EstimateDisplayStatus,
   InvoiceDesign,
   InvoiceLineItem,
   InvoicePayment,
@@ -108,6 +109,96 @@ export type PublicInvoice = Pick<
   design: Omit<InvoiceDesign, 'lineItems'> & { lineItems: Omit<InvoiceLineItem, 'id'>[] }
 }
 
+export type EstimateStatus = 'draft' | 'sent' | 'accepted' | 'changes_requested' | 'declined'
+export type EstimateResponseSource = 'client' | 'owner'
+
+export type Estimate = {
+  id: string
+  revision: number
+  clientId: string | null
+  client: string
+  status: EstimateStatus
+  number?: string
+  sentAt?: string
+  respondedAt?: string
+  responderName?: string
+  responseSource?: EstimateResponseSource
+  responseNote?: string
+  convertedInvoiceId: string | null
+  activeLink: boolean
+  currency: string
+  showHours: boolean
+  business: string
+  details: string
+  design: InvoiceDesign
+  amountCents: number
+}
+
+export type PublicEstimate = Pick<
+  Estimate,
+  | 'revision'
+  | 'client'
+  | 'respondedAt'
+  | 'responderName'
+  | 'responseSource'
+  | 'responseNote'
+  | 'currency'
+  | 'showHours'
+  | 'business'
+  | 'details'
+  | 'amountCents'
+> & {
+  status: Exclude<EstimateStatus, 'draft'>
+  number: string
+  sentAt: string
+  today: string
+  design: Omit<InvoiceDesign, 'lineItems'> & { lineItems: Omit<InvoiceLineItem, 'id'>[] }
+}
+
+export type RecurringCadence = 'weekly' | 'biweekly' | 'monthly' | 'quarterly' | 'yearly'
+export type RecurringMode = 'auto_draft' | 'auto_issue'
+export type RecurringEndCondition =
+  | { type: 'never' }
+  | { type: 'after_count'; maxRuns: number }
+  | { type: 'on_date'; endDate: string }
+export type RecurringPaymentTerms = { type: 'default' } | { type: 'none' } | { type: 'days'; days: number }
+
+export type RecurringTemplate = Omit<InvoiceDesign, 'issueDate' | 'dueDate' | 'customNumber'>
+
+export type RecurringRun = {
+  scheduleId: string
+  runDate: string
+  invoiceId: string | null
+  executedAt: string
+}
+
+export type RecurringSchedule = {
+  id: string
+  revision: number
+  clientId: string | null
+  client: string
+  cadence: RecurringCadence
+  anchorDay: number | null
+  nextRunDate: string
+  endCondition: RecurringEndCondition
+  mode: RecurringMode
+  paymentTerms: RecurringPaymentTerms
+  active: boolean
+  attemptCount: number
+  retryAtMs: number | null
+  lastError: string
+  currency: string
+  showHours: boolean
+  businessNameOverride: string | null
+  businessOverride: string | null
+  detailsOverride: string | null
+  billToOverride: string | null
+  template: RecurringTemplate
+  runCount: number
+  lastRunDate?: string
+  runs: RecurringRun[]
+}
+
 export type Workspace = {
   clients: Client[]
   projects: Project[]
@@ -115,6 +206,8 @@ export type Workspace = {
   entries: TimeEntry[]
   timer: ActiveTimer | null
   invoices: Invoice[]
+  estimates: Estimate[]
+  recurringSchedules: RecurringSchedule[]
   billing: BillingProfile
   revision: number
 }
@@ -147,6 +240,62 @@ export type Action =
       explicitRateCents?: number
     } & InvoiceFields)
   | InvoiceChange
+  | EstimateChange
+  | RecurringChange
+
+export type EstimateChange =
+  | ({ op: 'draftEstimate'; clientId: string | null } & InvoiceFields)
+  | ({ op: 'editEstimate'; id: string; expectedRevision: number } & InvoiceFields)
+  | {
+      op: 'sendEstimate' | 'reopenEstimate' | 'convertEstimateToInvoice' | 'deleteEstimate'
+      id: string
+      expectedRevision?: number
+    }
+  | {
+      op: 'recordEstimateResponse'
+      id: string
+      expectedRevision: number
+      status: 'accepted' | 'changes_requested' | 'declined'
+      responderName?: string
+      responseNote?: string
+    }
+  | { op: 'estimateLink' | 'estimateRevoke'; id: string }
+
+type RecurringTemplateInput = Partial<
+  Pick<
+    RecurringSchedule,
+    | 'client'
+    | 'currency'
+    | 'showHours'
+    | 'businessNameOverride'
+    | 'businessOverride'
+    | 'detailsOverride'
+    | 'billToOverride'
+  >
+> & { template?: Partial<RecurringTemplate> }
+
+type RecurringConfig = {
+  cadence: RecurringCadence
+  nextRunDate: string
+  endCondition: RecurringEndCondition
+  mode: RecurringMode
+  paymentTerms: RecurringPaymentTerms
+}
+
+export type RecurringChange =
+  | ({ op: 'createRecurring'; clientId: string | null } & Partial<RecurringConfig> & RecurringTemplateInput)
+  | ({ op: 'updateRecurring'; id: string; expectedRevision: number } & Partial<RecurringConfig> &
+      RecurringTemplateInput)
+  | {
+      op: 'setRecurringActive'
+      id: string
+      expectedRevision: number
+      active: boolean
+      nextRunDate?: string
+      missed?: 'skip' | 'run'
+    }
+  | { op: 'runRecurringNow'; id: string; expectedRevision: number }
+  | { op: 'deleteRecurring'; id: string; expectedRevision?: number }
 
 export type InvoiceChange =
   | ({ op: 'editDraft'; id: string; expectedRevision: number } & InvoiceFields)

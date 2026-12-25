@@ -1,11 +1,24 @@
-import { addDaysIso, daysBetweenIso } from '../lib/date-ranges'
+import { addDaysIso, daysBetweenIso, localToday } from '../lib/date-ranges'
 import {
   buildDuplicateDesign,
   buildInitialDesign,
+  buildInitialEstimateDesign,
+  buildInvoiceFromEstimateDesign,
   computeInvoiceTotals,
   DEFAULT_BILLING,
   invoicePaymentSummary,
 } from '../lib/invoice'
+import {
+  buildInitialRecurringTemplate,
+  cadenceUsesAnchorDay,
+  dayOfIsoDate,
+  localDateAlarmEpochMs,
+  MAX_RETRY_ATTEMPTS,
+  MAX_RUNS_PER_ALARM,
+  nextRecurringDate,
+  resolveRecurringDueDate,
+  RETRY_BACKOFF_MS,
+} from '../lib/recurring'
 import { buildTimeInvoiceLines } from '../lib/time'
 import type {
   Action,
@@ -13,13 +26,25 @@ import type {
   BillingProfile,
   Client,
   Command,
+  Estimate,
+  EstimateChange,
+  EstimateResponseSource,
+  EstimateStatus,
   Invoice,
-  InvoiceDesign,
   InvoiceChange,
+  InvoiceDesign,
   InvoicePayment,
   Outcome,
   Project,
+  PublicEstimate,
   PublicInvoice,
+  RecurringCadence,
+  RecurringChange,
+  RecurringEndCondition,
+  RecurringMode,
+  RecurringPaymentTerms,
+  RecurringRun,
+  RecurringSchedule,
   Service,
   TimeEntry,
   Workspace,
@@ -33,6 +58,10 @@ import {
   parse,
   parseBackup,
   parseCommand,
+  publicEstimateRespondSchema,
+  recurringTemplateSchema,
+  sanitizeMultiline,
+  sanitizeSingleLine,
   stableStringify,
   type Backup,
 } from './store-schema'
@@ -48,8 +77,22 @@ export interface StoreStorage {
   transactionSync<T>(fn: () => T): T
 }
 
+export type AlarmSource = 'recurring'
+export type AlarmRunResult = {
+  processed: number
+  hasMore: boolean
+  bySource: Record<AlarmSource, { processed: number; failed: number }>
+}
+
+export type EstimateResponseResult =
+  | { status: 200; estimate: PublicEstimate }
+  | { status: 400; error: string }
+  | { status: 404; error: string }
+  | { status: 409; error: string; estimate: PublicEstimate }
+  | { status: 429; error: string }
+
 type Minted = { token: string; digest: string }
-async function sha256(text: string): Promise<string> {
+export async function sha256(text: string): Promise<string> {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('')
 }
@@ -64,11 +107,13 @@ async function mintToken(): Promise<Minted> {
 }
 
 const newId = () => crypto.randomUUID()
+const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/
+const MAX_AUTO_SEQ_BUMP = 1_000_000
 
-function checkedAmount(design: InvoiceDesign) {
+function checkedAmount(design: Pick<InvoiceDesign, 'lineItems' | 'discount' | 'tax'>) {
   const { subtotalCents, totalCents } = computeInvoiceTotals(design.lineItems, design.discount, design.tax)
   if (!Number.isSafeInteger(subtotalCents) || !Number.isSafeInteger(totalCents))
-    throw new InputError('Invoice amount is too large')
+    throw new InputError('Amount is too large')
   return totalCents
 }
 
@@ -97,6 +142,14 @@ function checkProjectBudget(project: Pick<Project, 'billingMethod' | 'budgetType
   if (project.budgetValue <= 0) throw new InputError('Budget value must be greater than zero')
   if (project.budgetType === 'hours' && project.budgetValue > 6_000_000)
     throw new InputError('Hours budget is too large')
+}
+
+function prefixedSeqValue(number: string, prefix: string): number | null {
+  if (!number.startsWith(prefix)) return null
+  const suffix = number.slice(prefix.length)
+  if (!/^\d+$/.test(suffix)) return null
+  const parsed = Number(suffix)
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= MAX_AUTO_SEQ_BUMP ? parsed : null
 }
 
 type StoredInvoice = Backup['invoices'][number]
@@ -128,6 +181,173 @@ function toInvoice(row: InvoiceRow, entryIds: string[], payments: InvoicePayment
     ...(sentAt && { sentAt }),
     ...(summary.paidAt && { paidAt: summary.paidAt }),
   }
+}
+
+type StoredEstimate = Backup['estimates'][number]
+type EstimateRow = {
+  id: string
+  revision: number
+  clientId: string | null
+  client: string
+  status: EstimateStatus
+  number: string | null
+  sentAt: string | null
+  respondedAt: string | null
+  responderName: string
+  responseSource: EstimateResponseSource | null
+  responseNote: string
+  convertedInvoiceId: string | null
+  currency: string
+  showHours: number
+  business: string
+  details: string
+  design: string
+  amountCents: number
+  activeLink: number
+}
+const estimateQuery = `SELECT e.id, e.revision, e.client_id AS clientId, e.client_name AS client, e.status, e.number,
+  e.sent_at AS sentAt, e.responded_at AS respondedAt, e.responder_name AS responderName,
+  e.response_source AS responseSource, e.response_note AS responseNote,
+  e.converted_invoice_id AS convertedInvoiceId, e.currency, e.show_hours AS showHours,
+  e.business, e.details, e.design, e.amount_cents AS amountCents,
+  EXISTS(SELECT 1 FROM wb_estimate_links l WHERE l.estimate_id=e.id AND l.revoked_at IS NULL) AS activeLink
+  FROM wb_estimates e`
+
+function toEstimate(row: EstimateRow): Estimate {
+  return {
+    id: row.id,
+    revision: row.revision,
+    clientId: row.clientId,
+    client: row.client,
+    status: row.status,
+    ...(row.number && { number: row.number }),
+    ...(row.sentAt && { sentAt: row.sentAt }),
+    ...(row.respondedAt && { respondedAt: row.respondedAt }),
+    ...(row.responderName && { responderName: row.responderName }),
+    ...(row.responseSource && { responseSource: row.responseSource }),
+    ...(row.responseNote && { responseNote: row.responseNote }),
+    convertedInvoiceId: row.convertedInvoiceId,
+    activeLink: !!row.activeLink,
+    currency: row.currency,
+    showHours: !!row.showHours,
+    business: row.business,
+    details: row.details,
+    design: JSON.parse(row.design),
+    amountCents: row.amountCents,
+  }
+}
+
+function toPublicEstimate(estimate: Estimate, today: string): PublicEstimate {
+  return {
+    revision: estimate.revision,
+    client: estimate.client,
+    status: estimate.status as Exclude<EstimateStatus, 'draft'>,
+    number: estimate.number!,
+    sentAt: estimate.sentAt!,
+    ...(estimate.respondedAt && { respondedAt: estimate.respondedAt }),
+    ...(estimate.responderName && { responderName: estimate.responderName }),
+    ...(estimate.responseSource && { responseSource: estimate.responseSource }),
+    ...(estimate.responseNote && { responseNote: estimate.responseNote }),
+    currency: estimate.currency,
+    showHours: estimate.showHours,
+    business: estimate.business,
+    details: estimate.details,
+    design: {
+      ...estimate.design,
+      lineItems: estimate.design.lineItems.map(({ id: _id, ...line }) => line),
+    },
+    amountCents: estimate.amountCents,
+    today,
+  }
+}
+
+type StoredRecurringSchedule = Backup['recurringSchedules'][number]
+type RecurringRow = {
+  id: string
+  revision: number
+  clientId: string | null
+  client: string
+  liveClientName: string | null
+  cadence: RecurringCadence
+  anchorDay: number | null
+  nextRunDate: string
+  endType: 'never' | 'after_count' | 'on_date'
+  endMaxRuns: number | null
+  endDate: string | null
+  mode: RecurringMode
+  paymentTermsMode: 'default' | 'days' | 'none'
+  paymentTermsDays: number | null
+  active: number
+  attemptCount: number
+  retryAtMs: number | null
+  lastError: string
+  currency: string
+  showHours: number
+  businessNameOverride: string | null
+  businessOverride: string | null
+  detailsOverride: string | null
+  billToOverride: string | null
+  template: string
+}
+const recurringQuery = `SELECT s.id, s.revision, s.client_id AS clientId, s.client_name AS client,
+  c.name AS liveClientName, s.cadence, s.anchor_day AS anchorDay, s.next_run_date AS nextRunDate,
+  s.end_type AS endType, s.end_max_runs AS endMaxRuns, s.end_date AS endDate, s.mode,
+  s.payment_terms_mode AS paymentTermsMode, s.payment_terms_days AS paymentTermsDays,
+  s.active, s.attempt_count AS attemptCount, s.retry_at_ms AS retryAtMs, s.last_error AS lastError,
+  s.currency, s.show_hours AS showHours,
+  s.business_name_override AS businessNameOverride, s.business_override AS businessOverride,
+  s.details_override AS detailsOverride, s.bill_to_override AS billToOverride, s.template
+  FROM wb_recurring_schedules s LEFT JOIN wb_clients c ON c.id = s.client_id`
+
+function toRecurringSchedule(row: RecurringRow, runs: RecurringRun[]): RecurringSchedule {
+  const endCondition: RecurringEndCondition =
+    row.endType === 'after_count'
+      ? { type: 'after_count', maxRuns: row.endMaxRuns! }
+      : row.endType === 'on_date'
+        ? { type: 'on_date', endDate: row.endDate! }
+        : { type: 'never' }
+  const paymentTerms: RecurringPaymentTerms =
+    row.paymentTermsMode === 'days'
+      ? { type: 'days', days: row.paymentTermsDays! }
+      : row.paymentTermsMode === 'none'
+        ? { type: 'none' }
+        : { type: 'default' }
+  let lastRunDate: string | undefined
+  for (const run of runs) {
+    if (!lastRunDate || run.runDate > lastRunDate) lastRunDate = run.runDate
+  }
+  return {
+    id: row.id,
+    revision: row.revision,
+    clientId: row.clientId,
+    client: row.liveClientName ?? row.client,
+    cadence: row.cadence,
+    anchorDay: row.anchorDay,
+    nextRunDate: row.nextRunDate,
+    endCondition,
+    mode: row.mode,
+    paymentTerms,
+    active: !!row.active,
+    attemptCount: row.attemptCount,
+    retryAtMs: row.retryAtMs,
+    lastError: row.lastError,
+    currency: row.currency,
+    showHours: !!row.showHours,
+    businessNameOverride: row.businessNameOverride,
+    businessOverride: row.businessOverride,
+    detailsOverride: row.detailsOverride,
+    billToOverride: row.billToOverride,
+    template: JSON.parse(row.template),
+    runCount: runs.length,
+    ...(lastRunDate && { lastRunDate }),
+    runs,
+  }
+}
+
+function isScheduleExhausted(endCondition: RecurringEndCondition, runCount: number, nextRunDate: string) {
+  if (endCondition.type === 'after_count') return runCount >= endCondition.maxRuns
+  if (endCondition.type === 'on_date') return nextRunDate > endCondition.endDate
+  return false
 }
 
 export class Store {
@@ -181,8 +401,16 @@ export class Store {
     return this.meta('revision')
   }
 
-  currentDate(now = new Date().toISOString()) {
+  currentDate(now: Date | number | string = Date.now()) {
     return this.today(now)
+  }
+
+  alarmTimeZone(): string | null {
+    return this.setting<string | null>('alarm_timezone', null)
+  }
+
+  setAlarmTimeZone(timeZone: string) {
+    this.setSetting('alarm_timezone', timeZone)
   }
 
   receiptResultId(requestId: string, op: Action['op']): string | null {
@@ -194,8 +422,8 @@ export class Store {
     return row ? row.result_id : null
   }
 
-  private today(now: string) {
-    return new Intl.DateTimeFormat('sv-SE', { timeZone: this.timeZone }).format(new Date(now))
+  private today(now: Date | number | string) {
+    return localToday(this.timeZone, now)
   }
 
   private setting<T>(key: string, fallback: T): T {
@@ -203,7 +431,7 @@ export class Store {
     return row ? JSON.parse(row.value) : fallback
   }
 
-  private setSetting(key: string, value: BillingProfile | ActiveTimer | null) {
+  private setSetting(key: string, value: BillingProfile | ActiveTimer | string | null) {
     this.q(
       'INSERT INTO wb_settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
       key,
@@ -212,7 +440,7 @@ export class Store {
   }
 
   private billing(): BillingProfile {
-    return this.setting('billing', { ...DEFAULT_BILLING })
+    return { ...DEFAULT_BILLING, ...this.setting<Partial<BillingProfile>>('billing', {}) }
   }
 
   private clients(id?: string): Client[] {
@@ -237,6 +465,14 @@ export class Store {
       `SELECT id, invoice_id AS invoiceId, amount_cents AS amountCents, paid_at AS paidAt, method, note
        FROM wb_invoice_payments ${invoiceId ? 'WHERE invoice_id=?' : ''} ORDER BY paid_at, rowid`,
       ...(invoiceId ? [invoiceId] : []),
+    )
+  }
+
+  private recurringRuns(scheduleId?: string): RecurringRun[] {
+    return this.q<RecurringRun>(
+      `SELECT schedule_id AS scheduleId, run_date AS runDate, invoice_id AS invoiceId, executed_at AS executedAt
+       FROM wb_recurring_runs ${scheduleId ? 'WHERE schedule_id=?' : ''} ORDER BY run_date, rowid`,
+      ...(scheduleId ? [scheduleId] : []),
     )
   }
 
@@ -283,6 +519,12 @@ export class Store {
       list.push(payment)
       payments.set(payment.invoiceId, list)
     }
+    const runs = new Map<string, RecurringRun[]>()
+    for (const run of this.recurringRuns()) {
+      const list = runs.get(run.scheduleId) ?? []
+      list.push(run)
+      runs.set(run.scheduleId, list)
+    }
     return {
       clients: this.clients(),
       projects: this.projects(),
@@ -291,6 +533,10 @@ export class Store {
       invoices: this.q<InvoiceRow>(invoiceQuery + ' ORDER BY i.rowid').map((row) =>
         toInvoice(row, claims.get(row.id) ?? [], payments.get(row.id) ?? []),
       ),
+      estimates: this.q<EstimateRow>(estimateQuery + ' ORDER BY e.rowid').map(toEstimate),
+      recurringSchedules: this.q<RecurringRow>(recurringQuery + ' ORDER BY s.rowid').map((row) =>
+        toRecurringSchedule(row, runs.get(row.id) ?? []),
+      ),
       billing: this.billing(),
       timer: this.setting('timer', null),
       revision: this.revision,
@@ -298,7 +544,7 @@ export class Store {
   }
 
   async publicInvoice(token: string): Promise<PublicInvoice | null> {
-    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null
+    if (typeof token !== 'string' || !TOKEN_RE.test(token)) return null
     const row = this.one<InvoiceRow>(
       invoiceQuery +
         ` JOIN wb_invoice_links link ON link.invoice_id=i.id
@@ -330,13 +576,292 @@ export class Store {
         paidAt,
         method,
       })),
-      today: this.today(new Date().toISOString()),
+      today: this.today(Date.now()),
     }
+  }
+
+  async publicEstimate(token: string): Promise<PublicEstimate | null> {
+    if (typeof token !== 'string' || !TOKEN_RE.test(token)) return null
+    const row = this.one<EstimateRow>(
+      estimateQuery +
+        ` JOIN wb_estimate_links link ON link.estimate_id=e.id
+      WHERE e.status<>'draft' AND link.digest=? AND link.revoked_at IS NULL`,
+      await sha256(token),
+    )
+    if (!row) return null
+    return toPublicEstimate(toEstimate(row), this.today(Date.now()))
+  }
+
+  /**
+   * Core estimate response entrypoint keyed by estimateId so both `/e/:token` and
+   * Milestone 4's `/c/:token` portal share one atomic concurrency and expiry check.
+   */
+  respondToEstimate(
+    estimateId: string,
+    input: {
+      revision: number
+      action: 'accept' | 'request_changes' | 'decline'
+      source: EstimateResponseSource
+      signerName?: string
+      note?: string
+      now?: string
+    },
+  ): EstimateResponseResult {
+    return this.storage.transactionSync(() => this.respondToEstimateInTx(estimateId, input, true))
+  }
+
+  async respondPublicEstimate(
+    token: string,
+    rawBody: unknown,
+    checkRateLimit?: (digest: string) => boolean,
+  ): Promise<EstimateResponseResult> {
+    if (typeof token !== 'string' || !TOKEN_RE.test(token)) {
+      return { status: 404, error: 'This estimate is no longer available.' }
+    }
+    const digest = await sha256(token)
+    return this.storage.transactionSync(() => {
+      const link = this.one<{ estimateId: string }>(
+        `SELECT e.id AS estimateId FROM wb_estimates e
+         JOIN wb_estimate_links l ON l.estimate_id = e.id
+         WHERE l.digest = ? AND l.revoked_at IS NULL AND e.status <> 'draft'`,
+        digest,
+      )
+      if (!link) return { status: 404, error: 'This estimate is no longer available.' }
+      if (checkRateLimit && !checkRateLimit(digest)) {
+        return { status: 429, error: 'Too many requests. Please wait a moment and try again.' }
+      }
+      let parsed: ReturnType<typeof publicEstimateRespondSchema.parse>
+      try {
+        parsed = parse(publicEstimateRespondSchema, rawBody, 'estimate response')
+      } catch (err) {
+        return {
+          status: 400,
+          error: err instanceof InputError ? err.message : 'Invalid estimate response.',
+        }
+      }
+      return this.respondToEstimateInTx(
+        link.estimateId,
+        {
+          revision: parsed.revision,
+          action: parsed.action,
+          source: 'client',
+          signerName: parsed.signerName,
+          note: parsed.note,
+        },
+        true,
+      )
+    })
+  }
+
+  private respondToEstimateInTx(
+    estimateId: string,
+    input: {
+      revision: number
+      action: 'accept' | 'request_changes' | 'decline'
+      source: EstimateResponseSource
+      signerName?: string
+      note?: string
+      now?: string
+    },
+    bumpMeta: boolean,
+  ): EstimateResponseResult {
+    const row = this.one<EstimateRow>(estimateQuery + ' WHERE e.id=?', estimateId)
+    if (!row || row.status === 'draft') {
+      return { status: 404, error: 'This estimate is no longer available.' }
+    }
+    const estimate = toEstimate(row)
+    const now = input.now ?? new Date().toISOString()
+    const today = this.today(now)
+    const cleanName = sanitizeSingleLine(input.signerName ?? '')
+    const cleanNote = sanitizeMultiline(input.note ?? '')
+    if (input.source === 'client' && input.action === 'accept' && !cleanName) {
+      return { status: 400, error: 'Please enter your name to accept this estimate.' }
+    }
+    if (input.action === 'request_changes' && !cleanNote) {
+      return { status: 400, error: 'Please describe the changes you are requesting.' }
+    }
+    const targetStatus: Exclude<EstimateStatus, 'draft' | 'sent'> =
+      input.action === 'accept'
+        ? 'accepted'
+        : input.action === 'request_changes'
+          ? 'changes_requested'
+          : 'declined'
+
+    // Identical replay returns 200 idempotently with the recorded state.
+    if (
+      estimate.status === targetStatus &&
+      estimate.responseSource === input.source &&
+      (estimate.responderName ?? '') === cleanName &&
+      (estimate.responseNote ?? '') === cleanNote &&
+      (input.revision === estimate.revision || input.revision === estimate.revision - 1)
+    ) {
+      return { status: 200, estimate: toPublicEstimate(estimate, today) }
+    }
+
+    if (estimate.convertedInvoiceId !== null) {
+      return {
+        status: 409,
+        error: 'This estimate has already been finalized.',
+        estimate: toPublicEstimate(estimate, today),
+      }
+    }
+    if (estimate.status !== 'sent') {
+      return {
+        status: 409,
+        error: 'This estimate has already been responded to.',
+        estimate: toPublicEstimate(estimate, today),
+      }
+    }
+    if (estimate.revision !== input.revision) {
+      return {
+        status: 409,
+        error: 'This estimate was updated. Review the latest version before responding.',
+        estimate: toPublicEstimate(estimate, today),
+      }
+    }
+    if (
+      input.action === 'accept' &&
+      input.source === 'client' &&
+      estimate.design.dueDate &&
+      estimate.design.dueDate < today
+    ) {
+      return {
+        status: 409,
+        error: 'This estimate has expired.',
+        estimate: toPublicEstimate(estimate, today),
+      }
+    }
+
+    this.q(
+      `UPDATE wb_estimates
+       SET status=?, responded_at=?, responder_name=?, response_source=?, response_note=?, revision=revision+1
+       WHERE id=?`,
+      targetStatus,
+      now,
+      cleanName,
+      input.source,
+      cleanNote,
+      estimateId,
+    )
+    if (bumpMeta) this.setMeta('revision', this.meta('revision') + 1)
+    const updated = toEstimate(this.one<EstimateRow>(estimateQuery + ' WHERE e.id=?', estimateId)!)
+    return { status: 200, estimate: toPublicEstimate(updated, today) }
+  }
+
+  /** Earliest wake epoch ms across all alarm job sources (recurring; Milestone 4 adds reminders). */
+  nextWakeAt(_nowMs = Date.now()): number | null {
+    const candidates: number[] = []
+    const recurringWake = this.nextRecurringWakeAt()
+    if (recurringWake !== null) candidates.push(recurringWake)
+    return candidates.length ? Math.min(...candidates) : null
+  }
+
+  private nextRecurringWakeAt(): number | null {
+    const rows = this.q<{ nextRunDate: string; retryAtMs: number | null }>(
+      `SELECT next_run_date AS nextRunDate, retry_at_ms AS retryAtMs
+       FROM wb_recurring_schedules WHERE active = 1`,
+    )
+    let earliest: number | null = null
+    for (const row of rows) {
+      const runMs = localDateAlarmEpochMs(row.nextRunDate, this.timeZone)
+      const wakeMs = row.retryAtMs !== null ? Math.max(runMs, row.retryAtMs) : runMs
+      if (earliest === null || wakeMs < earliest) earliest = wakeMs
+    }
+    return earliest
+  }
+
+  /** Runs due alarm jobs across all sources without throwing for per-job failures. */
+  runDueJobs(nowMs = Date.now(), maxRunsPerSource = MAX_RUNS_PER_ALARM): AlarmRunResult {
+    const recurring = this.processDueRecurring(nowMs, maxRunsPerSource)
+    return {
+      processed: recurring.processed,
+      hasMore: recurring.hasMore,
+      bySource: { recurring: { processed: recurring.processed, failed: recurring.failed } },
+    }
+  }
+
+  processDueRecurring(
+    nowMs = Date.now(),
+    maxRuns = MAX_RUNS_PER_ALARM,
+  ): { processed: number; failed: number; hasMore: boolean; createdInvoiceIds: string[] } {
+    const today = this.today(nowMs)
+    let processed = 0
+    let failed = 0
+    const createdInvoiceIds: string[] = []
+
+    for (let step = 0; step < maxRuns; step++) {
+      const due = this.one<{ id: string }>(
+        `SELECT id FROM wb_recurring_schedules
+         WHERE active = 1 AND next_run_date <= ? AND (retry_at_ms IS NULL OR retry_at_ms <= ?)
+         ORDER BY next_run_date ASC, rowid ASC LIMIT 1`,
+        today,
+        nowMs,
+      )
+      if (!due) break
+      try {
+        const result = this.storage.transactionSync(() =>
+          this.executeOccurrenceInTx(due.id, nowMs, { bumpMeta: true }),
+        )
+        processed++
+        if (result.invoiceId && !result.alreadyRan) createdInvoiceIds.push(result.invoiceId)
+      } catch (err) {
+        failed++
+        // Record backoff or auto-pause in a separate transaction after rollback; never throw from alarm().
+        this.storage.transactionSync(() => {
+          const row = this.one<{ attemptCount: number }>(
+            'SELECT attempt_count AS attemptCount FROM wb_recurring_schedules WHERE id=?',
+            due.id,
+          )
+          if (!row) return
+          const nextAttempt = row.attemptCount + 1
+          if (err instanceof InputError) {
+            this.q(
+              `UPDATE wb_recurring_schedules
+               SET active=0, attempt_count=?, retry_at_ms=NULL, last_error=?, revision=revision+1
+               WHERE id=?`,
+              nextAttempt,
+              err.message,
+              due.id,
+            )
+          } else if (nextAttempt >= MAX_RETRY_ATTEMPTS) {
+            this.q(
+              `UPDATE wb_recurring_schedules
+               SET active=0, attempt_count=?, retry_at_ms=NULL, last_error=?, revision=revision+1
+               WHERE id=?`,
+              nextAttempt,
+              `Paused after ${MAX_RETRY_ATTEMPTS} failed attempts. Review schedule and resume.`,
+              due.id,
+            )
+          } else {
+            const backoff = RETRY_BACKOFF_MS[Math.min(nextAttempt - 1, RETRY_BACKOFF_MS.length - 1)]
+            this.q(
+              `UPDATE wb_recurring_schedules
+               SET attempt_count=?, retry_at_ms=?, last_error=?, revision=revision+1
+               WHERE id=?`,
+              nextAttempt,
+              nowMs + backoff,
+              'Temporary error while generating invoice. Retrying automatically.',
+              due.id,
+            )
+          }
+          this.setMeta('revision', this.meta('revision') + 1)
+        })
+      }
+    }
+
+    const remaining = this.one<{ id: string }>(
+      `SELECT id FROM wb_recurring_schedules
+       WHERE active = 1 AND next_run_date <= ? AND (retry_at_ms IS NULL OR retry_at_ms <= ?)
+       LIMIT 1`,
+      today,
+      nowMs,
+    )
+    return { processed, failed, hasMore: !!remaining, createdInvoiceIds }
   }
 
   async run(command: Command): Promise<Outcome> {
     const { requestId, action } = parseCommand(command)
-    const minted = action.op === 'invoiceLink' ? await mintToken() : undefined
+    const minted = action.op === 'invoiceLink' || action.op === 'estimateLink' ? await mintToken() : undefined
     const fingerprint = await sha256(stableStringify(action))
     return this.storage.transactionSync(() => {
       const receipt = this.one<{ op: string; fingerprint: string; result_id: string }>(
@@ -459,6 +984,76 @@ export class Store {
       )
   }
 
+  private insertEstimate(e: StoredEstimate) {
+    this.q(
+      `INSERT INTO wb_estimates (id,client_id,client_name,status,number,sent_at,responded_at,
+      responder_name,response_source,response_note,converted_invoice_id,currency,show_hours,
+      business,details,design,amount_cents,revision) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      e.id,
+      e.clientId,
+      e.client,
+      e.status,
+      e.number ?? null,
+      e.sentAt ?? null,
+      e.respondedAt ?? null,
+      e.responderName ?? '',
+      e.responseSource ?? null,
+      e.responseNote ?? '',
+      e.convertedInvoiceId,
+      e.currency,
+      +e.showHours,
+      e.business,
+      e.details,
+      JSON.stringify(e.design),
+      e.amountCents,
+      e.revision,
+    )
+  }
+
+  private insertRecurringSchedule(s: StoredRecurringSchedule, forcePaused = false) {
+    this.q(
+      `INSERT INTO wb_recurring_schedules (id,client_id,client_name,cadence,anchor_day,next_run_date,
+      end_type,end_max_runs,end_date,mode,payment_terms_mode,payment_terms_days,active,attempt_count,
+      retry_at_ms,last_error,currency,show_hours,business_name_override,business_override,
+      details_override,bill_to_override,template,revision)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      s.id,
+      s.clientId,
+      s.client,
+      s.cadence,
+      s.anchorDay,
+      s.nextRunDate,
+      s.endCondition.type,
+      s.endCondition.type === 'after_count' ? s.endCondition.maxRuns : null,
+      s.endCondition.type === 'on_date' ? s.endCondition.endDate : null,
+      s.mode,
+      s.paymentTerms.type,
+      s.paymentTerms.type === 'days' ? s.paymentTerms.days : null,
+      forcePaused ? 0 : +s.active,
+      0,
+      null,
+      '',
+      s.currency,
+      +s.showHours,
+      s.businessNameOverride,
+      s.businessOverride,
+      s.detailsOverride,
+      s.billToOverride,
+      JSON.stringify(s.template),
+      s.revision,
+    )
+  }
+
+  private insertRecurringRun(r: RecurringRun) {
+    this.q(
+      `INSERT INTO wb_recurring_runs (schedule_id,run_date,invoice_id,executed_at) VALUES (?,?,?,?)`,
+      r.scheduleId,
+      r.runDate,
+      r.invoiceId,
+      r.executedAt,
+    )
+  }
+
   private checkAssignment({ clientId, projectId, serviceId }: TimeEntry | ActiveTimer) {
     if (clientId) required(this.clients(clientId)[0], 'Client')
     if (projectId && required(this.projects(projectId)[0], 'Project').clientId !== clientId)
@@ -470,6 +1065,7 @@ export class Store {
     switch (a.op) {
       case 'addClient':
       case 'editClient': {
+        const previous = a.op === 'editClient' ? required(this.clients(a.id)[0], 'Client') : undefined
         const c: Client =
           a.op === 'addClient'
             ? {
@@ -482,8 +1078,16 @@ export class Store {
                 archived: false,
                 ...a,
               }
-            : { ...required(this.clients(a.id)[0], 'Client'), ...a }
+            : { ...previous!, ...a }
         this.saveClient(c)
+        if (previous && !previous.archived && c.archived) {
+          this.q(
+            `UPDATE wb_recurring_schedules
+             SET active=0, retry_at_ms=NULL, attempt_count=0, revision=revision+1
+             WHERE client_id=? AND active=1`,
+            c.id,
+          )
+        }
         return { id: c.id }
       }
       case 'addProject':
@@ -603,6 +1207,22 @@ export class Store {
       }
       case 'draftInvoice':
         return this.draft(a)
+      case 'draftEstimate':
+      case 'editEstimate':
+      case 'sendEstimate':
+      case 'reopenEstimate':
+      case 'recordEstimateResponse':
+      case 'estimateLink':
+      case 'estimateRevoke':
+      case 'convertEstimateToInvoice':
+      case 'deleteEstimate':
+        return this.changeEstimate(a, minted)
+      case 'createRecurring':
+      case 'updateRecurring':
+      case 'setRecurringActive':
+      case 'runRecurringNow':
+      case 'deleteRecurring':
+        return this.changeRecurring(a)
       default:
         return this.changeInvoice(a, minted)
     }
@@ -612,7 +1232,7 @@ export class Store {
     const billing = this.billing()
     const client = a.clientId ? required(this.clients(a.clientId)[0], 'Client') : null
     const entryIds = a.entryIds ?? []
-    const initial = buildInitialDesign({ client, billing, today: this.today(new Date().toISOString()) })
+    const initial = buildInitialDesign({ client, billing, today: this.today(Date.now()) })
     if (entryIds.length) {
       const selected = this.entries(
         'WHERE e.id IN (SELECT value FROM json_each(?))',
@@ -677,6 +1297,555 @@ export class Store {
     return number
   }
 
+  private estimateNumber(custom: string) {
+    const used = (number: string) => this.one('SELECT 1 FROM wb_estimates WHERE number=?', number)
+    const { estimatePrefix } = this.billing()
+    const chosen = custom.trim()
+    if (chosen) {
+      if (used(chosen)) throw new InputError('Estimate number already in use')
+      const numeric = prefixedSeqValue(chosen, estimatePrefix)
+      if (numeric !== null && numeric > this.meta('estimateSeq')) this.setMeta('estimateSeq', numeric)
+      return chosen
+    }
+    let seq = this.meta('estimateSeq')
+    let number: string
+    do {
+      seq++
+      if (!Number.isSafeInteger(seq)) throw new InputError('Estimate sequence exhausted')
+      number = estimatePrefix + String(seq).padStart(4, '0')
+    } while (used(number))
+    this.setMeta('estimateSeq', seq)
+    return number
+  }
+
+  private changeEstimate(a: EstimateChange, minted?: Minted): Outcome {
+    const now = new Date().toISOString()
+    const today = this.today(now)
+    if (a.op === 'draftEstimate') {
+      const billing = this.billing()
+      const client = a.clientId ? required(this.clients(a.clientId)[0], 'Client') : null
+      const initial = buildInitialEstimateDesign({ client, billing, today })
+      const design = parse(designSchema, { ...initial, ...a.design }, 'estimate design')
+      const id = newId()
+      this.insertEstimate({
+        id,
+        revision: 1,
+        clientId: a.clientId,
+        client: a.client ?? client?.name ?? design.billTo.split('\n')[0].slice(0, 200),
+        status: 'draft',
+        convertedInvoiceId: null,
+        currency: a.currency ?? client?.currency ?? billing.defaultCurrency,
+        showHours: a.showHours ?? true,
+        business: a.business ?? billing.businessDetails,
+        details: a.details ?? '',
+        design,
+        amountCents: checkedAmount(design),
+      })
+      return { id }
+    }
+
+    const { id } = a
+    const estimate = toEstimate(
+      required(this.one<EstimateRow>(estimateQuery + ' WHERE e.id=?', id), 'Estimate'),
+    )
+
+    if (a.op === 'estimateRevoke') {
+      if (estimate.status === 'draft') throw new InputError('Only a sent estimate has a share link')
+      this.q('UPDATE wb_estimate_links SET revoked_at=? WHERE estimate_id=? AND revoked_at IS NULL', now, id)
+      this.q('UPDATE wb_estimates SET revision=revision+1 WHERE id=?', id)
+      return { id }
+    }
+
+    if (estimate.convertedInvoiceId !== null) {
+      throw new InputError('Converted estimates are locked and cannot be modified')
+    }
+
+    switch (a.op) {
+      case 'deleteEstimate': {
+        checkRevision(estimate, a.expectedRevision)
+        if (estimate.status !== 'draft' || estimate.number)
+          throw new InputError('Only draft estimates that have never been numbered can be deleted')
+        this.q('DELETE FROM wb_estimates WHERE id=?', id)
+        return { id }
+      }
+      case 'editEstimate': {
+        if (estimate.status === 'accepted') throw new InputError('Accepted estimates cannot be edited')
+        checkRevision(estimate, a.expectedRevision)
+        const design = parse(designSchema, { ...estimate.design, ...a.design }, 'estimate design')
+        let number = estimate.number ?? null
+        if (estimate.status !== 'draft') {
+          design.issueDate ||= estimate.sentAt?.slice(0, 10) || today
+          const requested = design.customNumber.trim()
+          if (requested && requested !== estimate.number) {
+            if (this.one('SELECT 1 FROM wb_estimates WHERE number=? AND id<>?', requested, id))
+              throw new InputError('Estimate number already in use')
+            number = requested
+            const numeric = prefixedSeqValue(requested, this.billing().estimatePrefix)
+            if (numeric !== null && numeric > this.meta('estimateSeq')) this.setMeta('estimateSeq', numeric)
+          }
+        }
+        this.q(
+          `UPDATE wb_estimates
+           SET client_name=?,number=?,currency=?,show_hours=?,business=?,details=?,design=?,amount_cents=?,revision=revision+1
+           WHERE id=?`,
+          a.client ?? estimate.client,
+          number,
+          a.currency ?? estimate.currency,
+          +(a.showHours ?? estimate.showHours),
+          a.business ?? estimate.business,
+          a.details ?? estimate.details,
+          JSON.stringify(design),
+          checkedAmount(design),
+          id,
+        )
+        return { id }
+      }
+      case 'sendEstimate': {
+        checkRevision(estimate, a.expectedRevision)
+        if (
+          estimate.status !== 'draft' &&
+          estimate.status !== 'changes_requested' &&
+          estimate.status !== 'declined'
+        ) {
+          throw new InputError('Only draft, changes-requested, or declined estimates can be sent')
+        }
+        const design = { ...estimate.design }
+        if (design.dueDate && design.dueDate < today) {
+          throw new InputError('Update the expiry date before sending an expired estimate')
+        }
+        design.issueDate ||= today
+        const number =
+          estimate.status === 'draft' ? this.estimateNumber(design.customNumber) : estimate.number!
+        this.q(
+          `UPDATE wb_estimates
+           SET status='sent',number=?,sent_at=?,responded_at=NULL,responder_name='',response_source=NULL,
+           response_note='',design=?,revision=revision+1
+           WHERE id=?`,
+          number,
+          now,
+          JSON.stringify(design),
+          id,
+        )
+        return { id }
+      }
+      case 'reopenEstimate': {
+        checkRevision(estimate, a.expectedRevision)
+        if (estimate.status !== 'accepted') throw new InputError('Only accepted estimates can be reopened')
+        this.q(
+          `UPDATE wb_estimates
+           SET status='sent',responded_at=NULL,responder_name='',response_source=NULL,response_note='',revision=revision+1
+           WHERE id=?`,
+          id,
+        )
+        return { id }
+      }
+      case 'recordEstimateResponse': {
+        const action =
+          a.status === 'accepted'
+            ? 'accept'
+            : a.status === 'changes_requested'
+              ? 'request_changes'
+              : 'decline'
+        const res = this.respondToEstimateInTx(
+          id,
+          {
+            revision: a.expectedRevision,
+            action,
+            source: 'owner',
+            signerName: a.responderName,
+            note: a.responseNote,
+            now,
+          },
+          false,
+        )
+        if (res.status !== 200) throw new InputError(res.error)
+        return { id }
+      }
+      case 'estimateLink': {
+        if (estimate.status === 'changes_requested' || estimate.status === 'declined') {
+          throw new InputError('Resend the estimate before creating a share link')
+        }
+        if (estimate.status === 'draft') {
+          const design = { ...estimate.design }
+          if (design.dueDate && design.dueDate < today) {
+            throw new InputError('Update the expiry date before sharing an expired estimate')
+          }
+          design.issueDate ||= today
+          const number = this.estimateNumber(design.customNumber)
+          this.q(
+            `UPDATE wb_estimates SET status='sent',number=?,sent_at=?,design=? WHERE id=?`,
+            number,
+            now,
+            JSON.stringify(design),
+            id,
+          )
+        }
+        this.q(
+          'UPDATE wb_estimate_links SET revoked_at=? WHERE estimate_id=? AND revoked_at IS NULL',
+          now,
+          id,
+        )
+        this.q(
+          'INSERT INTO wb_estimate_links (id,estimate_id,digest,created_at) VALUES (?,?,?,?)',
+          newId(),
+          id,
+          minted!.digest,
+          now,
+        )
+        this.q('UPDATE wb_estimates SET revision=revision+1 WHERE id=?', id)
+        return { id, token: minted!.token }
+      }
+      case 'convertEstimateToInvoice': {
+        checkRevision(estimate, a.expectedRevision)
+        if (estimate.status !== 'accepted' && estimate.status !== 'sent') {
+          throw new InputError('Only sent or accepted estimates can be converted to an invoice')
+        }
+        const billing = this.billing()
+        const client = estimate.clientId ? (this.clients(estimate.clientId)[0] ?? null) : null
+        const hasEstimateDetails = estimate.details.trim().length > 0
+        const rawDesign = buildInvoiceFromEstimateDesign(estimate.design, {
+          client,
+          billing,
+          today,
+          newLineId: newId,
+        })
+        if (hasEstimateDetails) rawDesign.detailsLabel = estimate.design.detailsLabel
+        const design = parse(designSchema, rawDesign, 'invoice design')
+        const invoiceId = newId()
+        this.insertInvoice({
+          id: invoiceId,
+          revision: 1,
+          clientId: estimate.clientId,
+          client: estimate.client,
+          status: 'draft',
+          currency: estimate.currency,
+          showHours: estimate.showHours,
+          business: estimate.business,
+          details: hasEstimateDetails ? estimate.details : billing.defaultDetails,
+          design,
+          amountCents: checkedAmount(design),
+          entryIds: [],
+          payments: [],
+        })
+        if (estimate.status === 'sent') {
+          this.q(
+            `UPDATE wb_estimates
+             SET status='accepted',responded_at=?,responder_name='',response_source='owner',
+             response_note='',converted_invoice_id=?,revision=revision+1
+             WHERE id=?`,
+            now,
+            invoiceId,
+            id,
+          )
+        } else {
+          this.q(
+            `UPDATE wb_estimates SET converted_invoice_id=?,revision=revision+1 WHERE id=?`,
+            invoiceId,
+            id,
+          )
+        }
+        return { id: invoiceId }
+      }
+    }
+  }
+
+  private changeRecurring(a: RecurringChange): Outcome {
+    const nowMs = Date.now()
+    const today = this.today(nowMs)
+    if (a.op === 'createRecurring') {
+      const billing = this.billing()
+      const client = a.clientId ? required(this.clients(a.clientId)[0], 'Client') : null
+      const cadence: RecurringCadence = a.cadence ?? 'monthly'
+      const nextRunDate = a.nextRunDate ?? today
+      if (nextRunDate < today) throw new InputError('Next run date cannot be in the past')
+      const endCondition: RecurringEndCondition = a.endCondition ?? { type: 'never' }
+      if (endCondition.type === 'on_date' && endCondition.endDate < nextRunDate) {
+        throw new InputError('End date must be on or after the next run date')
+      }
+      const mode: RecurringMode = a.mode ?? 'auto_draft'
+      const paymentTerms: RecurringPaymentTerms = a.paymentTerms ?? { type: 'default' }
+      const initial = buildInitialRecurringTemplate({ client, billing, today })
+      const template = parse(recurringTemplateSchema, { ...initial, ...a.template }, 'recurring template')
+      checkedAmount(template)
+      const id = newId()
+      const anchorDay = cadenceUsesAnchorDay(cadence) ? dayOfIsoDate(nextRunDate) : null
+      this.insertRecurringSchedule({
+        id,
+        revision: 1,
+        clientId: a.clientId,
+        client: a.client ?? client?.name ?? template.billTo.split('\n')[0].slice(0, 200),
+        cadence,
+        anchorDay,
+        nextRunDate,
+        endCondition,
+        mode,
+        paymentTerms,
+        active: false,
+        currency: a.currency ?? client?.currency ?? billing.defaultCurrency,
+        showHours: a.showHours ?? true,
+        businessNameOverride: a.businessNameOverride ?? null,
+        businessOverride: a.businessOverride ?? null,
+        detailsOverride: a.detailsOverride ?? null,
+        billToOverride: a.billToOverride ?? null,
+        template,
+      })
+      return { id }
+    }
+
+    const { id } = a
+    const row = required(this.one<RecurringRow>(recurringQuery + ' WHERE s.id=?', id), 'Recurring schedule')
+    const runs = this.recurringRuns(id)
+    const schedule = toRecurringSchedule(row, runs)
+
+    if (a.op === 'deleteRecurring') {
+      checkRevision(schedule, a.expectedRevision)
+      this.q('DELETE FROM wb_recurring_schedules WHERE id=?', id)
+      return { id }
+    }
+
+    if (a.op === 'runRecurringNow') {
+      checkRevision(schedule, a.expectedRevision)
+      const result = this.executeOccurrenceInTx(id, nowMs, { bumpMeta: false })
+      if (!result.invoiceId) throw new InputError('Schedule has already completed all occurrences')
+      return { id: result.invoiceId }
+    }
+
+    if (a.op === 'setRecurringActive') {
+      checkRevision(schedule, a.expectedRevision)
+      if (!a.active) {
+        this.q(
+          `UPDATE wb_recurring_schedules
+           SET active=0, retry_at_ms=NULL, attempt_count=0, revision=revision+1
+           WHERE id=?`,
+          id,
+        )
+        return { id }
+      }
+      if (schedule.clientId) {
+        const client = this.clients(schedule.clientId)[0]
+        if (client?.archived)
+          throw new InputError('Cannot activate a recurring schedule for an archived client')
+      }
+      let effectiveNext = a.nextRunDate ?? schedule.nextRunDate
+      if (schedule.lastRunDate && effectiveNext <= schedule.lastRunDate) {
+        throw new InputError(`Next run date must be after the last run date (${schedule.lastRunDate})`)
+      }
+      const nextChanged = a.nextRunDate !== undefined && a.nextRunDate !== schedule.nextRunDate
+      const anchorDay = cadenceUsesAnchorDay(schedule.cadence)
+        ? nextChanged
+          ? dayOfIsoDate(effectiveNext)
+          : (schedule.anchorDay ?? dayOfIsoDate(effectiveNext))
+        : null
+      if (
+        schedule.endCondition.type === 'after_count' &&
+        schedule.runCount >= schedule.endCondition.maxRuns
+      ) {
+        throw new InputError('Schedule has already completed all occurrences')
+      }
+      if (schedule.endCondition.type === 'on_date' && effectiveNext > schedule.endCondition.endDate) {
+        throw new InputError('Schedule end date has already passed')
+      }
+      if (effectiveNext < today) {
+        if (!a.missed) {
+          throw new InputError(
+            'Schedule has missed run dates. Specify missed as "skip" or "run", or choose a next run date of today or later.',
+          )
+        }
+        if (a.missed === 'skip') {
+          while (effectiveNext < today) {
+            effectiveNext = nextRecurringDate(effectiveNext, schedule.cadence, anchorDay)
+          }
+          if (schedule.endCondition.type === 'on_date' && effectiveNext > schedule.endCondition.endDate) {
+            throw new InputError('Schedule end date has already passed')
+          }
+        }
+      }
+      this.q(
+        `UPDATE wb_recurring_schedules
+         SET active=1, next_run_date=?, anchor_day=?, retry_at_ms=NULL, attempt_count=0, last_error='', revision=revision+1
+         WHERE id=?`,
+        effectiveNext,
+        anchorDay,
+        id,
+      )
+      return { id }
+    }
+
+    // updateRecurring
+    checkRevision(schedule, a.expectedRevision)
+    const cadence = a.cadence ?? schedule.cadence
+    const nextRunDate = a.nextRunDate ?? schedule.nextRunDate
+    if (schedule.lastRunDate && nextRunDate <= schedule.lastRunDate) {
+      throw new InputError(`Next run date must be after the last run date (${schedule.lastRunDate})`)
+    }
+    const endCondition = a.endCondition ?? schedule.endCondition
+    if (endCondition.type === 'on_date' && endCondition.endDate < nextRunDate) {
+      throw new InputError('End date must be on or after the next run date')
+    }
+    if (schedule.active && endCondition.type === 'after_count' && endCondition.maxRuns <= schedule.runCount) {
+      throw new InputError('Total occurrences must exceed runs already completed')
+    }
+    const nextChanged = a.nextRunDate !== undefined && a.nextRunDate !== schedule.nextRunDate
+    const anchorDay = cadenceUsesAnchorDay(cadence)
+      ? nextChanged || schedule.anchorDay === null
+        ? dayOfIsoDate(nextRunDate)
+        : schedule.anchorDay
+      : null
+    const mode = a.mode ?? schedule.mode
+    const paymentTerms = a.paymentTerms ?? schedule.paymentTerms
+    const template = parse(
+      recurringTemplateSchema,
+      { ...schedule.template, ...a.template },
+      'recurring template',
+    )
+    checkedAmount(template)
+    const client = a.client ?? schedule.client
+    const currency = a.currency ?? schedule.currency
+    const showHours = a.showHours ?? schedule.showHours
+    const businessNameOverride =
+      a.businessNameOverride !== undefined ? a.businessNameOverride : schedule.businessNameOverride
+    const businessOverride = a.businessOverride !== undefined ? a.businessOverride : schedule.businessOverride
+    const detailsOverride = a.detailsOverride !== undefined ? a.detailsOverride : schedule.detailsOverride
+    const billToOverride = a.billToOverride !== undefined ? a.billToOverride : schedule.billToOverride
+
+    this.q(
+      `UPDATE wb_recurring_schedules
+       SET client_name=?, cadence=?, anchor_day=?, next_run_date=?, end_type=?, end_max_runs=?, end_date=?,
+       mode=?, payment_terms_mode=?, payment_terms_days=?, currency=?, show_hours=?,
+       business_name_override=?, business_override=?, details_override=?, bill_to_override=?,
+       template=?, revision=revision+1
+       WHERE id=?`,
+      client,
+      cadence,
+      anchorDay,
+      nextRunDate,
+      endCondition.type,
+      endCondition.type === 'after_count' ? endCondition.maxRuns : null,
+      endCondition.type === 'on_date' ? endCondition.endDate : null,
+      mode,
+      paymentTerms.type,
+      paymentTerms.type === 'days' ? paymentTerms.days : null,
+      currency,
+      +showHours,
+      businessNameOverride,
+      businessOverride,
+      detailsOverride,
+      billToOverride,
+      JSON.stringify(template),
+      id,
+    )
+    return { id }
+  }
+
+  private executeOccurrenceInTx(
+    scheduleId: string,
+    nowMs: number,
+    options: { bumpMeta: boolean },
+  ): { invoiceId: string | null; alreadyRan: boolean; exhausted: boolean } {
+    const row = required(
+      this.one<RecurringRow>(recurringQuery + ' WHERE s.id=?', scheduleId),
+      'Recurring schedule',
+    )
+    const runs = this.recurringRuns(scheduleId)
+    const schedule = toRecurringSchedule(row, runs)
+    const runDate = schedule.nextRunDate
+    const nowIso = new Date(nowMs).toISOString()
+
+    // If (scheduleId, runDate) already ran, advance without creating a duplicate invoice.
+    const existing = this.one<{ invoiceId: string | null }>(
+      'SELECT invoice_id AS invoiceId FROM wb_recurring_runs WHERE schedule_id=? AND run_date=?',
+      scheduleId,
+      runDate,
+    )
+    if (existing) {
+      const nextRun = nextRecurringDate(runDate, schedule.cadence, schedule.anchorDay)
+      const exhausted = isScheduleExhausted(schedule.endCondition, schedule.runCount, nextRun)
+      this.q(
+        `UPDATE wb_recurring_schedules
+         SET next_run_date=?, active=?, attempt_count=0, retry_at_ms=NULL, last_error='', revision=revision+1
+         WHERE id=?`,
+        nextRun,
+        exhausted ? 0 : +schedule.active,
+        scheduleId,
+      )
+      if (options.bumpMeta) this.setMeta('revision', this.meta('revision') + 1)
+      return { invoiceId: existing.invoiceId, alreadyRan: true, exhausted }
+    }
+
+    // Check end condition BEFORE generating an invoice.
+    if (isScheduleExhausted(schedule.endCondition, schedule.runCount, runDate)) {
+      this.q(
+        `UPDATE wb_recurring_schedules
+         SET active=0, attempt_count=0, retry_at_ms=NULL, last_error='', revision=revision+1
+         WHERE id=?`,
+        scheduleId,
+      )
+      if (options.bumpMeta) this.setMeta('revision', this.meta('revision') + 1)
+      return { invoiceId: null, alreadyRan: false, exhausted: true }
+    }
+
+    const billing = this.billing()
+    const client = schedule.clientId ? (this.clients(schedule.clientId)[0] ?? null) : null
+    const issueDate = this.today(nowMs)
+    const dueDate = resolveRecurringDueDate(issueDate, schedule.paymentTerms, client, billing)
+    const liveBillTo = client
+      ? [client.name, client.billingAddress, client.email].filter(Boolean).join('\n')
+      : schedule.template.billTo
+    const design: InvoiceDesign = parse(
+      designSchema,
+      {
+        ...schedule.template,
+        businessName: schedule.businessNameOverride ?? billing.businessName,
+        billTo: schedule.billToOverride ?? liveBillTo,
+        customNumber: '',
+        issueDate,
+        dueDate,
+        columnLabels: { ...schedule.template.columnLabels },
+        discount: { ...schedule.template.discount },
+        tax: { ...schedule.template.tax },
+        lineItems: schedule.template.lineItems.map((line) => ({ ...line, id: newId() })),
+      },
+      'invoice design',
+    )
+    const amountCents = checkedAmount(design)
+    const invoiceId = newId()
+    const issued = schedule.mode === 'auto_issue'
+    const number = issued ? this.invoiceNumber('') : undefined
+
+    this.insertInvoice({
+      id: invoiceId,
+      revision: 1,
+      clientId: schedule.clientId,
+      client: client?.name ?? schedule.client,
+      status: issued ? 'issued' : 'draft',
+      ...(number && { number }),
+      ...(issued && { issuedAt: nowIso }),
+      currency: schedule.currency,
+      showHours: schedule.showHours,
+      business: schedule.businessOverride ?? billing.businessDetails,
+      details: schedule.detailsOverride ?? billing.defaultDetails,
+      design,
+      amountCents,
+      entryIds: [],
+      payments: [],
+    })
+    this.insertRecurringRun({ scheduleId, runDate, invoiceId, executedAt: nowIso })
+
+    const newRunCount = schedule.runCount + 1
+    const nextRun = nextRecurringDate(runDate, schedule.cadence, schedule.anchorDay)
+    const exhausted = isScheduleExhausted(schedule.endCondition, newRunCount, nextRun)
+    this.q(
+      `UPDATE wb_recurring_schedules
+       SET next_run_date=?, active=?, attempt_count=0, retry_at_ms=NULL, last_error='', revision=revision+1
+       WHERE id=?`,
+      nextRun,
+      exhausted ? 0 : +schedule.active,
+      scheduleId,
+    )
+    if (options.bumpMeta) this.setMeta('revision', this.meta('revision') + 1)
+    return { invoiceId, alreadyRan: false, exhausted }
+  }
+
   private changeInvoice(a: InvoiceChange, minted?: Minted): Outcome {
     const now = new Date().toISOString()
     if (a.op === 'deletePayment') {
@@ -702,6 +1871,8 @@ export class Store {
     )
     if (a.op === 'discardInvoice') {
       checkRevision(invoice, a.expectedRevision)
+      // Bump linked estimate revision before ON DELETE SET NULL clears converted_invoice_id.
+      this.q('UPDATE wb_estimates SET revision=revision+1 WHERE converted_invoice_id=?', id)
       // ON DELETE CASCADE releases claimed time, removes share links, and deletes payments in this transaction.
       this.q('DELETE FROM wb_invoices WHERE id=?', id)
       return { id }
@@ -829,11 +2000,19 @@ export class Store {
 
   backup(): Backup {
     const state = this.read()
+    const recurringRuns = this.recurringRuns()
     return {
       format: BACKUP_FORMAT,
       version: BACKUP_VERSION,
       invoiceSeq: this.meta('invoiceSeq'),
-      ...state,
+      estimateSeq: this.meta('estimateSeq'),
+      clients: state.clients,
+      projects: state.projects,
+      services: state.services,
+      entries: state.entries,
+      timer: state.timer,
+      billing: state.billing,
+      revision: state.revision,
       invoices: state.invoices.map(
         ({
           activeLink: _activeLink,
@@ -843,6 +2022,19 @@ export class Store {
           ...invoice
         }) => invoice,
       ),
+      estimates: state.estimates.map(({ activeLink: _activeLink, ...estimate }) => estimate),
+      recurringSchedules: state.recurringSchedules.map(
+        ({
+          attemptCount: _attemptCount,
+          retryAtMs: _retryAtMs,
+          lastError: _lastError,
+          runCount: _runCount,
+          lastRunDate: _lastRunDate,
+          runs: _runs,
+          ...schedule
+        }) => schedule,
+      ),
+      recurringRuns,
     }
   }
 
@@ -857,21 +2049,37 @@ export class Store {
         'wb_time_entries',
         'wb_invoices',
         'wb_invoice_payments',
-        'wb_settings',
+        'wb_estimates',
+        'wb_recurring_schedules',
+        'wb_recurring_runs',
         'wb_receipts',
         'wb_meta',
       ]) {
         if (this.one(`SELECT 1 FROM ${table} LIMIT 1`))
           throw new InputError('Restore requires an empty workspace')
       }
+      if (this.one(`SELECT 1 FROM wb_settings WHERE key <> 'alarm_timezone' LIMIT 1`))
+        throw new InputError('Restore requires an empty workspace')
       for (const c of backup.clients) this.saveClient(c)
       for (const p of backup.projects) this.saveProject(p)
       for (const s of backup.services) this.saveService(s)
       for (const e of backup.entries) this.saveEntry(e)
       for (const i of backup.invoices) this.insertInvoice(i)
+      for (const est of backup.estimates) this.insertEstimate(est)
+      // Always import recurring schedules paused so restoring a backup never triggers unexpected auto-billing.
+      for (const sched of backup.recurringSchedules) this.insertRecurringSchedule(sched, true)
+      for (const run of backup.recurringRuns) this.insertRecurringRun(run)
       this.setSetting('billing', backup.billing)
       this.setSetting('timer', backup.timer)
       this.setMeta('invoiceSeq', backup.invoiceSeq)
+      let estimateSeq = backup.estimateSeq
+      for (const est of backup.estimates) {
+        if (est.number) {
+          const numeric = prefixedSeqValue(est.number, backup.billing.estimatePrefix)
+          if (numeric !== null && numeric > estimateSeq) estimateSeq = numeric
+        }
+      }
+      this.setMeta('estimateSeq', estimateSeq)
       this.setMeta('revision', backup.revision)
     })
   }
@@ -884,7 +2092,15 @@ function verifyBackup(b: Backup) {
   function unique(values: string[], kind: string) {
     if (new Set(values).size !== values.length) fail('duplicate ' + kind)
   }
-  for (const rows of [b.clients, b.projects, b.services, b.entries, b.invoices])
+  for (const rows of [
+    b.clients,
+    b.projects,
+    b.services,
+    b.entries,
+    b.invoices,
+    b.estimates,
+    b.recurringSchedules,
+  ])
     unique(
       rows.map((r) => r.id),
       'id',
@@ -896,6 +2112,10 @@ function verifyBackup(b: Backup) {
   unique(
     b.projects.map((p) => p.clientId + '/' + p.name),
     'project name',
+  )
+  unique(
+    b.recurringRuns.map((r) => r.scheduleId + '/' + r.runDate),
+    'recurring run',
   )
   const clients = new Set(b.clients.map((c) => c.id))
   const services = new Set(b.services.map((s) => s.id))
@@ -912,6 +2132,7 @@ function verifyBackup(b: Backup) {
       fail('unknown or mismatched project')
     if (item.serviceId && !services.has(item.serviceId)) fail('unknown service')
   }
+  const invoiceIds = new Set(b.invoices.map((i) => i.id))
   const numbers = new Set<string>()
   const claims = new Map<string, string>()
   for (const i of b.invoices) {
@@ -944,4 +2165,46 @@ function verifyBackup(b: Backup) {
   }
   for (const e of b.entries)
     if ((claims.get(e.id) ?? null) !== e.invoiceId) fail('inconsistent invoice claim')
+
+  const estimateNumbers = new Set<string>()
+  const convertedInvoices = new Set<string>()
+  for (const est of b.estimates) {
+    if (est.clientId && !clients.has(est.clientId)) fail('unknown estimate client')
+    if (checkedAmount(est.design) !== est.amountCents) fail('incorrect estimate amount')
+    if (est.status === 'draft') {
+      if (
+        est.number ||
+        est.sentAt ||
+        est.respondedAt ||
+        est.responderName ||
+        est.responseSource ||
+        est.responseNote ||
+        est.convertedInvoiceId
+      )
+        fail('unexpected draft estimate fields')
+    } else {
+      if (!est.number || !est.sentAt) fail('missing estimate number or sent timestamp')
+      if (estimateNumbers.has(est.number)) fail('duplicate estimate number')
+      estimateNumbers.add(est.number)
+    }
+    if (est.convertedInvoiceId !== null) {
+      if (!invoiceIds.has(est.convertedInvoiceId)) fail('unknown converted invoice')
+      if (convertedInvoices.has(est.convertedInvoiceId)) fail('duplicate converted invoice link')
+      if (est.status !== 'accepted') fail('converted estimate must be accepted')
+      convertedInvoices.add(est.convertedInvoiceId)
+    }
+  }
+
+  const scheduleIds = new Set(b.recurringSchedules.map((s) => s.id))
+  for (const sched of b.recurringSchedules) {
+    if (sched.clientId && !clients.has(sched.clientId)) fail('unknown recurring schedule client')
+    checkedAmount(sched.template)
+    const usesAnchor = cadenceUsesAnchorDay(sched.cadence)
+    if (usesAnchor && sched.anchorDay === null) fail('missing recurring anchorDay')
+    if (!usesAnchor && sched.anchorDay !== null) fail('unexpected recurring anchorDay')
+  }
+  for (const run of b.recurringRuns) {
+    if (!scheduleIds.has(run.scheduleId)) fail('unknown recurring run schedule')
+    if (run.invoiceId !== null && !invoiceIds.has(run.invoiceId)) fail('unknown recurring run invoice')
+  }
 }

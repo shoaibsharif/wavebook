@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { isValidLogoDataUrl } from '../lib/invoice'
+import { DEFAULT_BILLING, isValidLogoDataUrl } from '../lib/invoice'
 import type { Action } from '../lib/types'
 
 /** Safe, user-facing validation or conflict error. Its message may be shown to the caller. */
@@ -8,6 +8,20 @@ export class InputError extends Error {
     super(message)
     this.name = 'InputError'
   }
+}
+
+export function sanitizeSingleLine(value: string) {
+  return value
+    .replace(/\p{Cc}+/gu, ' ')
+    .replace(/ +/g, ' ')
+    .trim()
+}
+
+export function sanitizeMultiline(value: string) {
+  return value
+    .replace(/\r\n?/g, '\n')
+    .replace(/\p{Cc}/gu, (ch) => (ch === '\n' || ch === '\t' ? ch : ''))
+    .trim()
 }
 
 const unique = (xs: string[]) => new Set(xs).size === xs.length
@@ -81,7 +95,7 @@ const headerStyle = z.enum(['plain', 'name', 'logo'])
 const template = z.enum(['plain', 'modern', 'classic'])
 const font = z.enum(['sans', 'serif', 'mono'])
 const accent = z.string().regex(/^#[0-9a-f]{6}$/i)
-const billing = z.strictObject({
+const legacyBilling = z.strictObject({
   businessName: label,
   businessDetails: text,
   logoDataUrl,
@@ -100,6 +114,10 @@ const billing = z.strictObject({
   defaultTaxLabel: label,
   defaultTaxRate: percent,
   defaultTaxNumber: label,
+})
+const billing = legacyBilling.extend({
+  estimatePrefix: z.string().trim().max(50),
+  defaultEstimateValidDays: terms,
 })
 
 const lineItem = z.strictObject({
@@ -150,6 +168,11 @@ export const designSchema = z.strictObject({
   totalLabel: label,
   footer: text,
 })
+export const recurringTemplateSchema = designSchema.omit({
+  issueDate: true,
+  dueDate: true,
+  customNumber: true,
+})
 const invoiceFields = z.strictObject({
   client: label,
   currency,
@@ -168,6 +191,71 @@ const invoiceInput = {
     .partial()
     .optional(),
 }
+
+const estimateStatus = z.enum(['draft', 'sent', 'accepted', 'changes_requested', 'declined'])
+const estimateResponseSource = z.enum(['client', 'owner'])
+const recurringCadence = z.enum(['weekly', 'biweekly', 'monthly', 'quarterly', 'yearly'])
+const recurringMode = z.enum(['auto_draft', 'auto_issue'])
+const recurringEndCondition = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('never') }),
+  z.strictObject({ type: z.literal('after_count'), maxRuns: z.int().min(1).max(10_000) }),
+  z.strictObject({ type: z.literal('on_date'), endDate: date }),
+])
+const recurringPaymentTerms = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('default') }),
+  z.strictObject({ type: z.literal('none') }),
+  z.strictObject({ type: z.literal('days'), days: terms }),
+])
+const recurringConfigInput = {
+  cadence: recurringCadence.optional(),
+  nextRunDate: date.optional(),
+  endCondition: recurringEndCondition.optional(),
+  mode: recurringMode.optional(),
+  paymentTerms: recurringPaymentTerms.optional(),
+}
+const recurringTemplateInput = {
+  client: label.optional(),
+  currency: currency.optional(),
+  showHours: z.boolean().optional(),
+  businessNameOverride: label.nullable().optional(),
+  businessOverride: text.nullable().optional(),
+  detailsOverride: text.nullable().optional(),
+  billToOverride: z.string().max(12_000).nullable().optional(),
+  template: recurringTemplateSchema
+    .extend({ lineItems: z.array(inputLine) })
+    .partial()
+    .optional(),
+}
+
+export const publicEstimateRespondSchema = z
+  .strictObject({
+    revision,
+    action: z.enum(['accept', 'request_changes', 'decline']),
+    signerName: z.string().max(200).optional(),
+    note: z.string().max(2000).optional(),
+  })
+  .transform((input) => ({
+    ...input,
+    signerName: sanitizeSingleLine(input.signerName ?? ''),
+    note: sanitizeMultiline(input.note ?? ''),
+  }))
+  .superRefine((input, ctx) => {
+    if (input.action === 'accept' && !input.signerName) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['signerName'],
+        message: 'Please enter your name to accept this estimate.',
+      })
+    }
+    if (input.action === 'request_changes' && !input.note) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['note'],
+        message: 'Please describe the changes you are requesting.',
+      })
+    }
+  })
+
 const expectedRevision = revision
 const actionSchema = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('addClient'), ...client.partial().shape, name }),
@@ -208,10 +296,49 @@ const actionSchema = z.discriminatedUnion('op', [
   }),
   z.strictObject({ op: z.literal('deletePayment'), id, invoiceId: id.optional() }),
   z.strictObject({ op: z.enum(['markSent', 'invoiceLink', 'invoiceRevoke', 'duplicateInvoice']), id }),
+  z.strictObject({ op: z.literal('draftEstimate'), clientId: id.nullable(), ...invoiceInput }),
+  z.strictObject({ op: z.literal('editEstimate'), id, expectedRevision, ...invoiceInput }),
+  z.strictObject({
+    op: z.enum(['sendEstimate', 'reopenEstimate', 'convertEstimateToInvoice', 'deleteEstimate']),
+    id,
+    expectedRevision: revision.optional(),
+  }),
+  z.strictObject({
+    op: z.literal('recordEstimateResponse'),
+    id,
+    expectedRevision,
+    status: z.enum(['accepted', 'changes_requested', 'declined']),
+    responderName: z.string().max(200).optional(),
+    responseNote: z.string().max(2000).optional(),
+  }),
+  z.strictObject({ op: z.enum(['estimateLink', 'estimateRevoke']), id }),
+  z.strictObject({
+    op: z.literal('createRecurring'),
+    clientId: id.nullable(),
+    ...recurringConfigInput,
+    ...recurringTemplateInput,
+  }),
+  z.strictObject({
+    op: z.literal('updateRecurring'),
+    id,
+    expectedRevision,
+    ...recurringConfigInput,
+    ...recurringTemplateInput,
+  }),
+  z.strictObject({
+    op: z.literal('setRecurringActive'),
+    id,
+    expectedRevision,
+    active: z.boolean(),
+    nextRunDate: date.optional(),
+    missed: z.enum(['skip', 'run']).optional(),
+  }),
+  z.strictObject({ op: z.literal('runRecurringNow'), id, expectedRevision }),
+  z.strictObject({ op: z.literal('deleteRecurring'), id, expectedRevision: revision.optional() }),
 ])
 
 export const BACKUP_FORMAT = 'wavebook.backup'
-export const BACKUP_VERSION = 4
+export const BACKUP_VERSION = 5
 const backupInvoiceBase = invoiceFields.extend({
   id,
   revision,
@@ -224,9 +351,67 @@ const backupInvoiceBase = invoiceFields.extend({
   amountCents: integer,
   entryIds: z.array(id),
 })
+const backupEstimate = invoiceFields.extend({
+  id,
+  revision,
+  clientId: id.nullable(),
+  status: estimateStatus,
+  number: z.string().trim().min(1).max(100).optional(),
+  sentAt: timestamp.optional(),
+  respondedAt: timestamp.optional(),
+  responderName: z.string().max(200).optional(),
+  responseSource: estimateResponseSource.optional(),
+  responseNote: z.string().max(2000).optional(),
+  convertedInvoiceId: id.nullable(),
+  design: designSchema,
+  amountCents: integer,
+})
+const backupRecurringSchedule = z.strictObject({
+  id,
+  revision,
+  clientId: id.nullable(),
+  client: label,
+  cadence: recurringCadence,
+  anchorDay: z.int().min(1).max(31).nullable(),
+  nextRunDate: date,
+  endCondition: recurringEndCondition,
+  mode: recurringMode,
+  paymentTerms: recurringPaymentTerms,
+  active: z.boolean(),
+  currency,
+  showHours: z.boolean(),
+  businessNameOverride: label.nullable(),
+  businessOverride: text.nullable(),
+  detailsOverride: text.nullable(),
+  billToOverride: z.string().max(12_000).nullable(),
+  template: recurringTemplateSchema,
+})
+const backupRecurringRun = z.strictObject({
+  scheduleId: id,
+  runDate: date,
+  invoiceId: id.nullable(),
+  executedAt: timestamp,
+})
 export const backupSchema = z.strictObject({
   format: z.literal(BACKUP_FORMAT),
   version: z.literal(BACKUP_VERSION),
+  revision: integer,
+  invoiceSeq: integer,
+  estimateSeq: integer,
+  clients: z.array(client.extend({ id })),
+  projects: z.array(project.extend({ id })),
+  services: z.array(service.extend({ id })),
+  entries: z.array(entry.extend({ id, revision, invoiceId: id.nullable() })),
+  timer,
+  billing,
+  invoices: z.array(backupInvoiceBase.extend({ payments: z.array(invoicePayment) })),
+  estimates: z.array(backupEstimate),
+  recurringSchedules: z.array(backupRecurringSchedule),
+  recurringRuns: z.array(backupRecurringRun),
+})
+const backupV4Schema = z.strictObject({
+  format: z.literal(BACKUP_FORMAT),
+  version: z.literal(4),
   revision: integer,
   invoiceSeq: integer,
   clients: z.array(client.extend({ id })),
@@ -234,7 +419,7 @@ export const backupSchema = z.strictObject({
   services: z.array(service.extend({ id })),
   entries: z.array(entry.extend({ id, revision, invoiceId: id.nullable() })),
   timer,
-  billing,
+  billing: legacyBilling,
   invoices: z.array(backupInvoiceBase.extend({ payments: z.array(invoicePayment) })),
 })
 const backupV3Schema = z.strictObject({
@@ -247,7 +432,7 @@ const backupV3Schema = z.strictObject({
   services: z.array(service.extend({ id })),
   entries: z.array(entry.extend({ id, revision, invoiceId: id.nullable() })),
   timer,
-  billing,
+  billing: legacyBilling,
   invoices: z.array(
     backupInvoiceBase.extend({
       paidAt: z.union([date, timestamp]).optional(),
@@ -255,11 +440,16 @@ const backupV3Schema = z.strictObject({
     }),
   ),
 })
-export const backupInputSchema = z.discriminatedUnion('version', [backupSchema, backupV3Schema])
+export const backupInputSchema = z.discriminatedUnion('version', [
+  backupSchema,
+  backupV4Schema,
+  backupV3Schema,
+])
 export type Backup = z.infer<typeof backupSchema>
+type BackupV4 = z.infer<typeof backupV4Schema>
 type BackupV3 = z.infer<typeof backupV3Schema>
 
-function upgradeV3ToV4(raw: BackupV3): Backup {
+function upgradeV3ToV4(raw: BackupV3): BackupV4 {
   return {
     ...raw,
     version: 4,
@@ -287,9 +477,27 @@ function upgradeV3ToV4(raw: BackupV3): Backup {
   }
 }
 
+function upgradeV4ToV5(raw: BackupV4): Backup {
+  return {
+    ...raw,
+    version: 5,
+    estimateSeq: 0,
+    billing: {
+      ...raw.billing,
+      estimatePrefix: DEFAULT_BILLING.estimatePrefix,
+      defaultEstimateValidDays: DEFAULT_BILLING.defaultEstimateValidDays,
+    },
+    estimates: [],
+    recurringSchedules: [],
+    recurringRuns: [],
+  }
+}
+
 export function parseBackup(value: unknown): Backup {
   const raw = parse(backupInputSchema, value, 'backup')
-  return raw.version === 3 ? upgradeV3ToV4(raw) : raw
+  if (raw.version === 3) return upgradeV4ToV5(upgradeV3ToV4(raw))
+  if (raw.version === 4) return upgradeV4ToV5(raw)
+  return raw
 }
 export function parse<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
   const r = schema.safeParse(value)
@@ -408,6 +616,67 @@ export const MIGRATIONS: string[][] = [
     `ALTER TABLE wb_invoices DROP COLUMN payment_note`,
     `ALTER TABLE wb_projects ADD COLUMN budget_type TEXT NOT NULL DEFAULT 'none'`,
     `ALTER TABLE wb_projects ADD COLUMN budget_value INTEGER NOT NULL DEFAULT 0 CHECK (budget_value >= 0)`,
+  ],
+  [
+    `CREATE TABLE wb_estimates (
+      id TEXT PRIMARY KEY,
+      client_id TEXT REFERENCES wb_clients(id),
+      client_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL CHECK (status IN ('draft','sent','accepted','changes_requested','declined')),
+      number TEXT UNIQUE,
+      sent_at TEXT,
+      responded_at TEXT,
+      responder_name TEXT NOT NULL DEFAULT '',
+      response_source TEXT CHECK (response_source IS NULL OR response_source IN ('client','owner')),
+      response_note TEXT NOT NULL DEFAULT '',
+      converted_invoice_id TEXT UNIQUE REFERENCES wb_invoices(id) ON DELETE SET NULL,
+      currency TEXT NOT NULL,
+      show_hours INTEGER NOT NULL DEFAULT 1,
+      business TEXT NOT NULL DEFAULT '',
+      details TEXT NOT NULL DEFAULT '',
+      design TEXT NOT NULL,
+      amount_cents INTEGER NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 1)`,
+    `CREATE TABLE wb_estimate_links (
+      id TEXT PRIMARY KEY,
+      estimate_id TEXT NOT NULL REFERENCES wb_estimates(id) ON DELETE CASCADE,
+      digest TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL,
+      revoked_at TEXT)`,
+    `CREATE UNIQUE INDEX wb_estimate_active_link ON wb_estimate_links (estimate_id) WHERE revoked_at IS NULL`,
+    `CREATE TABLE wb_recurring_schedules (
+      id TEXT PRIMARY KEY,
+      client_id TEXT REFERENCES wb_clients(id),
+      client_name TEXT NOT NULL DEFAULT '',
+      cadence TEXT NOT NULL CHECK (cadence IN ('weekly','biweekly','monthly','quarterly','yearly')),
+      anchor_day INTEGER CHECK (anchor_day IS NULL OR anchor_day BETWEEN 1 AND 31),
+      next_run_date TEXT NOT NULL,
+      end_type TEXT NOT NULL CHECK (end_type IN ('never','after_count','on_date')),
+      end_max_runs INTEGER CHECK (end_max_runs IS NULL OR end_max_runs >= 1),
+      end_date TEXT,
+      mode TEXT NOT NULL CHECK (mode IN ('auto_draft','auto_issue')),
+      payment_terms_mode TEXT NOT NULL DEFAULT 'default' CHECK (payment_terms_mode IN ('default','days','none')),
+      payment_terms_days INTEGER CHECK (payment_terms_days IS NULL OR payment_terms_days BETWEEN 0 AND 3650),
+      active INTEGER NOT NULL DEFAULT 0 CHECK (active IN (0, 1)),
+      attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+      retry_at_ms INTEGER,
+      last_error TEXT NOT NULL DEFAULT '',
+      currency TEXT NOT NULL,
+      show_hours INTEGER NOT NULL DEFAULT 1,
+      business_name_override TEXT,
+      business_override TEXT,
+      details_override TEXT,
+      bill_to_override TEXT,
+      template TEXT NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 1)`,
+    `CREATE INDEX wb_recurring_active_next ON wb_recurring_schedules (active, next_run_date)`,
+    `CREATE TABLE wb_recurring_runs (
+      schedule_id TEXT NOT NULL REFERENCES wb_recurring_schedules(id) ON DELETE CASCADE,
+      run_date TEXT NOT NULL,
+      invoice_id TEXT REFERENCES wb_invoices(id) ON DELETE SET NULL,
+      executed_at TEXT NOT NULL,
+      PRIMARY KEY (schedule_id, run_date))`,
+    `CREATE INDEX wb_recurring_runs_invoice ON wb_recurring_runs (invoice_id)`,
   ],
 ]
 /** Deterministic JSON with sorted keys, used as the request fingerprint. */

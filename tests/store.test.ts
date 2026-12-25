@@ -83,7 +83,7 @@ test('upgrades populated v1 with foreign keys enabled, retaining claims, snapsho
   `)
   const store = new Store(storage)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
-  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 3)
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 4)
   const state = store.read()
   assert.equal(state.revision, 17)
   assert.equal(state.services.length, 0)
@@ -257,7 +257,7 @@ test('upgrades v2 paid invoices (including $0 paid, draft stray fields, and NULL
   )
   const store = new Store(storage)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
-  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 3)
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 4)
   const state = store.read()
   const [paidInv, openInv, zeroPaidInv, draftInv] = state.invoices
   assert.equal(paidInv.paidAt, '2026-01-20')
@@ -722,7 +722,7 @@ test('backup v4 restores all records and settings once, rejects bad references, 
   await run({ op: 'issueInvoice', id: await standalone() })
   const backup = store.backup()
   assert.equal(backup.format, 'wavebook.backup')
-  assert.equal(backup.version, 4)
+  assert.equal(backup.version, 5)
   const mutations: ((b: Backup) => void)[] = [
     (b) => {
       b.clients.push(b.clients[0])
@@ -935,7 +935,9 @@ test('payment dates default locally, replay idempotently, handle edge cases, $0 
     services: store.read().services,
     entries: [],
     timer: null,
-    billing: store.read().billing,
+    billing: (({ estimatePrefix: _ep, defaultEstimateValidDays: _ev, ...legacy }) => legacy)(
+      store.read().billing,
+    ),
     invoices: [
       {
         id: 'v3-paid',
@@ -1210,4 +1212,242 @@ test('project budgets validate types/bounds, reject type switches without value 
   const restored = new Store(memoryStorage())
   restored.restore(backup)
   assert.deepEqual(restored.backup(), backup)
+})
+
+test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON DELETE SET NULL revert, and accept-after-edit 409', async () => {
+  const { store, run, clientId } = await setup()
+  const today = store.currentDate()
+  const futureDate = '2099-12-31'
+
+  // Draft estimate can be deleted when never numbered.
+  const { id: disposableId } = await run({
+    op: 'draftEstimate',
+    clientId,
+    design: { dueDate: futureDate, lineItems: [line] },
+  })
+  await run({ op: 'deleteEstimate', id: disposableId, expectedRevision: 1 })
+  assert.equal(store.read().estimates.length, 0)
+
+  // Expired estimate cannot be sent or shared (S8).
+  const { id: expiredId } = await run({
+    op: 'draftEstimate',
+    clientId,
+    design: { dueDate: '2020-01-01', lineItems: [line] },
+  })
+  await rejects(run({ op: 'sendEstimate', id: expiredId }), /expired/i)
+  await rejects(run({ op: 'estimateLink', id: expiredId }), /expired/i)
+  await run({ op: 'deleteEstimate', id: expiredId })
+
+  // Custom estimate number advances sequence and skips collisions (S8).
+  const { id: customEstId } = await run({
+    op: 'draftEstimate',
+    clientId,
+    design: { customNumber: 'EST-0005', dueDate: futureDate, lineItems: [line] },
+  })
+  await run({ op: 'sendEstimate', id: customEstId })
+  assert.equal(store.read().estimates[0].number, 'EST-0005')
+
+  // Next auto-numbered estimate skips past EST-0005 to EST-0006, and estimateLink on draft auto-sends.
+  const { id: estId } = await run({
+    op: 'draftEstimate',
+    clientId,
+    design: { dueDate: futureDate, lineItems: [line] },
+  })
+  const { token } = await run({ op: 'estimateLink', id: estId })
+  assert(token)
+  let est = store.read().estimates.find((e) => e.id === estId)!
+  assert.equal(est.status, 'sent')
+  assert.equal(est.number, 'EST-0006')
+  assert(est.sentAt)
+  assert.equal(est.activeLink, true)
+
+  // Numbered estimate cannot be deleted (B1).
+  await rejects(run({ op: 'deleteEstimate', id: estId }), /never been numbered/)
+
+  // Public estimate omits internal IDs and exposes revision for optimistic concurrency (B3).
+  const pub = await store.publicEstimate(token)
+  assert(pub)
+  assert.equal(pub.number, 'EST-0006')
+  assert.equal(pub.revision, est.revision)
+  assert.doesNotMatch(JSON.stringify(pub), /"(?:id|clientId|convertedInvoiceId|activeLink)":/)
+
+  // Uniform 404 for unknown, malformed, or revoked tokens (S3).
+  const missingRes = await store.respondPublicEstimate('a'.repeat(43), {
+    revision: 1,
+    action: 'decline',
+  })
+  assert.equal(missingRes.status, 404)
+
+  // Validation: client accept requires signerName; request_changes requires note (S3).
+  const noSigner = await store.respondPublicEstimate(token, {
+    revision: pub.revision,
+    action: 'accept',
+    signerName: '   ',
+  })
+  assert.equal(noSigner.status, 400)
+  const noNote = await store.respondPublicEstimate(token, {
+    revision: pub.revision,
+    action: 'request_changes',
+    note: '',
+  })
+  assert.equal(noNote.status, 400)
+
+  // Owner edits sent estimate -> bumps revision; client submitting stale revision gets 409 with fresh PublicEstimate (B3).
+  await run({
+    op: 'editEstimate',
+    id: estId,
+    expectedRevision: est.revision,
+    design: { notes: 'Updated pricing scope', lineItems: [{ ...line, rateCents: 20000 }] },
+  })
+  const staleRes = await store.respondPublicEstimate(token, {
+    revision: pub.revision,
+    action: 'accept',
+    signerName: 'Alice\x00 Smith',
+  })
+  assert.equal(staleRes.status, 409)
+  assert(staleRes.estimate)
+  assert.equal(staleRes.estimate.amountCents, 30000)
+  assert.equal(staleRes.estimate.revision, pub.revision + 1)
+
+  // Client requests changes with latest revision -> transitions to changes_requested (B1).
+  const changesRes = await store.respondPublicEstimate(token, {
+    revision: staleRes.estimate.revision,
+    action: 'request_changes',
+    signerName: 'Alice\tSmith',
+    note: 'Please split into two milestones\x07',
+  })
+  assert.equal(changesRes.status, 200)
+  assert.equal(changesRes.estimate.status, 'changes_requested')
+  assert.equal(changesRes.estimate.responderName, 'Alice Smith')
+  assert.equal(changesRes.estimate.responseNote, 'Please split into two milestones')
+  assert.equal(changesRes.estimate.responseSource, 'client')
+
+  // Identical replay returns 200 idempotently (B3).
+  const replayRes = await store.respondPublicEstimate(token, {
+    revision: staleRes.estimate.revision,
+    action: 'request_changes',
+    signerName: 'Alice Smith',
+    note: 'Please split into two milestones',
+  })
+  assert.equal(replayRes.status, 200)
+  assert.equal(replayRes.estimate.revision, changesRes.estimate.revision)
+
+  // Owner edits changes_requested estimate and resends -> keeps number and active link, clears response (B1).
+  est = store.read().estimates.find((e) => e.id === estId)!
+  await run({
+    op: 'editEstimate',
+    id: estId,
+    expectedRevision: est.revision,
+    design: { notes: 'Split into Milestone A & B' },
+  })
+  await run({ op: 'sendEstimate', id: estId, expectedRevision: est.revision + 1 })
+  est = store.read().estimates.find((e) => e.id === estId)!
+  assert.equal(est.status, 'sent')
+  assert.equal(est.number, 'EST-0006')
+  assert.equal(est.activeLink, true)
+  assert.equal(est.respondedAt, undefined)
+  assert.equal(est.responseSource, undefined)
+
+  // Direct estimateId response method works for Milestone 4 portal reuse (S4).
+  const acceptRes = store.respondToEstimate(estId, {
+    revision: est.revision,
+    action: 'accept',
+    source: 'client',
+    signerName: 'Alice Smith',
+    note: 'Approved!',
+  })
+  assert.equal(acceptRes.status, 200)
+  est = store.read().estimates.find((e) => e.id === estId)!
+  assert.equal(est.status, 'accepted')
+  assert.equal(est.responseSource, 'client')
+  assert.equal(est.responderName, 'Alice Smith')
+
+  // Accepted estimate is locked from editing, but owner can reopen before conversion (B1).
+  await rejects(run({ op: 'editEstimate', id: estId, expectedRevision: est.revision }), /Accepted estimates/)
+  await run({ op: 'reopenEstimate', id: estId, expectedRevision: est.revision })
+  est = store.read().estimates.find((e) => e.id === estId)!
+  assert.equal(est.status, 'sent')
+  assert.equal(est.responseSource, undefined)
+
+  // One-click convert from 'sent' atomically records owner acceptance and converts (B2).
+  const { id: convertedInvId } = await run({
+    op: 'convertEstimateToInvoice',
+    id: estId,
+    expectedRevision: est.revision,
+  })
+  est = store.read().estimates.find((e) => e.id === estId)!
+  assert.equal(est.status, 'accepted')
+  assert.equal(est.responseSource, 'owner')
+  assert.equal(est.convertedInvoiceId, convertedInvId)
+  const convertedInv = store.read().invoices.find((i) => i.id === convertedInvId)!
+  assert.equal(convertedInv.status, 'draft')
+  assert.equal(convertedInv.amountCents, est.amountCents)
+  assert.equal(convertedInv.design.issueDate, today)
+  assert.equal(convertedInv.design.customNumber, '')
+
+  // While converted, edit, reopen, convert, delete, and respond all reject (B2).
+  await rejects(run({ op: 'editEstimate', id: estId, expectedRevision: est.revision }), /Converted/)
+  await rejects(run({ op: 'reopenEstimate', id: estId, expectedRevision: est.revision }), /Converted/)
+  await rejects(run({ op: 'convertEstimateToInvoice', id: estId }), /Converted/)
+  const respAfterConv = store.respondToEstimate(estId, {
+    revision: est.revision,
+    action: 'decline',
+    source: 'client',
+  })
+  assert.equal(respAfterConv.status, 409)
+
+  // Discarding the converted invoice reverts convertedInvoiceId via ON DELETE SET NULL cleanly (B2).
+  await run({ op: 'discardInvoice', id: convertedInvId })
+  est = store.read().estimates.find((e) => e.id === estId)!
+  assert.equal(est.status, 'accepted')
+  assert.equal(est.convertedInvoiceId, null)
+  // Can now convert again without double-conversion errors.
+  const { id: secondInvId } = await run({ op: 'convertEstimateToInvoice', id: estId })
+  assert.notEqual(secondInvId, convertedInvId)
+  assert.equal(store.read().estimates.find((e) => e.id === estId)?.convertedInvoiceId, secondInvId)
+
+  // Revoking link returns identical 404 on GET and POST (S3).
+  await run({ op: 'estimateRevoke', id: estId })
+  assert.equal(await store.publicEstimate(token), null)
+  const revokedRes = await store.respondPublicEstimate(token, {
+    revision: 1,
+    action: 'decline',
+  })
+  assert.equal(revokedRes.status, 404)
+  assert.equal(revokedRes.error, missingRes.error)
+
+  // Backup v5 round-trip + v4 -> v5 upgrade + estimateSeq clamping on restore (S8).
+  const v5 = store.backup()
+  assert.equal(v5.version, 5)
+  assert.equal(v5.estimateSeq, 6)
+  const restoredV5 = new Store(memoryStorage())
+  restoredV5.restore({ ...v5, estimateSeq: 1 })
+  // Clamped to >= max used prefixed sequence (6) on restore.
+  assert.equal(restoredV5.backup().estimateSeq, 6)
+  const { id: nextEst } = await restoredV5.run({
+    op: 'draftEstimate',
+    clientId,
+    design: { dueDate: futureDate, lineItems: [line] },
+    requestId: rid(),
+  })
+  await restoredV5.run({ op: 'sendEstimate', id: nextEst, requestId: rid() })
+  assert.equal(restoredV5.read().estimates.at(-1)?.number, 'EST-0007')
+
+  // Frozen v4 backup upgrades cleanly to v5.
+  const {
+    estimateSeq: _es,
+    estimates: _e,
+    recurringSchedules: _rs,
+    recurringRuns: _rr,
+    billing: fullBilling,
+    ...v4Base
+  } = v5
+  const { estimatePrefix: _ep, defaultEstimateValidDays: _ev, ...v4Billing } = fullBilling
+  const v4Backup = { ...v4Base, version: 4 as const, billing: v4Billing }
+  const restoredV4 = new Store(memoryStorage())
+  restoredV4.restore(v4Backup)
+  assert.equal(restoredV4.read().billing.estimatePrefix, 'EST-')
+  assert.equal(restoredV4.read().billing.defaultEstimateValidDays, 30)
+  assert.deepEqual(restoredV4.read().estimates, [])
+  assert.deepEqual(restoredV4.read().recurringSchedules, [])
 })

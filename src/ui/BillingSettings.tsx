@@ -91,6 +91,7 @@ function billingFields({
   defaultHourlyRateCents,
   defaultTaxRate,
   defaultPaymentTermsDays,
+  defaultEstimateValidDays,
   ...rest
 }: BillingProfile) {
   return {
@@ -98,6 +99,7 @@ function billingFields({
     hourlyRate: String(defaultHourlyRateCents / 100),
     taxRate: String(defaultTaxRate),
     terms: String(defaultPaymentTermsDays),
+    estimateValidDays: String(defaultEstimateValidDays),
   }
 }
 
@@ -135,13 +137,14 @@ export function BillingSettings() {
     }
   }
   async function save() {
-    const { hourlyRate, terms, taxRate, ...rest } = values
+    const { hourlyRate, terms, estimateValidDays, taxRate, ...rest } = values
     const billing: BillingProfile = {
       ...rest,
       businessName: values.businessName.trim(),
       defaultCurrency: values.defaultCurrency.toUpperCase(),
       defaultHourlyRateCents: Math.round(Number(hourlyRate) * 100),
       defaultPaymentTermsDays: Number(terms),
+      defaultEstimateValidDays: Number(estimateValidDays),
       defaultTaxRate: Number(taxRate),
     }
     await run({ op: 'updateBilling', billing })
@@ -231,6 +234,10 @@ export function BillingSettings() {
               <Input {...field('invoicePrefix')} maxLength={50} placeholder="INV-" />
             </label>
             <label>
+              Estimate prefix
+              <Input {...field('estimatePrefix')} maxLength={50} placeholder="EST-" />
+            </label>
+            <label>
               Default currency
               <Input {...field('defaultCurrency')} pattern="[A-Za-z]{3}" maxLength={3} required />
             </label>
@@ -241,6 +248,10 @@ export function BillingSettings() {
             <label>
               Default payment terms (days)
               <Input {...field('terms')} type="number" min="0" max="3650" step="1" required />
+            </label>
+            <label>
+              Default estimate validity (days)
+              <Input {...field('estimateValidDays')} type="number" min="0" max="3650" step="1" required />
             </label>
             <SelectField
               label="Week starts on"

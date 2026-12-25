@@ -53,6 +53,8 @@ const base: Workspace = {
   entries: [],
   timer: null,
   invoices: [],
+  estimates: [],
+  recurringSchedules: [],
   billing,
   revision: 1,
 }

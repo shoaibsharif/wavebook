@@ -1,12 +1,20 @@
 import { addDaysIso, daysBetweenIso } from './date-ranges'
 import { entryBillableCents } from './time'
-import type { Client, Invoice, PublicInvoice } from './types'
+import type { Client, Estimate, Invoice, PublicInvoice } from './types'
 
 export const ACCENT_SWATCHES = ['#1e293b', '#1d4ed8', '#0f766e', '#7e22ce', '#be123c', '#b45309'] as const
 export type InvoiceTemplate = 'plain' | 'modern' | 'classic'
 export type InvoiceFont = 'sans' | 'serif' | 'mono'
 export type InvoiceHeaderStyle = 'plain' | 'name' | 'logo'
 export type InvoiceDisplayStatus = 'draft' | 'issued' | 'sent' | 'partial' | 'overdue' | 'paid'
+export type EstimateDisplayStatus =
+  | 'draft'
+  | 'sent'
+  | 'accepted'
+  | 'changes_requested'
+  | 'declined'
+  | 'expired'
+  | 'invoiced'
 
 export const INVOICE_STATUS_LABELS: Record<InvoiceDisplayStatus, string> = {
   draft: 'Draft',
@@ -15,6 +23,16 @@ export const INVOICE_STATUS_LABELS: Record<InvoiceDisplayStatus, string> = {
   partial: 'Partially paid',
   overdue: 'Overdue',
   paid: 'Paid',
+}
+
+export const ESTIMATE_STATUS_LABELS: Record<EstimateDisplayStatus, string> = {
+  draft: 'Draft',
+  sent: 'Sent',
+  accepted: 'Accepted',
+  changes_requested: 'Changes requested',
+  declined: 'Declined',
+  expired: 'Expired',
+  invoiced: 'Invoiced',
 }
 
 export const PAYMENT_METHODS = {
@@ -90,7 +108,9 @@ export type BillingProfile = {
   logoDataUrl: string
   headerStyle: InvoiceHeaderStyle
   invoicePrefix: string
+  estimatePrefix: string
   defaultPaymentTermsDays: number
+  defaultEstimateValidDays: number
   defaultHourlyRateCents: number
   defaultCurrency: string
   weekStart: 0 | 1
@@ -111,7 +131,9 @@ export const DEFAULT_BILLING: Readonly<BillingProfile> = {
   logoDataUrl: '',
   headerStyle: 'plain',
   invoicePrefix: 'INV-',
+  estimatePrefix: 'EST-',
   defaultPaymentTermsDays: 14,
+  defaultEstimateValidDays: 30,
   defaultHourlyRateCents: 0,
   defaultCurrency: 'USD',
   weekStart: 0,
@@ -262,6 +284,81 @@ export function buildDuplicateDesign(
     dueDate: addDaysIso(today, client?.paymentTermsDays ?? billing.defaultPaymentTermsDays),
     lineItems: source.lineItems.map((line) => ({ ...line, id: newLineId() })),
   }
+}
+
+export function buildInitialEstimateDesign({
+  client,
+  billing,
+  today,
+  lineItems = [],
+}: {
+  client: Client | null
+  billing: BillingProfile
+  today: string
+  lineItems?: InvoiceLineItem[]
+}): InvoiceDesign {
+  return {
+    ...buildInitialDesign({ client, billing, today, lineItems }),
+    title: 'ESTIMATE',
+    billToLabel: 'Prepared for',
+    dueDate: addDaysIso(today, billing.defaultEstimateValidDays),
+    detailsLabel: 'Scope & terms',
+    totalLabel: 'Estimate total',
+  }
+}
+
+export function buildInvoiceFromEstimateDesign(
+  source: InvoiceDesign,
+  {
+    client,
+    billing,
+    today,
+    newLineId = () => crypto.randomUUID(),
+  }: {
+    client: Client | null
+    billing: BillingProfile
+    today: string
+    newLineId?: () => string
+  },
+): InvoiceDesign {
+  const title = /^(?:estimate|quote|proposal)$/i.test(source.title.trim()) ? 'INVOICE' : source.title
+  const billToLabel =
+    source.billToLabel.trim().toLowerCase() === 'prepared for' ? 'Bill to' : source.billToLabel
+  const detailsLabel =
+    source.detailsLabel.trim().toLowerCase() === 'scope & terms' ? 'Payment details' : source.detailsLabel
+  const totalLabel = source.totalLabel.trim().toLowerCase() === 'estimate total' ? 'Total' : source.totalLabel
+  return {
+    ...buildDuplicateDesign(source, { client, billing, today, newLineId }),
+    title,
+    billToLabel,
+    detailsLabel,
+    totalLabel,
+  }
+}
+
+export function estimateDisplayStatus(
+  estimate: Pick<Estimate, 'status' | 'design'> & { convertedInvoiceId?: string | null },
+  today: string,
+): EstimateDisplayStatus {
+  if (estimate.convertedInvoiceId) return 'invoiced'
+  if (estimate.status === 'sent' && estimate.design.dueDate && estimate.design.dueDate < today)
+    return 'expired'
+  return estimate.status
+}
+
+export function estimateExpiryNote(
+  estimate: Pick<Estimate, 'status' | 'design'> & { convertedInvoiceId?: string | null },
+  today: string,
+) {
+  if (estimate.convertedInvoiceId) return 'Converted to invoice'
+  if (estimate.status === 'accepted') return 'Accepted'
+  if (estimate.status === 'changes_requested') return 'Changes requested'
+  if (estimate.status === 'declined') return 'Declined'
+  if (!estimate.design.dueDate) return ''
+  const days = daysBetweenIso(today, estimate.design.dueDate)
+  if (days === 0) return 'Expires today'
+  const duration = `${Math.abs(days)} day${Math.abs(days) === 1 ? '' : 's'}`
+  return days < 0 ? 'Expired ' + duration + ' ago' : 'Valid for ' + duration
 }
 
 export function resolveInvoiceDesign<T extends Invoice | PublicInvoice>(invoice: T): T['design'] {

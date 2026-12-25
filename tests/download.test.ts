@@ -293,6 +293,8 @@ test('landscape business PDF repeats headers and plain footers across long rows 
       services: [service],
       timer: null,
       invoices: [],
+      estimates: [],
+      recurringSchedules: [],
       revision: 1,
       billing: { ...billing, businessName: 'Northwind' },
       entries: Array.from({ length: 60 }, (_, i) => ({
