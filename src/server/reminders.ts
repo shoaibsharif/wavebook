@@ -19,19 +19,20 @@ export async function runDueReminders(
   store: Store,
   transport: EmailTransport,
   sender: { fromEmail: string; replyTo?: string },
-  nowMs = Date.now(),
+  now: number | (() => number) = () => Date.now(),
   maxBatch = DEFAULT_REMINDER_BATCH_SIZE,
 ): Promise<ReminderRunResult> {
+  const getNow = typeof now === 'function' ? now : () => now
   let processed = 0
   let sent = 0
   for (let i = 0; i < maxBatch; i++) {
-    const claim = store.claimNextDueReminder(nowMs, sender)
+    const claim = store.claimNextDueReminder(getNow(), sender)
     if (!claim) {
       return { processed, sent, stoppedEarly: false, hasMore: false }
     }
     processed++
     const outcome = await transport.send(claim.payload, claim.idempotencyKey)
-    const fin = store.finalizeReminderAttempt(claim, outcome, nowMs)
+    const fin = store.finalizeReminderAttempt(claim, outcome, getNow())
     if (fin.applied && outcome.kind === 'sent') sent++
     if (fin.stopBatch) {
       return { processed, sent, stoppedEarly: true, hasMore: false }

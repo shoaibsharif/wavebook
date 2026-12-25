@@ -43,11 +43,17 @@ export function resolveEmailSender(
 
 /**
  * Resolves the Resend API base URL. Only test workspaces (`test-*`) may override it,
- * and only to an unauthenticated plain `http://127.0.0.1` loopback URL.
+ * and only to an unauthenticated plain `http://127.0.0.1` loopback URL. Test workspaces
+ * without `WAVEBOOK_RESEND_URL` refuse to call live `api.resend.com`.
  */
 export function resolveResendBaseUrl(env: { WORKSPACE_ID?: string; WAVEBOOK_RESEND_URL?: string }): string {
   const raw = (env.WAVEBOOK_RESEND_URL ?? '').trim()
-  if (!raw) return DEFAULT_RESEND_URL
+  if (!raw) {
+    if (env.WORKSPACE_ID?.startsWith('test-')) {
+      throw new Error('Test workspaces must configure WAVEBOOK_RESEND_URL instead of calling live Resend.')
+    }
+    return DEFAULT_RESEND_URL
+  }
   if (!env.WORKSPACE_ID?.startsWith('test-')) {
     throw new Error('WAVEBOOK_RESEND_URL override is only allowed in test-* workspaces.')
   }
@@ -159,9 +165,28 @@ export function classifyResendResponse(
     }
   }
   if (status === 400 || status === 422) {
+    const combined = `${name} ${message}`
+    if (
+      /api key is invalid/i.test(combined) ||
+      /domain is not verified/i.test(combined) ||
+      /invalid\s+`?from`?\s+field/i.test(combined)
+    ) {
+      return {
+        kind: 'config_error',
+        error:
+          detail ||
+          'Resend rejected the API key or sender address. Verify RESEND_API_KEY and your sender address in Settings.',
+      }
+    }
     return {
       kind: 'rejected',
       error: detail || 'Email provider rejected this message.',
+    }
+  }
+  if (status === 404 || status === 405) {
+    return {
+      kind: 'rejected',
+      error: detail || `Email provider returned HTTP ${status}.`,
     }
   }
   return {
@@ -193,8 +218,9 @@ export function resendTransport(options: {
       ) {
         return { kind: 'rejected', error: 'Email headers contain invalid control characters.' }
       }
+      let res: Response
       try {
-        const res = await fetchImpl(`${baseUrl}/emails`, {
+        res = await fetchImpl(`${baseUrl}/emails`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${options.apiKey}`,
@@ -210,14 +236,20 @@ export function resendTransport(options: {
           }),
           signal: AbortSignal.timeout(timeoutMs),
         })
-        const text = await res.text()
-        return classifyResendResponse(res.status, text, res.headers, now())
       } catch {
         return {
           kind: 'ambiguous',
           error: 'Email provider timed out or could not be reached.',
         }
       }
+      let text = ''
+      try {
+        text = await res.text()
+      } catch {
+        if (res.ok) return { kind: 'sent', providerId: '' }
+        return { kind: 'ambiguous', error: 'Email provider response could not be read.' }
+      }
+      return classifyResendResponse(res.status, text, res.headers, now())
     },
   }
 }
@@ -234,10 +266,15 @@ export async function sendManualEmail(params: {
   transport: EmailTransport
   sender: ResolvedEmailSender
   rawBody: unknown
-  nowMs?: number
+  nowMs?: number | (() => number)
   maxPerDay?: number
 }): Promise<ManualSendHttpResult> {
-  const nowMs = params.nowMs ?? Date.now()
+  const getNow =
+    typeof params.nowMs === 'function'
+      ? params.nowMs
+      : params.nowMs !== undefined
+        ? () => params.nowMs as number
+        : () => Date.now()
   if (!params.sender.emailConfigured) {
     return { status: 503, body: { error: 'Direct email sending is not configured.' } }
   }
@@ -263,7 +300,8 @@ export async function sendManualEmail(params: {
   }
   const input = parsed.data
 
-  const docCheck = params.store.validateManualEmailDocument(input.documentKind, input.documentId, nowMs)
+  const claimNowMs = getNow()
+  const docCheck = params.store.validateManualEmailDocument(input.documentKind, input.documentId, claimNowMs)
   if (!docCheck.ok) {
     return { status: docCheck.status, body: { error: docCheck.error } }
   }
@@ -291,7 +329,7 @@ export async function sendManualEmail(params: {
     recipient: input.to,
     subject: input.subject,
     payloadSha256,
-    nowMs,
+    nowMs: claimNowMs,
     maxPerDay: params.maxPerDay ?? MANUAL_DAILY_EMAIL_LIMIT,
   })
   if (claim.state === 'replay_sent') {
@@ -311,13 +349,22 @@ export async function sendManualEmail(params: {
     documentKind: input.documentKind,
     documentId: input.documentId,
     outcome,
-    nowMs,
+    nowMs: getNow(),
   })
 
   if (outcome.kind === 'sent') {
     return { status: 200, body: { ok: true, delivery: finalized.delivery! } }
   }
   if (outcome.kind === 'rejected') {
+    if (finalized.delivery?.status === 'unknown') {
+      return {
+        status: 409,
+        body: {
+          error: finalized.delivery.errorMessage || outcome.error,
+          delivery: finalized.delivery,
+        },
+      }
+    }
     return {
       status: 422,
       body: { error: outcome.error, ...(finalized.delivery ? { delivery: finalized.delivery } : {}) },
@@ -326,7 +373,11 @@ export async function sendManualEmail(params: {
   if (outcome.kind === 'rate_limited' || outcome.kind === 'quota_exceeded') {
     return {
       status: 429,
-      body: { error: outcome.error, ...(finalized.delivery ? { delivery: finalized.delivery } : {}) },
+      body: {
+        error: outcome.error,
+        ...(finalized.retryable ? { retryable: true } : {}),
+        ...(finalized.delivery ? { delivery: finalized.delivery } : {}),
+      },
     }
   }
   if (outcome.kind === 'idempotency_mismatch') {
@@ -338,7 +389,11 @@ export async function sendManualEmail(params: {
   if (outcome.kind === 'config_error') {
     return {
       status: 502,
-      body: { error: outcome.error, ...(finalized.delivery ? { delivery: finalized.delivery } : {}) },
+      body: {
+        error: outcome.error,
+        ...(finalized.retryable ? { retryable: true } : {}),
+        ...(finalized.delivery ? { delivery: finalized.delivery } : {}),
+      },
     }
   }
   return {

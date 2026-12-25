@@ -192,15 +192,18 @@ export default {
       }
     }
 
-    // Worker-side pre-DO guards for public share endpoints (token format, size, IP limit).
+    // Worker-side pre-DO guards for public share endpoints (token format, method, size, IP limit).
     let forwarded = request
-    if (url.pathname.startsWith('/api/shared-invoice/') && request.method === 'GET') {
+    if (url.pathname.startsWith('/api/shared-invoice/')) {
       const token = url.pathname.slice('/api/shared-invoice/'.length)
       if (!PUBLIC_TOKEN_RE.test(token)) {
         return applyHeaders(
           Response.json({ error: 'This invoice is no longer available.' }, { status: 404 }),
           url.pathname,
         )
+      }
+      if (request.method !== 'GET') {
+        return applyHeaders(new Response(null, { status: 405, headers: { Allow: 'GET' } }), url.pathname)
       }
       if (!allowPublicReadIp(request)) {
         return applyHeaders(
@@ -210,13 +213,24 @@ export default {
       }
     } else if (url.pathname.startsWith('/api/shared-estimate/')) {
       const rest = url.pathname.slice('/api/shared-estimate/'.length)
-      if (request.method === 'GET') {
-        if (!PUBLIC_TOKEN_RE.test(rest)) {
+      if (rest.endsWith('/respond')) {
+        const token = rest.slice(0, -'/respond'.length)
+        if (!PUBLIC_TOKEN_RE.test(token)) {
           return applyHeaders(
             Response.json({ error: 'This estimate is no longer available.' }, { status: 404 }),
             url.pathname,
           )
         }
+        if (request.method !== 'POST') {
+          return applyHeaders(new Response(null, { status: 405, headers: { Allow: 'POST' } }), url.pathname)
+        }
+        const guarded = await guardPublicRespond(request, url, token, 'This estimate is no longer available.')
+        if (!guarded.ok) return guarded.response
+        forwarded = guarded.request
+      } else if (PUBLIC_TOKEN_RE.test(rest)) {
+        if (request.method !== 'GET') {
+          return applyHeaders(new Response(null, { status: 405, headers: { Allow: 'GET' } }), url.pathname)
+        }
         if (!allowPublicReadIp(request)) {
           return applyHeaders(
             Response.json(
@@ -226,32 +240,25 @@ export default {
             url.pathname,
           )
         }
-      } else if (request.method === 'POST' && rest.endsWith('/respond')) {
-        const token = rest.slice(0, -'/respond'.length)
-        const guarded = await guardPublicRespond(request, url, token, 'This estimate is no longer available.')
-        if (!guarded.ok) return guarded.response
-        forwarded = guarded.request
+      } else {
+        return applyHeaders(
+          Response.json({ error: 'This estimate is no longer available.' }, { status: 404 }),
+          url.pathname,
+        )
       }
     } else if (url.pathname.startsWith('/api/portal/')) {
       const rest = url.pathname.slice('/api/portal/'.length)
-      if (request.method === 'GET') {
-        if (!PUBLIC_TOKEN_RE.test(rest)) {
+      if (rest.endsWith('/respond')) {
+        const token = rest.slice(0, -'/respond'.length)
+        if (!PUBLIC_TOKEN_RE.test(token)) {
           return applyHeaders(
             Response.json({ error: 'This client portal is no longer available.' }, { status: 404 }),
             url.pathname,
           )
         }
-        if (!allowPublicReadIp(request)) {
-          return applyHeaders(
-            Response.json(
-              { error: 'Too many requests. Please wait a moment and try again.' },
-              { status: 429 },
-            ),
-            url.pathname,
-          )
+        if (request.method !== 'POST') {
+          return applyHeaders(new Response(null, { status: 405, headers: { Allow: 'POST' } }), url.pathname)
         }
-      } else if (request.method === 'POST' && rest.endsWith('/respond')) {
-        const token = rest.slice(0, -'/respond'.length)
         const guarded = await guardPublicRespond(
           request,
           url,
@@ -260,6 +267,24 @@ export default {
         )
         if (!guarded.ok) return guarded.response
         forwarded = guarded.request
+      } else if (PUBLIC_TOKEN_RE.test(rest)) {
+        if (request.method !== 'GET') {
+          return applyHeaders(new Response(null, { status: 405, headers: { Allow: 'GET' } }), url.pathname)
+        }
+        if (!allowPublicReadIp(request)) {
+          return applyHeaders(
+            Response.json(
+              { error: 'Too many requests. Please wait a moment and try again.' },
+              { status: 429 },
+            ),
+            url.pathname,
+          )
+        }
+      } else {
+        return applyHeaders(
+          Response.json({ error: 'This client portal is no longer available.' }, { status: 404 }),
+          url.pathname,
+        )
       }
     }
 

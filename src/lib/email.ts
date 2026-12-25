@@ -8,6 +8,16 @@ export const MAX_EMAIL_BODY_LENGTH = 10_000
 const FORBIDDEN_HEADER_RE = /[\p{Cc}\u2028\u2029]/u
 const BARE_EMAIL_FORBIDDEN_RE = /[\p{Cc}\s\u2028\u2029,;<>?&]/u
 const BARE_EMAIL_SHAPE_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const RFC5322_SPECIALS_RE = /[()<>@,;:\\".[\]]/
+
+function wellFormed(value: string): string {
+  const fn = (value as string & { toWellFormed?: () => string }).toWellFormed
+  return typeof fn === 'function' ? fn.call(value) : value
+}
+
+function sliceCodePoints(value: string, max: number): string {
+  return Array.from(wellFormed(value)).slice(0, max).join('')
+}
 
 export function hasForbiddenHeaderChars(value: string): boolean {
   return FORBIDDEN_HEADER_RE.test(value)
@@ -22,32 +32,36 @@ export function isValidBareEmail(raw: string): boolean {
 }
 
 export function sanitizeEmailHeaderText(raw: string, maxLen = MAX_EMAIL_SUBJECT_LENGTH): string {
-  return raw
+  const collapsed = raw
     .replace(/[\p{Cc}\u2028\u2029]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, maxLen)
+  return sliceCodePoints(collapsed, maxLen)
 }
 
 export function sanitizeDisplayName(raw: string): string {
-  return raw
+  const collapsed = raw
     .replace(/[\p{Cc}\u2028\u2029"<>\\,;]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 80)
+  return sliceCodePoints(collapsed, 80)
 }
 
 export function formatFromHeader(displayName: string, bareEmail: string): string {
   const email = bareEmail.trim()
   if (!isValidBareEmail(email)) throw new Error('Invalid sender email address')
   const name = sanitizeDisplayName(displayName)
-  const header = name ? `${name} <${email}>` : email
+  const formattedName =
+    name && RFC5322_SPECIALS_RE.test(name)
+      ? `"${name.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
+      : name
+  const header = formattedName ? `${formattedName} <${email}>` : email
   if (hasForbiddenHeaderChars(header)) throw new Error('Invalid sender header')
   return header
 }
 
 export function normalizeEmailBody(raw: string): string {
-  return raw
+  return wellFormed(raw)
     .replace(/\r\n?/g, '\n')
     .replace(/[\u2028\u2029]/g, '\n')
     .replace(/\p{Cc}/gu, (ch) => (ch === '\n' || ch === '\t' ? ch : ''))
@@ -59,15 +73,23 @@ export function buildMailtoHref({ to, subject, body }: { to: string; subject: st
   tooLong: boolean
 } {
   const cleanTo = to.trim()
-  const recipient = cleanTo && isValidBareEmail(cleanTo) ? cleanTo : ''
-  const cleanSubject = sanitizeEmailHeaderText(subject)
-  const cleanBody = normalizeEmailBody(body).replaceAll('\n', '\r\n')
+  const recipient =
+    cleanTo && isValidBareEmail(cleanTo) ? encodeURIComponent(wellFormed(cleanTo)).replaceAll('%40', '@') : ''
+  const cleanSubject = wellFormed(sanitizeEmailHeaderText(subject))
+  const cleanBody = wellFormed(normalizeEmailBody(body).replaceAll('\n', '\r\n'))
   const params: string[] = []
   if (cleanSubject) params.push('subject=' + encodeURIComponent(cleanSubject))
   if (cleanBody) params.push('body=' + encodeURIComponent(cleanBody))
   const query = params.length ? '?' + params.join('&') : ''
   const href = `mailto:${recipient}${query}`
   return { href, tooLong: href.length > MAX_MAILTO_LENGTH }
+}
+
+/** Extracts the embedded payment link from an overdue reminder body (before any Payment instructions section). */
+export function extractReminderPaymentUrl(text: string): string {
+  const beforeInstructions = text.split('\nPayment instructions:\n', 1)[0] ?? text
+  const match = beforeInstructions.match(/^Pay (?:invoice )?online: (\S+)$/m)
+  return match ? match[1] : ''
 }
 
 function senderLabel(
@@ -82,11 +104,9 @@ function senderLabel(
 
 function formatIsoDate(iso: string): string {
   if (!iso) return ''
-  try {
-    return new Date(iso.slice(0, 10)).toLocaleDateString('en-US', { dateStyle: 'medium', timeZone: 'UTC' })
-  } catch {
-    return iso
-  }
+  const d = new Date(iso.slice(0, 10))
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleDateString('en-US', { dateStyle: 'medium', timeZone: 'UTC' })
 }
 
 export function buildInvoiceEmailDraft({
@@ -127,7 +147,7 @@ export function buildInvoiceEmailDraft({
     lines.push(
       `Invoice ${num} has a remaining balance of ${balance} (total ${total})${due ? `, due ${due}` : ''}.`,
     )
-  } else if (invoice.balanceDueCents === 0) {
+  } else if (invoice.amountCents > 0 && invoice.balanceDueCents === 0) {
     lines.push(`Invoice ${num} (${total}) is paid in full.`)
   } else {
     lines.push(`Invoice ${num} for ${balance}${due ? ` is due on ${due}` : ' is ready'}.`)
@@ -206,13 +226,13 @@ export function buildOverdueReminderEmail({
   )
   if (paymentUrl) {
     lines.push('')
-    lines.push(`Pay online: ${paymentUrl}`)
+    lines.push(`Pay invoice online: ${paymentUrl}`)
   }
   const cleanDetails = normalizeEmailBody(invoice.details)
   if (cleanDetails) {
     lines.push('')
     lines.push('Payment instructions:')
-    lines.push(cleanDetails.slice(0, 2000))
+    lines.push(sliceCodePoints(cleanDetails, 2000))
   }
   lines.push('')
   lines.push('If you have already sent payment, please disregard this note.')

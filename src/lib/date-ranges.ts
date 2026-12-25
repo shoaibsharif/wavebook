@@ -12,9 +12,38 @@ export type RangePresetKey =
 
 const DAY = 86_400_000
 const isoDay = (date: Date) => date.toISOString().slice(0, 10)
+const localTodayFormatters = new Map<string, Intl.DateTimeFormat>()
+const dateTimePartFormatters = new Map<string, Intl.DateTimeFormat>()
+
+function getLocalTodayFormatter(timeZone: string) {
+  let fmt = localTodayFormatters.get(timeZone)
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('sv-SE', { timeZone })
+    localTodayFormatters.set(timeZone, fmt)
+  }
+  return fmt
+}
+
+function getDateTimePartFormatter(timeZone: string) {
+  let fmt = dateTimePartFormatters.get(timeZone)
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    })
+    dateTimePartFormatters.set(timeZone, fmt)
+  }
+  return fmt
+}
 
 export function localToday(timeZone: string, now: Date | number | string = Date.now()): string {
-  return new Intl.DateTimeFormat('sv-SE', { timeZone }).format(now instanceof Date ? now : new Date(now))
+  return getLocalTodayFormatter(timeZone).format(now instanceof Date ? now : new Date(now))
 }
 
 export type LocalDateTimeParts = {
@@ -28,16 +57,7 @@ export type LocalDateTimeParts = {
 }
 
 export function localDateTimeParts(epochMs: number, timeZone: string): LocalDateTimeParts {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(new Date(epochMs))
+  const parts = getDateTimePartFormatter(timeZone).formatToParts(new Date(epochMs))
   const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0)
   const year = get('year')
   const month = get('month')

@@ -40,8 +40,9 @@ function optionalLocalEmailEnv(mode: string): Record<string, ReturnType<typeof b
   const apiKey = process.env.RESEND_API_KEY?.trim() || devVars.RESEND_API_KEY?.trim()
   const emailFrom = process.env.WAVEBOOK_EMAIL_FROM?.trim() || devVars.WAVEBOOK_EMAIL_FROM?.trim()
   const resendUrl = isTest ? process.env.WAVEBOOK_RESEND_URL?.trim() : undefined
-  if (apiKey) out.RESEND_API_KEY = bindings.text(apiKey)
-  if (emailFrom) out.WAVEBOOK_EMAIL_FROM = bindings.text(emailFrom)
+  // P2-S8: Never bind RESEND_API_KEY in test-* workspaces unless WAVEBOOK_RESEND_URL is also set.
+  if (apiKey && (!isTest || resendUrl)) out.RESEND_API_KEY = bindings.text(apiKey)
+  if (emailFrom && (!isTest || resendUrl)) out.WAVEBOOK_EMAIL_FROM = bindings.text(emailFrom)
   if (resendUrl) out.WAVEBOOK_RESEND_URL = bindings.text(resendUrl)
   return out
 }

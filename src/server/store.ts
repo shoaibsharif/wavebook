@@ -6,7 +6,12 @@ import {
   localToday,
   zonedLocalHourToUtcMs,
 } from '../lib/date-ranges'
-import { buildOverdueReminderEmail, formatFromHeader, isValidBareEmail } from '../lib/email'
+import {
+  buildOverdueReminderEmail,
+  extractReminderPaymentUrl,
+  formatFromHeader,
+  isValidBareEmail,
+} from '../lib/email'
 import {
   buildExpenseInvoiceLines,
   computeMileageCents,
@@ -737,12 +742,14 @@ export class Store {
     this.setSetting('email_health', health)
   }
 
-  alarmBackoff(): AlarmBackoffState {
-    return this.setting<AlarmBackoffState>('alarm_backoff', { streak: 0, nextAllowedAtMs: 0 })
+  alarmBackoff(source: 'recurring' | 'reminders'): AlarmBackoffState {
+    const key = source === 'recurring' ? 'recurring_backoff' : 'reminder_backoff'
+    return this.setting<AlarmBackoffState>(key, { streak: 0, nextAllowedAtMs: 0 })
   }
 
-  setAlarmBackoff(state: AlarmBackoffState) {
-    this.setSetting('alarm_backoff', state)
+  setAlarmBackoff(source: 'recurring' | 'reminders', state: AlarmBackoffState) {
+    const key = source === 'recurring' ? 'recurring_backoff' : 'reminder_backoff'
+    this.setSetting(key, state)
   }
 
   private billing(): BillingProfile {
@@ -892,7 +899,7 @@ export class Store {
     ).map((r) => r.category)
   }
 
-  private emailDeliveries(): EmailDelivery[] {
+  private emailDeliveries(nowMs = Date.now()): EmailDelivery[] {
     type DeliveryRow = {
       id: string
       documentKind: 'invoice' | 'estimate'
@@ -903,26 +910,57 @@ export class Store {
       status: EmailDeliveryStatus
       errorMessage: string
       reminderStep: number | null
+      firstAttemptAt: string | null
       createdAt: string
       sentAt: string | null
     }
     return this.q<DeliveryRow>(
       `SELECT id, document_kind AS documentKind, document_id AS documentId, kind, recipient, subject, status,
-       error_message AS errorMessage, reminder_step AS reminderStep, created_at AS createdAt, sent_at AS sentAt
+       error_message AS errorMessage, reminder_step AS reminderStep, first_attempt_at AS firstAttemptAt,
+       created_at AS createdAt, sent_at AS sentAt
        FROM wb_email_deliveries ORDER BY created_at DESC, rowid DESC LIMIT 500`,
-    ).map((r) => ({
-      id: r.id,
-      documentKind: r.documentKind,
-      documentId: r.documentId,
-      kind: r.kind,
-      recipient: r.recipient,
-      subject: r.subject,
-      status: r.status,
-      ...(r.errorMessage ? { errorMessage: r.errorMessage } : {}),
-      ...(r.reminderStep !== null ? { reminderStep: r.reminderStep } : {}),
-      createdAt: r.createdAt,
-      ...(r.sentAt ? { sentAt: r.sentAt } : {}),
-    }))
+    ).map((r) => {
+      const firstMs = r.firstAttemptAt ? Date.parse(r.firstAttemptAt) : NaN
+      const expiredPending =
+        r.kind === 'manual_send' &&
+        r.status === 'pending' &&
+        Number.isFinite(firstMs) &&
+        nowMs - firstMs >= REMINDER_IDEMPOTENCY_WINDOW_MS
+      const status: EmailDeliveryStatus = expiredPending ? 'unknown' : r.status
+      const errorMessage = expiredPending
+        ? r.errorMessage || 'Delivery could not be confirmed within the 23-hour retry window.'
+        : r.errorMessage
+      return {
+        id: r.id,
+        documentKind: r.documentKind,
+        documentId: r.documentId,
+        kind: r.kind,
+        recipient: r.recipient,
+        subject: r.subject,
+        status,
+        ...(errorMessage ? { errorMessage } : {}),
+        ...(r.reminderStep !== null ? { reminderStep: r.reminderStep } : {}),
+        createdAt: r.createdAt,
+        ...(r.sentAt ? { sentAt: r.sentAt } : {}),
+      }
+    })
+  }
+
+  reapExpiredManualDeliveries(nowMs = Date.now()): number {
+    const cutoffIso = new Date(nowMs - REMINDER_IDEMPOTENCY_WINDOW_MS).toISOString()
+    return this.storage.transactionSync(() => {
+      this.q(
+        `UPDATE wb_email_deliveries
+         SET status='unknown', claim_id=NULL, claimed_at=NULL,
+             error_message='Delivery could not be confirmed within the 23-hour retry window.'
+         WHERE kind='manual_send' AND status='pending'
+           AND first_attempt_at IS NOT NULL AND first_attempt_at <= ?`,
+        cutoffIso,
+      )
+      const count = Number(this.one<{ n: number }>('SELECT changes() AS n')?.n ?? 0)
+      if (count > 0) this.setMeta('revision', this.meta('revision') + 1)
+      return count
+    })
   }
 
   read(runtimeCapabilities?: { emailConfigured: boolean; envEmailFrom: string }): Workspace {
@@ -1056,8 +1094,16 @@ export class Store {
       invoiceQuery + ` WHERE i.client_id=? AND i.status='issued' ORDER BY i.rowid DESC`,
       client.id,
     )
+    const clientPayments = this.q<InvoicePayment>(
+      `SELECT p.id, p.invoice_id AS invoiceId, p.amount_cents AS amountCents, p.paid_at AS paidAt, p.method, p.note
+       FROM wb_invoice_payments p
+       JOIN wb_invoices i ON i.id = p.invoice_id
+       WHERE i.client_id=? AND i.status='issued'
+       ORDER BY p.paid_at, p.rowid`,
+      client.id,
+    )
     const allPayments = new Map<string, InvoicePayment[]>()
-    for (const p of this.payments()) {
+    for (const p of clientPayments) {
       const list = allPayments.get(p.invoiceId) ?? []
       list.push(p)
       allPayments.set(p.invoiceId, list)
@@ -1431,10 +1477,16 @@ export class Store {
   nextWakeAt(nowMs = Date.now(), options?: { emailReady?: boolean }): number | null {
     const candidates: number[] = []
     const recurringWake = this.nextRecurringWakeAt()
-    if (recurringWake !== null) candidates.push(recurringWake)
+    if (recurringWake !== null) {
+      const recBackoff = this.alarmBackoff('recurring')
+      candidates.push(Math.max(recurringWake, recBackoff.nextAllowedAtMs))
+    }
     if (options?.emailReady) {
       const reminderWake = this.nextReminderWakeAt(nowMs)
-      if (reminderWake !== null) candidates.push(reminderWake)
+      if (reminderWake !== null) {
+        const remBackoff = this.alarmBackoff('reminders')
+        candidates.push(Math.max(reminderWake, remBackoff.nextAllowedAtMs))
+      }
     }
     return candidates.length ? Math.min(...candidates) : null
   }
@@ -1483,7 +1535,7 @@ export class Store {
       for (const row of rows) {
         const inv = toInvoice(row, [], [], paymentsByInvoice.get(row.id) ?? [])
         if (inv.balanceDueCents <= 0) continue
-        const email = inv.clientId ? (clientEmails.get(inv.clientId) ?? '') : ''
+        const email = inv.clientId ? (clientEmails.get(inv.clientId)?.trim() ?? '') : ''
         if (!isValidBareEmail(email)) continue
         const dueDate = inv.design.dueDate
         if (!dueDate || !isIsoDay(dueDate)) continue
@@ -1679,11 +1731,13 @@ export class Store {
           }
         }
         // Stale pending < 23h with matching payload hash: reclaim and resend with same Idempotency-Key.
+        // Ensure claimed_at is strictly greater than first_attempt_at even under frozen clocks (P1-B1).
         const claimId = newId()
+        const reclaimedIso = new Date(Math.max(nowMs, firstMs + 1)).toISOString()
         this.q(
           `UPDATE wb_email_deliveries SET claim_id=?, claimed_at=? WHERE id=? AND status='pending'`,
           claimId,
-          nowIso,
+          reclaimedIso,
           existing.id,
         )
         return { state: 'claimed', deliveryId: existing.id, claimId }
@@ -1716,6 +1770,7 @@ export class Store {
         nowIso,
         nowIso,
       )
+      this.setMeta('revision', this.meta('revision') + 1)
       return { state: 'claimed', deliveryId, claimId }
     })
   }
@@ -1727,12 +1782,22 @@ export class Store {
     documentId: string
     outcome: ReminderFinalizeInput
     nowMs?: number
-  }): { applied: boolean; delivery: EmailDelivery | undefined } {
+  }): { applied: boolean; delivery: EmailDelivery | undefined; retryable: boolean } {
     const nowMs = params.nowMs ?? Date.now()
     const nowIso = new Date(nowMs).toISOString()
     const today = this.today(nowMs)
     return this.storage.transactionSync(() => {
       const changed = () => Number(this.one<{ n: number }>('SELECT changes() AS n')?.n ?? 0)
+      const pendingRow = this.one<{ firstAttemptAt: string | null; claimedAt: string | null }>(
+        `SELECT first_attempt_at AS firstAttemptAt, claimed_at AS claimedAt
+         FROM wb_email_deliveries WHERE id=? AND claim_id=? AND status='pending'`,
+        params.deliveryId,
+        params.claimId,
+      )
+      if (!pendingRow) {
+        return { applied: false, delivery: this.getDeliveryById(params.deliveryId), retryable: false }
+      }
+      const priorAmbiguous = !!pendingRow.firstAttemptAt && pendingRow.firstAttemptAt !== pendingRow.claimedAt
       const { outcome } = params
       if (outcome.kind === 'sent') {
         this.q(
@@ -1744,7 +1809,9 @@ export class Store {
           params.deliveryId,
           params.claimId,
         )
-        if (changed() === 0) return { applied: false, delivery: this.getDeliveryById(params.deliveryId) }
+        if (changed() === 0) {
+          return { applied: false, delivery: this.getDeliveryById(params.deliveryId), retryable: false }
+        }
         if (params.documentKind === 'invoice') {
           this.q(
             `UPDATE wb_invoices SET sent_at=coalesce(sent_at,?), revision=revision+1 WHERE id=?`,
@@ -1758,7 +1825,13 @@ export class Store {
             if (est.status === 'draft') {
               const design = { ...est.design }
               design.issueDate ||= today
-              const number = this.estimateNumber(design.customNumber)
+              let number: string
+              try {
+                number = this.estimateNumber(design.customNumber)
+              } catch {
+                // Never roll back a confirmed sent delivery if a custom number collided in flight (P1-S4).
+                number = this.estimateNumber('')
+              }
               this.q(
                 `UPDATE wb_estimates SET status='sent', number=?, sent_at=?, design=?, revision=revision+1 WHERE id=?`,
                 number,
@@ -1778,24 +1851,37 @@ export class Store {
         const health = this.emailHealth()
         if (health.configError || health.quotaDeferUntil) this.setEmailHealth({})
         this.setMeta('revision', this.meta('revision') + 1)
-        return { applied: true, delivery: this.getDeliveryById(params.deliveryId) }
+        return { applied: true, delivery: this.getDeliveryById(params.deliveryId), retryable: false }
       }
 
       if (
-        outcome.kind === 'rejected' ||
         outcome.kind === 'config_error' ||
         outcome.kind === 'rate_limited' ||
         outcome.kind === 'quota_exceeded'
       ) {
-        this.q(
-          `UPDATE wb_email_deliveries
-           SET status='failed', claim_id=NULL, error_message=?
-           WHERE id=? AND claim_id=? AND status='pending'`,
-          outcome.error,
-          params.deliveryId,
-          params.claimId,
-        )
-        if (changed() === 0) return { applied: false, delivery: this.getDeliveryById(params.deliveryId) }
+        if (priorAmbiguous) {
+          // Preserve pending so owner can safely retry with the SAME requestId/Idempotency-Key (P1-B1).
+          this.q(
+            `UPDATE wb_email_deliveries
+             SET claim_id=NULL, claimed_at=NULL, error_message=?
+             WHERE id=? AND claim_id=? AND status='pending'`,
+            outcome.error,
+            params.deliveryId,
+            params.claimId,
+          )
+        } else {
+          this.q(
+            `UPDATE wb_email_deliveries
+             SET status='failed', claim_id=NULL, error_message=?
+             WHERE id=? AND claim_id=? AND status='pending'`,
+            outcome.error,
+            params.deliveryId,
+            params.claimId,
+          )
+        }
+        if (changed() === 0) {
+          return { applied: false, delivery: this.getDeliveryById(params.deliveryId), retryable: false }
+        }
         if (outcome.kind === 'config_error') {
           this.setEmailHealth({ ...this.emailHealth(), configError: { message: outcome.error, at: nowIso } })
         } else if (outcome.kind === 'quota_exceeded') {
@@ -1805,7 +1891,32 @@ export class Store {
           })
         }
         this.setMeta('revision', this.meta('revision') + 1)
-        return { applied: true, delivery: this.getDeliveryById(params.deliveryId) }
+        return {
+          applied: true,
+          delivery: this.getDeliveryById(params.deliveryId),
+          retryable: priorAmbiguous,
+        }
+      }
+
+      if (outcome.kind === 'rejected') {
+        const nextStatus: EmailDeliveryStatus = priorAmbiguous ? 'unknown' : 'failed'
+        const message = priorAmbiguous
+          ? `Delivery could not be confirmed after an earlier uncertain attempt: ${outcome.error}`
+          : outcome.error
+        this.q(
+          `UPDATE wb_email_deliveries
+           SET status=?, claim_id=NULL, error_message=?
+           WHERE id=? AND claim_id=? AND status='pending'`,
+          nextStatus,
+          message,
+          params.deliveryId,
+          params.claimId,
+        )
+        if (changed() === 0) {
+          return { applied: false, delivery: this.getDeliveryById(params.deliveryId), retryable: false }
+        }
+        this.setMeta('revision', this.meta('revision') + 1)
+        return { applied: true, delivery: this.getDeliveryById(params.deliveryId), retryable: false }
       }
 
       if (outcome.kind === 'idempotency_mismatch') {
@@ -1817,9 +1928,11 @@ export class Store {
           params.deliveryId,
           params.claimId,
         )
-        if (changed() === 0) return { applied: false, delivery: this.getDeliveryById(params.deliveryId) }
+        if (changed() === 0) {
+          return { applied: false, delivery: this.getDeliveryById(params.deliveryId), retryable: false }
+        }
         this.setMeta('revision', this.meta('revision') + 1)
-        return { applied: true, delivery: this.getDeliveryById(params.deliveryId) }
+        return { applied: true, delivery: this.getDeliveryById(params.deliveryId), retryable: false }
       }
 
       // Ambiguous (5xx / timeout / network) or 409 concurrent_conflict: keep 'pending' and clear active lease so retry with same requestId succeeds.
@@ -1831,9 +1944,11 @@ export class Store {
         params.deliveryId,
         params.claimId,
       )
-      if (changed() === 0) return { applied: false, delivery: this.getDeliveryById(params.deliveryId) }
+      if (changed() === 0) {
+        return { applied: false, delivery: this.getDeliveryById(params.deliveryId), retryable: false }
+      }
       this.setMeta('revision', this.meta('revision') + 1)
-      return { applied: true, delivery: this.getDeliveryById(params.deliveryId) }
+      return { applied: true, delivery: this.getDeliveryById(params.deliveryId), retryable: true }
     })
   }
 
@@ -1885,33 +2000,17 @@ export class Store {
         const currentRecipient = client?.email?.trim() ?? ''
         const currentDueDate = inv?.design.dueDate ?? ''
 
-        // Re-check eligibility first: paid, paused, deleted, or reminders disabled -> cancelled.
+        // Re-check eligibility first: paid, paused, deleted, invalid recipient, or reminders disabled.
         if (
           !inv ||
           inv.status !== 'issued' ||
           currentBalance <= 0 ||
           inv.remindersPaused ||
-          !billing.reminders.enabled
-        ) {
-          this.q(
-            `UPDATE wb_invoice_reminders
-             SET status='cancelled', claim_id=NULL, next_attempt_at=NULL,
-             last_error='Cancelled because invoice is paid, paused, or reminders were disabled.'
-             WHERE id=? AND status='pending'`,
-            row.id,
-          )
-          this.setMeta('revision', this.meta('revision') + 1)
-          continue
-        }
-
-        // Balance, recipient, or due date changed since initial snapshot.
-        if (
-          currentBalance !== row.expectedBalanceCents ||
-          currentRecipient !== row.recipient ||
-          currentDueDate !== row.dueDate
+          !billing.reminders.enabled ||
+          !isValidBareEmail(currentRecipient)
         ) {
           if (hadAmbiguous) {
-            const msg = 'Invoice balance, due date, or recipient changed after an ambiguous delivery attempt.'
+            const msg = 'Delivery could not be confirmed before the invoice became ineligible for reminders.'
             this.q(
               `UPDATE wb_invoice_reminders
                SET status='unknown', claim_id=NULL, next_attempt_at=NULL, last_error=?
@@ -1929,10 +2028,65 @@ export class Store {
               msg,
               nowIso,
             )
-            this.setMeta('revision', this.meta('revision') + 1)
           } else {
-            this.q('DELETE FROM wb_invoice_reminders WHERE id=? AND status=?', row.id, 'pending')
+            this.q(
+              `UPDATE wb_invoice_reminders
+               SET status='cancelled', claim_id=NULL, next_attempt_at=NULL,
+               last_error='Cancelled because invoice is paid, paused, or reminders were disabled.'
+               WHERE id=? AND status='pending'`,
+              row.id,
+            )
           }
+          this.setMeta('revision', this.meta('revision') + 1)
+          continue
+        }
+
+        // Non-ambiguous pending retry (e.g. after 429 rate limit): delete so Pass 2 rebuilds fresh payload & window (P1-S1).
+        if (!hadAmbiguous) {
+          this.q('DELETE FROM wb_invoice_reminders WHERE id=? AND status=?', row.id, 'pending')
+          continue
+        }
+
+        // Ambiguous row: check for balance, recipient, due date, sender, replyTo, or payment URL drift (P1-S1/S2).
+        let storedPayload: { from?: string; replyTo?: string; text?: string } = {}
+        try {
+          storedPayload = JSON.parse(row.payloadJson) as { from?: string; replyTo?: string; text?: string }
+        } catch {
+          storedPayload = {}
+        }
+        const currentFrom = formatFromHeader(billing.businessName, sender.fromEmail)
+        const currentReplyTo = sender.replyTo || undefined
+        const currentPayUrl = resolveInvoicePaymentUrl(inv, billing) ?? ''
+        const storedPayUrl = extractReminderPaymentUrl(storedPayload.text ?? '')
+
+        if (
+          currentBalance !== row.expectedBalanceCents ||
+          currentRecipient !== row.recipient ||
+          currentDueDate !== row.dueDate ||
+          currentFrom !== (storedPayload.from ?? '') ||
+          currentReplyTo !== storedPayload.replyTo ||
+          currentPayUrl !== storedPayUrl
+        ) {
+          const msg =
+            'Invoice balance, due date, payment link, sender, or recipient changed after an ambiguous delivery attempt.'
+          this.q(
+            `UPDATE wb_invoice_reminders
+             SET status='unknown', claim_id=NULL, next_attempt_at=NULL, last_error=?
+             WHERE id=? AND status='pending'`,
+            msg,
+            row.id,
+          )
+          this.insertReminderDelivery(
+            row.invoiceId,
+            row.recipient,
+            row.payloadJson,
+            'unknown',
+            row.reminderStep,
+            '',
+            msg,
+            nowIso,
+          )
+          this.setMeta('revision', this.meta('revision') + 1)
           continue
         }
 
@@ -2282,11 +2436,16 @@ export class Store {
       }
 
       if (outcome.kind === 'rejected') {
+        const terminal: EmailDeliveryStatus = claim.hadAmbiguousAttempt ? 'unknown' : 'failed'
+        const message = claim.hadAmbiguousAttempt
+          ? `Delivery could not be confirmed after an earlier uncertain attempt: ${outcome.error}`
+          : outcome.error
         this.q(
           `UPDATE wb_invoice_reminders
-           SET status='failed', claim_id=NULL, next_attempt_at=NULL, last_error=?
+           SET status=?, claim_id=NULL, next_attempt_at=NULL, last_error=?
            WHERE id=? AND claim_id=? AND status='pending'`,
-          outcome.error,
+          terminal,
+          message,
           claim.id,
           claim.claimId,
         )
@@ -2295,10 +2454,10 @@ export class Store {
           claim.invoiceId,
           claim.payload.to,
           payloadJson,
-          'failed',
+          terminal,
           claim.reminderStep,
           '',
-          outcome.error,
+          message,
           nowIso,
         )
         this.setMeta('revision', this.meta('revision') + 1)
@@ -2857,13 +3016,23 @@ export class Store {
         const prev = this.billing()
         const { reminders: remPatch, ...restPatch } = a.billing
         const nextEnabled = remPatch?.enabled ?? prev.reminders.enabled
-        const enabledNow = nextEnabled && (!prev.reminders.enabled || !prev.reminders.activeFrom)
+        const nextDays =
+          remPatch?.daysAfterDue !== undefined ? [...remPatch.daysAfterDue] : [...prev.reminders.daysAfterDue]
+        const daysChanged =
+          nextDays.length !== prev.reminders.daysAfterDue.length ||
+          nextDays.some((step, i) => step !== prev.reminders.daysAfterDue[i])
+        const resetActiveFrom =
+          nextEnabled && (!prev.reminders.enabled || !prev.reminders.activeFrom || daysChanged)
         const nextReminders = {
           ...prev.reminders,
-          ...(remPatch?.daysAfterDue !== undefined ? { daysAfterDue: [...remPatch.daysAfterDue] } : {}),
+          daysAfterDue: nextDays,
           ...(remPatch?.sendHourLocal !== undefined ? { sendHourLocal: remPatch.sendHourLocal } : {}),
           enabled: nextEnabled,
-          activeFrom: enabledNow ? this.today(Date.now()) : prev.reminders.activeFrom,
+          activeFrom: nextEnabled
+            ? resetActiveFrom
+              ? this.today(Date.now())
+              : prev.reminders.activeFrom
+            : '',
         }
         const nextBilling: BillingProfile = {
           ...prev,
@@ -4083,12 +4252,10 @@ export class Store {
       }
       if (
         this.one(
-          `SELECT 1 FROM wb_settings WHERE key NOT IN ('alarm_timezone','email_health','alarm_backoff') LIMIT 1`,
+          `SELECT 1 FROM wb_settings WHERE key NOT IN ('alarm_timezone','email_health','alarm_backoff','recurring_backoff','reminder_backoff') LIMIT 1`,
         )
       )
         throw new InputError('Restore requires an empty workspace')
-      // Explicitly guarantee no portal links or stale email health survive restore.
-      this.q('DELETE FROM wb_client_links')
       for (const c of backup.clients) this.saveClient(c)
       for (const p of backup.projects) this.saveProject(p)
       for (const s of backup.services) this.saveService(s)
@@ -4110,7 +4277,8 @@ export class Store {
       this.setSetting('billing', safeBilling)
       this.setSetting('timer', backup.timer)
       this.setEmailHealth({})
-      this.setAlarmBackoff({ streak: 0, nextAllowedAtMs: 0 })
+      this.setAlarmBackoff('recurring', { streak: 0, nextAllowedAtMs: 0 })
+      this.setAlarmBackoff('reminders', { streak: 0, nextAllowedAtMs: 0 })
       this.setMeta('invoiceSeq', backup.invoiceSeq)
       let estimateSeq = backup.estimateSeq
       for (const est of backup.estimates) {

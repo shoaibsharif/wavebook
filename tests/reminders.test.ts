@@ -283,8 +283,9 @@ test('reminders enforce B3 exact payload retry, 23h unknown cutoff, reclaim elig
   assert.equal(sentPayloads.length, countBeforeCancel)
   assert.equal(
     storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(inv3)?.status,
-    'cancelled',
+    'unknown',
   )
+  assert.equal(store.read().emailDeliveries.find((d) => d.documentId === inv3)?.status, 'unknown')
 })
 
 test('reminders handle B4 Resend error classification (429 rate/quota, 401/403 configError, 409, 422) and 10/tick batch cap', async (t) => {

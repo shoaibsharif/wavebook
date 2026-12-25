@@ -60,13 +60,16 @@ const authRoutes = new Set([
 const MAX_SAFE_ALARM_MS = Date.UTC(2150, 0, 1)
 const ALARM_FLOOR_MS = 60_000
 const MAX_ALARM_BACKOFF_MS = 3_600_000
-const rearmOps = new Set([
+const recurringRearmOps = new Set([
   'createRecurring',
   'updateRecurring',
   'setRecurringActive',
   'runRecurringNow',
   'deleteRecurring',
   'editClient',
+])
+const rearmOps = new Set([
+  ...recurringRearmOps,
   'updateBilling',
   'issueInvoice',
   'editDraft',
@@ -104,19 +107,7 @@ export class WorkspaceObject extends DurableObject<Env> {
     // Reconcile DO alarm on startup so timezone changes or newly added RESEND_API_KEY arm without waiting for a write.
     void this.ctx.blockConcurrencyWhile(async () => {
       try {
-        const nowMs = Date.now()
-        const emailReady = this.emailSender().ready
-        const wakeAt = this.store.nextWakeAt(nowMs, { emailReady })
-        const current = await this.ctx.storage.getAlarm()
-        const savedTz = this.store.alarmTimeZone()
-        const desired = wakeAt !== null ? Math.min(Math.max(wakeAt, nowMs + 1_000), MAX_SAFE_ALARM_MS) : null
-        const needsUpdate =
-          savedTz !== this.timeZone ||
-          (desired === null && current !== null) ||
-          (desired !== null && (current === null || Math.abs(current - desired) > 1_000))
-        if (needsUpdate) {
-          await this.rearm()
-        }
+        await this.rearm()
       } catch (err) {
         console.error('Workspace alarm init failed', err instanceof Error ? err.message : err)
       }
@@ -160,12 +151,7 @@ export class WorkspaceObject extends DurableObject<Env> {
   }
 
   /** Single call site managing the Durable Object's alarm across all scheduled job sources. */
-  private async rearm(options?: {
-    fromAlarm?: boolean
-    zeroWorkGuard?: boolean
-    skipGetAlarm?: boolean
-    immediateForTest?: boolean
-  }) {
+  private async rearm(options?: { fromAlarm?: boolean; skipGetAlarm?: boolean; immediateForTest?: boolean }) {
     const nowMs = Date.now()
     if (options?.immediateForTest) {
       await this.ctx.storage.setAlarm(nowMs)
@@ -173,36 +159,41 @@ export class WorkspaceObject extends DurableObject<Env> {
     }
     const emailReady = this.emailSender().ready
     const wakeAt = this.store.nextWakeAt(nowMs, { emailReady })
+    const floor = options?.fromAlarm ? nowMs + ALARM_FLOOR_MS : nowMs + 1_000
+    const desiredMs = wakeAt !== null ? Math.min(Math.max(wakeAt, floor), MAX_SAFE_ALARM_MS) : null
+
     if (options?.skipGetAlarm) {
-      if (wakeAt === null) {
+      if (desiredMs === null) {
         await this.ctx.storage.deleteAlarm()
         return
       }
-      const backoff = this.store.alarmBackoff()
-      let floor =
-        options.fromAlarm || (options.zeroWorkGuard && wakeAt <= nowMs)
-          ? nowMs + ALARM_FLOOR_MS
-          : nowMs + 1_000
-      if (backoff.nextAllowedAtMs > floor) floor = backoff.nextAllowedAtMs
-      const desiredMs = Math.min(Math.max(wakeAt, floor), MAX_SAFE_ALARM_MS)
       if (this.store.alarmTimeZone() !== this.timeZone) {
         this.store.setAlarmTimeZone(this.timeZone)
       }
       await this.ctx.storage.setAlarm(desiredMs)
       return
     }
+
     const current = await this.ctx.storage.getAlarm()
-    if (wakeAt === null) {
+    // P2-S4: Do not overwrite an already-due alarm currently being delivered on cold start.
+    if (!options?.fromAlarm && current !== null && current <= nowMs && desiredMs !== null) {
+      return
+    }
+    // P2-S5: Preserve an active 60s floor delay across reads/repairs instead of pulling it forward.
+    if (
+      !options?.fromAlarm &&
+      current !== null &&
+      current > nowMs &&
+      current <= nowMs + ALARM_FLOOR_MS &&
+      desiredMs !== null &&
+      desiredMs <= current
+    ) {
+      return
+    }
+    if (desiredMs === null) {
       if (current !== null) await this.ctx.storage.deleteAlarm()
       return
     }
-    const backoff = this.store.alarmBackoff()
-    let floor =
-      options?.fromAlarm || (options?.zeroWorkGuard && wakeAt <= nowMs)
-        ? nowMs + ALARM_FLOOR_MS
-        : nowMs + 1_000
-    if (backoff.nextAllowedAtMs > floor) floor = backoff.nextAllowedAtMs
-    const desiredMs = Math.min(Math.max(wakeAt, floor), MAX_SAFE_ALARM_MS)
     if (current === null || Math.abs(current - desiredMs) > 1_000) {
       await this.ctx.storage.setAlarm(desiredMs)
     }
@@ -213,17 +204,7 @@ export class WorkspaceObject extends DurableObject<Env> {
 
   private async repairAlarmIfNeeded() {
     try {
-      const nowMs = Date.now()
-      const emailReady = this.emailSender().ready
-      const wakeAt = this.store.nextWakeAt(nowMs, { emailReady })
-      if (wakeAt === null) return
-      const current = await this.ctx.storage.getAlarm()
-      const backoff = this.store.alarmBackoff()
-      const floor = Math.max(nowMs + 1_000, backoff.nextAllowedAtMs)
-      const target = Math.min(Math.max(wakeAt, floor), MAX_SAFE_ALARM_MS)
-      if (current === null || current > target + 1_000) {
-        await this.rearm()
-      }
+      await this.rearm()
     } catch (err) {
       console.error('Workspace alarm repair failed', err instanceof Error ? err.message : err)
     }
@@ -232,54 +213,56 @@ export class WorkspaceObject extends DurableObject<Env> {
   override async alarm(): Promise<void> {
     if (this.alarmRunning) return
     this.alarmRunning = true
-    let hadError = false
-    let processed = 0
-    let hasMore = false
+    let recurringError = false
+    let reminderError = false
     try {
       try {
-        const recurring = this.store.runDueJobs(Date.now())
-        processed += recurring.processed
-        hasMore = hasMore || recurring.hasMore
+        this.store.runDueJobs(Date.now())
       } catch (err) {
-        hadError = true
+        recurringError = true
         console.error('Recurring alarm failed', err instanceof Error ? err.message : err)
       }
 
       try {
+        this.store.reapExpiredManualDeliveries(Date.now())
         const sender = this.emailSender()
         if (sender.ready) {
           const baseUrl = resolveResendBaseUrl(this.env)
           const transport = resendTransport({ apiKey: sender.apiKey, baseUrl })
-          const reminders = await runDueReminders(
+          await runDueReminders(
             this.store,
             transport,
             { fromEmail: sender.fromEmail, replyTo: sender.replyTo || undefined },
-            Date.now(),
+            () => Date.now(),
           )
-          processed += reminders.processed
-          hasMore = hasMore || reminders.hasMore
         }
       } catch (err) {
-        hadError = true
+        reminderError = true
         console.error('Reminder alarm failed', err instanceof Error ? err.message : err)
       }
 
-      const prevBackoff = this.store.alarmBackoff()
-      if (hadError) {
-        const streak = prevBackoff.streak + 1
-        const delayMs = Math.min(MAX_ALARM_BACKOFF_MS, ALARM_FLOOR_MS * 2 ** (streak - 1))
-        this.store.setAlarmBackoff({ streak, nextAllowedAtMs: Date.now() + delayMs })
-      } else if (prevBackoff.streak > 0 || prevBackoff.nextAllowedAtMs > 0) {
-        this.store.setAlarmBackoff({ streak: 0, nextAllowedAtMs: 0 })
+      const updateSourceBackoff = (source: 'recurring' | 'reminders', failed: boolean) => {
+        const prev = this.store.alarmBackoff(source)
+        if (failed) {
+          const streak = prev.streak + 1
+          const delayMs = Math.min(MAX_ALARM_BACKOFF_MS, ALARM_FLOOR_MS * 2 ** (streak - 1))
+          this.store.setAlarmBackoff(source, { streak, nextAllowedAtMs: Date.now() + delayMs })
+        } else if (prev.streak > 0 || prev.nextAllowedAtMs > 0) {
+          this.store.setAlarmBackoff(source, { streak: 0, nextAllowedAtMs: 0 })
+        }
       }
+      updateSourceBackoff('recurring', recurringError)
+      updateSourceBackoff('reminders', reminderError)
     } finally {
       this.lastAlarmRunAt = Date.now()
       this.alarmRunCount++
       this.alarmRunning = false
       try {
-        await this.rearm({ fromAlarm: true, zeroWorkGuard: processed === 0 && !hasMore })
+        await this.rearm({ fromAlarm: true })
       } catch (err) {
         console.error('Workspace alarm rearm failed', err instanceof Error ? err.message : err)
+        // P2-S3: Schedule a bounded fallback alarm; only swallow if the fallback succeeds.
+        await this.ctx.storage.setAlarm(Date.now() + MAX_ALARM_BACKOFF_MS)
       }
     }
   }
@@ -527,8 +510,16 @@ export class WorkspaceObject extends DurableObject<Env> {
       if (path === '/api/run') {
         const command = (await req.json()) as { op?: string } & Record<string, unknown>
         const outcome = await this.store.run(command as never)
-        if (typeof command?.op === 'string' && rearmOps.has(command.op)) {
-          await this.rearm({ skipGetAlarm: true })
+        if (typeof command?.op === 'string') {
+          if (recurringRearmOps.has(command.op)) {
+            this.store.setAlarmBackoff('recurring', { streak: 0, nextAllowedAtMs: 0 })
+          }
+          if (command.op === 'updateBilling') {
+            this.store.setAlarmBackoff('reminders', { streak: 0, nextAllowedAtMs: 0 })
+          }
+          if (rearmOps.has(command.op)) {
+            await this.rearm({ skipGetAlarm: true })
+          }
         }
         return Response.json(outcome)
       }
@@ -549,6 +540,7 @@ export class WorkspaceObject extends DurableObject<Env> {
           transport,
           sender,
           rawBody: await req.json(),
+          nowMs: () => Date.now(),
         })
         if (result.status === 200) {
           await this.rearm({ skipGetAlarm: true })

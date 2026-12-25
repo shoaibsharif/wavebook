@@ -98,7 +98,7 @@ test('header sanitization, email validation, sender precedence, mailto encoding,
   assert.equal(isValidBareEmail('Alice <billing@example.com>'), false)
   assert.equal(
     formatFromHeader('Studio "North" \r\nBcc: x', 'billing@studio.example'),
-    'Studio North Bcc: x <billing@studio.example>',
+    '"Studio North Bcc: x" <billing@studio.example>',
   )
 
   // Sender precedence: billing.emailFrom overrides env.WAVEBOOK_EMAIL_FROM.
