@@ -103,16 +103,32 @@ const reads = [
   'list_projects',
   'list_services',
   'list_time',
+  'list_expenses',
+  'get_expense',
+  'list_estimates',
+  'get_estimate',
   'list_invoices',
   'get_invoice',
+  'get_report_summary',
   'get_billing_profile',
 ]
-const writes = ['log_time', 'update_time', 'draft_invoice', 'update_invoice_draft']
+const writes = [
+  'log_time',
+  'update_time',
+  'log_expense',
+  'update_expense',
+  'remove_expense',
+  'draft_estimate',
+  'draft_invoice',
+  'update_invoice_draft',
+]
 async function checkTools(bot, names) {
   assert.deepEqual((await bot.listTools()).tools.map((tool) => tool.name).sort(), [...names].sort())
 }
 const read = await connect('work:read')
 assert.equal(read.token.scope, 'work:read')
+const connections = await call('/api/connections')
+assert.equal(connections.find((c) => c.id === read.client_id)?.consentVersion, 2)
 const limited = await mcp(read.token.access_token)
 await checkTools(limited, reads)
 assert.equal((await limited.callTool({ name: 'log_time', arguments: {} })).isError, true)
@@ -124,7 +140,7 @@ const revoked = await fetch(resource, {
 })
 assert.equal(revoked.status, 401)
 await assert.rejects(() => mcp(read.token.access_token))
-console.log('OAuth discovery, PKCE consent, 7 read tools, 0 write tools and revocation ok')
+console.log('OAuth discovery, PKCE consent v2, 12 read tools, 0 write tools and revocation ok')
 
 const { token, client_id } = await connect('work:read work:write offline_access')
 const bot = await mcp(token.access_token)
@@ -419,6 +435,107 @@ await run({ op: 'discardInvoice', id: overduePartialId })
 console.log(
   'Custom draft, discount, tax, invoice list/details with partial payments, partial edit, stale revision and issued lock ok',
 )
+
+// Milestone 3 MCP tools: expenses, mileage, expenses-only draft_invoice, estimates, and report summaries.
+const mileageReq = {
+  requestId: crypto.randomUUID(),
+  date: '2025-11-18',
+  vendor: 'Client onsite trip',
+  category: 'Mileage',
+  mileage: { distanceHundredths: 12000, unit: 'mi', rateMills: 725 },
+  clientId,
+  projectId,
+  billable: true,
+}
+const mileageExp = await tool('log_expense', mileageReq)
+assert.equal(mileageExp.amountCents, 8700)
+assert.equal(mileageExp.currency, 'CAD')
+assert.deepEqual(await tool('log_expense', mileageReq), mileageExp)
+await fails('log_expense', { ...mileageReq, vendor: 'Conflict' }, /already used/)
+const overheadExp = await tool('log_expense', {
+  requestId: crypto.randomUUID(),
+  date: '2025-11-19',
+  vendor: 'Cloud Host',
+  category: 'Software & Hosting',
+  amountCents: 3000,
+  taxCents: 300,
+  currency: 'CAD',
+})
+const expPage = await tool('list_expenses', { currency: 'CAD', limit: 1, offset: 0 })
+assert.equal(expPage.totalCount, 2)
+assert.equal(expPage.truncated, true)
+assert.equal(expPage.totalsByCurrency.CAD.totalCents, 11700)
+const expDetail = await tool('get_expense', { id: mileageExp.id })
+assert.equal(expDetail.displayStatus, 'unbilled')
+const expDraft = await tool('draft_invoice', {
+  clientId,
+  expenseIds: [mileageExp.id],
+  requestId: crypto.randomUUID(),
+})
+assert.deepEqual(expDraft.entryIds, [])
+assert.deepEqual(expDraft.expenseIds, [mileageExp.id])
+assert.equal(expDraft.amountCents, 8700)
+const metaPatched = await tool('update_expense', {
+  id: mileageExp.id,
+  expectedRevision: mileageExp.revision,
+  description: 'Verified mileage note',
+})
+assert.equal(metaPatched.revision, mileageExp.revision + 1)
+await fails(
+  'update_expense',
+  { id: mileageExp.id, expectedRevision: metaPatched.revision, currency: 'USD' },
+  /Cannot change billing fields/,
+)
+await fails(
+  'remove_expense',
+  { id: mileageExp.id, expectedRevision: metaPatched.revision },
+  /billed by invoice/,
+)
+await tool('update_invoice_draft', {
+  id: expDraft.id,
+  expectedRevision: expDraft.revision,
+  expenseIds: [],
+  lineItems: [{ title: 'Placeholder', quantity: 1, rateCents: 1000 }],
+})
+await run({ op: 'discardInvoice', id: expDraft.id })
+const removedExp = await tool('remove_expense', {
+  id: mileageExp.id,
+  expectedRevision: metaPatched.revision,
+})
+assert.equal(removedExp.removed, true)
+await tool('remove_expense', { id: overheadExp.id, expectedRevision: overheadExp.revision })
+
+const estReq = {
+  requestId: crypto.randomUUID(),
+  clientId,
+  customNumber: 'MCP-EST-' + clientId,
+  validUntil: '2026-12-31',
+  lineItems: [{ title: 'Discovery Phase', quantity: 2, unit: 'hrs', rateCents: 12000 }],
+}
+const estDraft = await tool('draft_estimate', estReq)
+assert.equal(estDraft.status, 'draft')
+assert.equal(estDraft.validUntil, '2026-12-31')
+assert.equal(estDraft.activeLink, false)
+assert.deepEqual(await tool('draft_estimate', estReq), estDraft)
+const { token: estShareToken } = await run({ op: 'estimateLink', id: estDraft.id })
+const estList = await tool('list_estimates', { clientId, status: 'sent' })
+assert.equal(estList.estimates.length, 1)
+assert(!JSON.stringify(estList).includes(estShareToken))
+const estFull = await tool('get_estimate', { id: estDraft.id })
+assert.equal(estFull.validUntil, '2026-12-31')
+assert(!JSON.stringify(estFull).includes(estShareToken))
+await run({ op: 'estimateRevoke', id: estDraft.id })
+
+const pnlSummary = await tool('get_report_summary', {
+  kind: 'profit-and-loss',
+  from: '2025-01-01',
+  to: '2025-12-31',
+  currency: 'CAD',
+  compare: 'prior',
+})
+assert.equal(pnlSummary.kind, 'profit-and-loss')
+assert.match(pnlSummary.subtitleNote, /Cash basis · amounts including tax/)
+console.log('MCP expenses, mileage, expenses-only draft, estimates (redacted), and report summary ok')
 await bot.close()
 const next = await call(
   '/api/auth/oauth2/token',

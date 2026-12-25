@@ -53,7 +53,22 @@ try {
   )
   await expect(header).not.toContainText('WaveBook')
   await expect(header.locator('img[src="/wave.svg"]')).toHaveCount(0)
-  await expect(header.locator('nav a')).toHaveText(['Clients', 'Time tracking', 'Invoices', 'Reports'])
+  await expect(header.locator('nav a')).toHaveText([
+    'Clients',
+    'Time tracking',
+    'Expenses',
+    'Invoices',
+    'Reports',
+  ])
+  // Verify 5-item nav fits cleanly with zero horizontal overflow at 320px, 360px, and 390px (S14).
+  for (const width of [320, 360, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    assert(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      `header nav overflows at ${width}px`,
+    )
+  }
+  await page.setViewportSize({ width: 1360, height: 960 })
   await nav('Reports').click()
   await expect(page).toHaveURL(origin + '/reports')
   await expect(page.getByRole('heading', { name: 'Reports', exact: true })).toBeVisible()
@@ -290,7 +305,7 @@ try {
   await expect(checkboxes.first()).toBeDisabled()
   await checkboxes.last().click()
   await button('Generate invoice for selected').click()
-  await expect(dialog).toContainText('Review unbilled time')
+  await expect(dialog).toContainText('Review unbilled work')
   await expect(dialog).toContainText('$180.00')
   await button('Cancel').click()
   await button('Start timer').click()
@@ -307,7 +322,7 @@ try {
   await button('Generate invoice').click()
   await dialog.getByLabel('Search clients').fill('kettle')
   await dialog.getByRole('radio').click()
-  await button('Review unbilled time').click()
+  await button('Review unbilled work').click()
   await choose('Format', 'Detailed (one line per entry)')
   const lines = dialog.locator('.invoice-preview .list')
   await expect(lines).toHaveCount(7)
@@ -353,7 +368,7 @@ try {
   }
   const offset = (days) => new Date(Date.parse(today) + days * 86400000).toISOString().slice(0, 10)
   await nav('Invoices').click()
-  await button('From unbilled time').click()
+  await button('From unbilled work').click()
   await expect(dialog.getByRole('radio', { name: /Kettle/ })).toBeDisabled()
   await button('Cancel').click()
   await button('New invoice').click()
@@ -661,21 +676,32 @@ try {
   await page.setViewportSize({ width: 1360, height: 960 })
   await nav('Edit draft').click()
   await expect(page).toHaveURL(timeDraft)
+  // Drafts with claimed time or expenses lock currency (B5).
+  await expect(field('Currency')).toBeDisabled()
+  await confirm('Discard draft')
+  await expect(page).toHaveURL(origin + '/invoices')
+  // Unclaimed standalone draft allows currency edits and drives multi-currency KPI filtering.
+  await button('New invoice').click()
+  await dialog.getByRole('combobox', { name: 'Client' }).click()
+  await page.getByRole('option', { name, exact: true }).click()
+  await button('Create draft invoice').click()
+  await field('Line 1 title').fill('Euro consulting')
+  await field('Line 1 rate').fill('100')
   await field('Currency').fill('EUR')
   await button('Save draft').click()
   await expect(page.getByText('Saved', { exact: true })).toBeVisible()
   await nav('Back to invoices').click()
   await expect(kpi('Draft')).toContainText('$0.00')
   await choose('Currency', 'EUR')
-  await expect(kpi('Draft')).toContainText('€1,960.00')
+  await expect(kpi('Draft')).toContainText('€108.25')
   await expect(kpi('Collected')).toContainText('€0.00')
   await nav('Edit draft').click()
   await confirm('Discard draft')
   await expect(page).toHaveURL(origin + '/invoices')
-  await button('From unbilled time').click()
+  await button('From unbilled work').click()
   await expect(dialog.getByRole('radio', { name: /Kettle/ })).toBeEnabled()
   await dialog.getByRole('radio', { name: /Kettle/ }).click()
-  await button('Review unbilled time').click()
+  await button('Review unbilled work').click()
   await button('Create draft invoice').click()
   await expect(field('Tax rate (%)')).toHaveValue('8.25')
   await expect(field('Footer')).toHaveValue(edits.Footer)
@@ -705,8 +731,9 @@ try {
   await expect(rows.filter({ hasText: note }).last()).toContainText('Billed')
   await nav('Reports').click()
   const hub = page.locator('.report-grid a')
-  await expect(hub).toHaveCount(6)
+  await expect(hub).toHaveCount(8)
   await expect(page.getByRole('heading', { name: 'Billing and payments' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Expenses and profit' })).toBeVisible()
   await page.mouse.move(0, 0)
   await capture('pr7-reports-hub', 960)
   await capture('pr7-reports-mobile', 844, 390)
@@ -723,7 +750,9 @@ try {
       await button('Apply').click()
     }
     await expect(button('Date Range, All Dates')).toBeVisible()
-    await expect(reportTable.locator('tfoot')).toContainText('Total')
+    await expect(reportTable.locator('tfoot')).toContainText(
+      kind === 'profit-and-loss' ? 'Net profit' : 'Total',
+    )
   }
   const back = () => nav('Back to reports').click()
   await openReport('revenue-by-client', 'Revenue by Client')
@@ -811,8 +840,10 @@ try {
   await page.goto(origin + '/reports/unknown')
   await expect(page.getByRole('heading', { name: 'Report not found' })).toBeVisible()
   await back()
-  await expect(hub).toHaveCount(6)
-  console.log('Reports hub, all six live reports, mobile width, URL filters, invoice links, CSV and PDF ok')
+  await expect(hub).toHaveCount(8)
+  console.log(
+    'Reports hub, six existing live reports, mobile width, URL filters, invoice links, CSV and PDF ok',
+  )
   // Verify client directory and detail page reflect live metrics, project budget progress, invoices, and time.
   await nav('Clients').click()
   await expect(directoryRow).toContainText('$2,121.70')
@@ -1050,6 +1081,158 @@ try {
   )
   console.log(
     'Client detail Estimates and Recurring filtered links and filtered BillingSwitch aria-current ok',
+  )
+
+  // ---- Milestone 3: Expenses, Mileage, Billable Reimbursements on Invoices, P&L & Expense Details ----
+  await nav('Expenses').click()
+  await expect(page).toHaveURL(origin + '/expenses')
+  await expect(page.getByRole('heading', { name: 'Expenses', exact: true })).toBeVisible()
+  for (const width of [320, 360, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    assert(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      `expenses page overflows at ${width}px`,
+    )
+  }
+  await page.setViewportSize({ width: 1360, height: 960 })
+
+  // 1. Log standard billable tax-inclusive expense with https:// receipt link.
+  await button('New expense').click()
+  await dialog.getByLabel('Vendor').fill('Delta Air')
+  await dialog.getByRole('combobox', { name: 'Category' }).click()
+  await page.getByRole('option', { name: 'Travel', exact: true }).click()
+  await dialog.getByLabel('Amount (incl. tax)').fill('450')
+  await dialog.getByLabel('Tax included').fill('35')
+  await dialog.getByRole('combobox', { name: 'Client' }).click()
+  await page.getByRole('option', { name, exact: true }).click()
+  await dialog.getByRole('checkbox', { name: 'Billable to client' }).click()
+  await dialog.getByLabel('Description / Note').fill('Kickoff client flight')
+  await dialog.getByLabel('Receipt reference').fill('https://receipts.example/delta-1')
+  await dialog.getByRole('button', { name: 'Save expense' }).click()
+  const deltaRow = page.locator('.expenses-table tbody tr').filter({ hasText: 'Delta Air' })
+  await expect(deltaRow).toContainText('$450.00')
+  await expect(deltaRow).toContainText('Incl. $35.00 tax')
+  await expect(deltaRow).toContainText('Unbilled')
+  await expect(deltaRow.getByRole('link', { name: /Receipt/ })).toHaveAttribute(
+    'href',
+    'https://receipts.example/delta-1',
+  )
+
+  // 2. Log mileage billable expense using exact 3-decimal rate ($0.725/mi * 120 mi = $87.00).
+  await button('New expense').click()
+  await dialog.getByRole('button', { name: 'Mileage', exact: true }).click()
+  await dialog.getByLabel('Trip / Destination').fill('Onsite kickoff drive')
+  await dialog.getByLabel('Distance').fill('120')
+  await dialog.getByLabel('Rate (USD/mi)').fill('0.725')
+  await expect(dialog.locator('.summary-box')).toContainText('$87.00')
+  await dialog.getByRole('combobox', { name: 'Client' }).click()
+  await page.getByRole('option', { name, exact: true }).click()
+  await dialog.getByRole('checkbox', { name: 'Billable to client' }).click()
+  await dialog.getByRole('button', { name: 'Save expense' }).click()
+  const mileRow = page.locator('.expenses-table tbody tr').filter({ hasText: 'Onsite kickoff drive' })
+  await expect(mileRow).toContainText('$87.00')
+  await expect(mileRow).toContainText('120 mi @ $0.725/mi')
+
+  // 3. Log overhead non-billable expense.
+  await button('New expense').click()
+  await dialog.getByLabel('Vendor').fill('Cloudflare')
+  await dialog.getByLabel('Amount (incl. tax)').fill('50')
+  await dialog.getByRole('button', { name: 'Save expense' }).click()
+  await expect(page.locator('.expenses-table tbody tr').filter({ hasText: 'Cloudflare' })).toContainText(
+    'Non-Billable',
+  )
+
+  // URL-persisted filters, reload, and CSV export on /expenses.
+  await choose('Category', 'Travel')
+  await expect(page).toHaveURL(/category=Travel/)
+  await page.reload()
+  await expect(page.locator('.expenses-table tbody tr')).toHaveCount(1)
+  await button('Clear filters').click()
+  await expect(page.locator('.expenses-table tbody tr')).toHaveCount(3)
+  const expCsvEvent = page.waitForEvent('download')
+  await button('Export CSV').click()
+  const expCsv = readFileSync(await (await expCsvEvent).path(), 'utf8')
+  assert(expCsv.startsWith('\ufeff"Date","Vendor","Category"'))
+  assert(expCsv.includes('"Delta Air"') && expCsv.includes('"Onsite kickoff drive"'))
+
+  // 4. Attach billable expenses to a draft invoice, verify non-taxable math, currency lock, and partial claim release.
+  await deltaRow.getByRole('checkbox').click()
+  await mileRow.getByRole('checkbox').click()
+  await expect(page.locator('.action-strip')).toContainText('2 selected · $537.00')
+  await button('Generate invoice for selected').click()
+  await expect(dialog).toContainText('Delta Air')
+  await expect(dialog).toContainText('Onsite kickoff drive')
+  await expect(dialog).toContainText('$537.00')
+  await dialog.getByRole('button', { name: 'Create draft invoice' }).click()
+  await expect(page).toHaveURL(/\/invoices\/[\w-]+$/)
+  const expenseDraftUrl = page.url()
+  // Tax rate default is still 8.25%, yet both expense lines default to non-taxable so total stays $537.00!
+  await expect(paper.locator('.paper-total')).toContainText('$537.00')
+  await expect(field('Currency')).toBeDisabled()
+  // Release first expense claim via explicit "Remove from invoice" action.
+  await page.getByRole('button', { name: 'Remove expense from invoice (line 1)' }).click()
+  await button('Save draft').click()
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+  await expect(paper.locator('.paper-total')).not.toContainText('$537.00')
+
+  // Verify partial lock on claimed expense & released Unbilled status on removed expense.
+  await nav('Expenses').click()
+  const onDraftRow = page.locator('.expenses-table tbody tr').filter({ hasText: 'On draft' })
+  await expect(onDraftRow).toHaveCount(1)
+  await expect(page.locator('.expenses-table tbody tr').filter({ hasText: 'Unbilled' })).toHaveCount(1)
+  await expect(onDraftRow.getByRole('button', { name: /^Delete / })).toBeDisabled()
+  await onDraftRow.getByRole('button', { name: /^Edit / }).click()
+  await expect(dialog).toContainText('Attached to')
+  await dialog.getByLabel('Description / Note').fill('Updated bookkeeping metadata while claimed')
+  await dialog.getByRole('button', { name: 'Save changes' }).click()
+  await expect(onDraftRow).toContainText('Updated bookkeeping metadata while claimed')
+
+  // Discard the expense draft and verify claim release.
+  await page.goto(expenseDraftUrl)
+  await confirm('Discard draft')
+  await nav('Expenses').click()
+  await expect(page.locator('.expenses-table tbody tr').filter({ hasText: 'Unbilled' })).toHaveCount(2)
+  console.log(
+    'Expenses CRUD, mileage rateMills, https receipt, filters, CSV, non-taxable invoice claim & release ok',
+  )
+
+  // 5. Profit & Loss + Expense Details reports (comparison, mileage footnote, CSV, PDF).
+  await nav('Reports').click()
+  await expect(hub).toHaveCount(8)
+  await openReport('profit-and-loss', 'Profit & Loss')
+  await expect(page.locator('.report-view')).toContainText('Cash basis · amounts including tax')
+  await expect(reportTable).toContainText('Collected invoice payments')
+  await expect(reportTable).toContainText('Travel')
+  await expect(reportTable).toContainText('Mileage *')
+  await expect(page.locator('.report-footnote')).toContainText('Calculated from logged distance and rate')
+  await button('Date Range, All Dates').click()
+  await choose('Preset', 'This Year')
+  await button('Apply').click()
+  await choose('Compare', 'Prior period')
+  await expect(reportTable.locator('thead th')).toHaveCount(5)
+  const pnlPdf = await downloadPdf(page)
+  assert.equal(pnlPdf.suggestedFilename(), 'profit-and-loss-USD.pdf')
+  const pnlCsvEvent = page.waitForEvent('download')
+  await button('Export CSV').click()
+  const pnlCsv = readFileSync(await (await pnlCsvEvent).path(), 'utf8')
+  assert(pnlCsv.startsWith('\ufeff"Line item","Current","Prior period","Change","Change %"'))
+  await back()
+
+  await openReport('expense-details', 'Expense Details')
+  await expect(reportTable.locator('thead th')).toHaveCount(9)
+  await expect(reportTable.locator('tbody tr')).toHaveCount(3)
+  await expect(reportTable.locator('tfoot')).toContainText('$587.00')
+  await choose('Category', 'Travel')
+  await expect(reportTable.locator('tbody tr')).toHaveCount(1)
+  await button('Clear filters').click()
+  await choose('Client', 'Business overhead')
+  await expect(reportTable.locator('tbody tr')).toHaveCount(1)
+  await expect(reportTable).toContainText('Cloudflare')
+  await button('Clear filters').click()
+  const expReportPdf = await downloadPdf(page)
+  assert.equal(expReportPdf.suggestedFilename(), 'expense-details-USD.pdf')
+  console.log(
+    'Profit & Loss (with prior comparison + mileage footnote) and Expense Details reports + CSV/PDF ok',
   )
 
   // Leave the shared test workspace at the original zero tax rate for the domain smoke fixture.

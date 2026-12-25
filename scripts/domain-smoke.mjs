@@ -297,7 +297,78 @@ export async function verifyInvoice(api, origin) {
   const liveEst = await sharedEstimate(origin, liveEstToken)
   assert.equal(liveEst.number, expectedLiveEst)
 
-  // Recurring schedule create, activate, early run, and backup v5 round-trip.
+  // Expense logging (standard + mileage), claiming onto invoice, non-taxable math, double-billing 409, and duplicate omitting expense lines.
+  const { id: expCashId } = await run({
+    op: 'logExpense',
+    expense: {
+      date: '2026-12-02',
+      vendor: 'Airline Co',
+      category: 'Travel',
+      kind: 'amount',
+      amountCents: 25000,
+      taxCents: 2000,
+      clientId,
+      projectId,
+      billable: true,
+      receiptRef: 'https://receipts.example/air-1',
+    },
+  })
+  const { id: expMileId } = await run({
+    op: 'logExpense',
+    expense: {
+      date: '2026-12-03',
+      vendor: 'Onsite visit',
+      category: 'Mileage',
+      kind: 'mileage',
+      mileage: { distanceHundredths: 12000, unit: 'mi', rateMills: 725 },
+      clientId,
+      billable: true,
+    },
+  })
+  const expDraftCmd = {
+    op: 'draftInvoice',
+    clientId,
+    expenseIds: [expCashId, expMileId],
+    design: { tax: { label: 'Tax', rate: 10, taxNumber: 'TX-1' } },
+  }
+  const { id: expInvId } = await run(expDraftCmd)
+  const expInv = (await api('workspace')).invoices.find((i) => i.id === expInvId)
+  // Both expense lines default to taxable: false so 10% tax adds $0.00 (25000 + 8700 = 33700).
+  assert.equal(expInv.amountCents, 33700)
+  assert.deepEqual(expInv.expenseIds, [expCashId, expMileId])
+  assert.match((await run(expDraftCmd, 409)).error, /billed by invoice/)
+  // Claimed expense allows metadata update and blocks billing update.
+  await run({
+    op: 'updateExpense',
+    id: expCashId,
+    expectedRevision: 1,
+    expense: { description: 'Flight to client HQ' },
+  })
+  assert.match(
+    (
+      await run(
+        {
+          op: 'updateExpense',
+          id: expCashId,
+          expectedRevision: 2,
+          expense: { pricing: { kind: 'amount', amountCents: 26000, taxCents: 0 } },
+        },
+        409,
+      )
+    ).error,
+    /Cannot change billing fields/,
+  )
+  // Duplicate invoice omits kind === 'expense' lines so reimbursements are never silently double-billed.
+  const { id: expDupId } = await run({ op: 'duplicateInvoice', id: expInvId })
+  const expDup = (await api('workspace')).invoices.find((i) => i.id === expDupId)
+  assert.deepEqual(expDup.expenseIds, [])
+  assert.equal(expDup.amountCents, 0)
+  await run({ op: 'discardInvoice', id: expDupId })
+  console.log(
+    'expenses (standard + mileage), non-taxable claim, double-billing 409, partial lock, duplicate ok',
+  )
+
+  // Recurring schedule create, activate, early run, and backup v6 round-trip.
   const { id: scheduleId } = await run({
     op: 'createRecurring',
     clientId,
@@ -316,7 +387,8 @@ export async function verifyInvoice(api, origin) {
   console.log('createRecurring, setRecurringActive, runRecurringNow 200 ok')
 
   const backup = await api('backup')
-  assert.equal(backup.version, 5)
+  assert.equal(backup.version, 6)
+  assert.equal(backup.expenses.length, before.expenses.length + 2)
   const backupJson = JSON.stringify(backup)
   for (const secret of [token, estToken, liveInvToken, liveEstToken]) {
     assert(!backupJson.includes(secret), 'share token leaked in backup JSON')
@@ -335,6 +407,10 @@ export async function verifyInvoice(api, origin) {
     liveEstId,
     liveEstToken,
     draft,
+    expDraftCmd,
+    expCashId,
+    expMileId,
+    expInvId,
     id,
     projectId,
     duplicateId,
@@ -378,10 +454,17 @@ export async function verifyRestore(api, origin, saved) {
   assert.equal(sched.active, false)
   assert.equal(sched.runCount, 1)
   assert.equal(sched.runs[0].invoiceId, saved.recurringInvId)
+  assert.equal(state.expenses.length, saved.backup.expenses.length)
+  assert.equal(state.expenses.find((e) => e.id === saved.expMileId)?.amountCents, 8700)
+  assert.deepEqual(state.invoices.find((i) => i.id === saved.expInvId)?.expenseIds, [
+    saved.expCashId,
+    saved.expMileId,
+  ])
   assert.match((await api('run', { ...saved.draft, requestId: randomUUID() }, 409)).error, /billed/)
+  assert.match((await api('run', { ...saved.expDraftCmd, requestId: randomUUID() }, 409)).error, /billed/)
   await api('restore', saved.backup, 409)
   console.log(
-    'Backup v5 restored on second Worker, estimates/recurring paused invariant preserved, nonempty restore 409',
+    'Backup v6 restored on second Worker, expenses/claims/estimates/recurring paused invariants preserved, nonempty restore 409',
   )
   return expectedBackup
 }
