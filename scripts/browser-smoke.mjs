@@ -71,13 +71,25 @@ try {
   await dialog.getByLabel('Default hourly rate').fill('125')
   await dialog.getByLabel('Payment terms (days)').fill('30')
   await dialog.getByRole('button', { name: 'Add client' }).click()
-  const client = page.locator('section').filter({ has: page.getByRole('heading', { name }) })
-  await client.getByRole('button', { name: 'Add project' }).click()
+  const directoryRow = page.locator('.clients-table tbody tr').filter({ hasText: name })
+  for (const text of ['billing@example.org', '$125.00/hr', 'Net 30', 'No projects', '$0.00']) {
+    await expect(directoryRow).toContainText(text)
+  }
+  await directoryRow.getByRole('link', { name }).click()
+  await expect(page).toHaveURL(/\/clients\/[\w-]+$/)
+  const clientDetailUrl = page.url()
+  await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
+  await button('Add project').click()
   await dialog.getByLabel('Project name').fill('Website redesign')
   await dialog.getByRole('combobox', { name: 'Billing method' }).click()
   await page.getByRole('option', { name: 'Service rates' }).click()
+  await dialog.getByRole('combobox', { name: 'Project budget' }).click()
+  await page.getByRole('option', { name: 'Hours budget' }).click()
+  await dialog.getByLabel('Budget (hours)').fill('20')
   await dialog.getByRole('button', { name: 'Add project' }).click()
-  await expect(client).toContainText('Website redesign')
+  const projectItem = page.locator('.project-row').filter({ hasText: 'Website redesign' })
+  await expect(projectItem).toContainText('Website redesign')
+  await expect(projectItem).toContainText('0:00 / 20:00 (0%)')
   await page.reload()
   for (const text of [
     'billing@example.org',
@@ -87,9 +99,16 @@ try {
     'Net 30',
     'Website redesign',
     'Service rates',
+    '0:00 / 20:00 (0%)',
   ]) {
-    await expect(client).toContainText(text)
+    await expect(page.locator('.client-detail')).toContainText(text)
   }
+  await nav('Back to clients').click()
+  await expect(page).toHaveURL(origin + '/clients')
+  await expect(directoryRow).toContainText('1 active')
+  await page.setViewportSize({ width: 390, height: 844 })
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  await page.setViewportSize({ width: 1360, height: 960 })
   await nav('Settings').click()
   await page.getByLabel('Business name', { exact: true }).fill('Acme Studio')
   await page
@@ -154,7 +173,9 @@ try {
   await page.getByLabel('Duration').fill('1:30')
   await page.getByLabel('Note', { exact: true }).fill(note)
   await button('Save entry').click()
-  await expect(page.locator('.day-row').filter({ hasText: note })).toContainText('1:30')
+  const dayEntryRow = page.locator('.day-row').filter({ hasText: note })
+  await expect(dayEntryRow).toContainText('1:30')
+  await expect(dayEntryRow.locator('.budget-compact')).toContainText('1:30 / 20:00')
   await expect(page.locator('.week-strip [aria-pressed=true]')).toContainText('1:30')
   await shot('day-desktop')
   await page.setViewportSize({ width: 390, height: 844 })
@@ -165,6 +186,7 @@ try {
   await button('Week').click()
   const design = page.getByRole('row').filter({ hasText: 'Service: Design' })
   await expect(design).toContainText(name + ' — ' + project)
+  await expect(design.locator('.budget-compact')).toContainText('1:30 / 20:00')
   const todayIndex = (new Date(today).getUTCDay() + 6) % 7
   const other = (todayIndex + 1) % 7
   const cell = design.getByRole('textbox').nth(other)
@@ -484,7 +506,10 @@ try {
   const howToPay = visitor.getByRole('heading', { name: 'How to pay' })
   async function checkPublicText() {
     const text = await visitor.locator('body').innerText()
-    assert.doesNotMatch(text, /WaveBook|ACH transfer|[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/i)
+    assert.doesNotMatch(
+      text,
+      /WaveBook|ACH transfer|Deposit wire note|[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/i,
+    )
     assert(!text.includes(token))
   }
   await visitor.goto(link)
@@ -493,6 +518,8 @@ try {
   await expect(publicBar.getByRole('button', { name: 'Print' })).toBeVisible()
   await expect(banner).toContainText('$3,507.30 overdue (due ')
   await expect(howToPay).toBeVisible()
+  await expect(publicSheet).not.toContainText('Amount Paid')
+  await expect(publicSheet).not.toContainText('Balance Due')
   await expect(publicSheet).toHaveText(await paper.innerText(), { useInnerText: true })
   await checkPublicText()
   await capture('pr5-public-desktop', 1100, 1360, visitor)
@@ -506,17 +533,66 @@ try {
   await visitor.emulateMedia({ media: 'screen' })
   assert.equal((await downloadPdf(visitor)).suggestedFilename(), 'INV-0042.pdf')
   assert.deepEqual(apiCalls, [sharedApi])
-  async function pay() {
-    await button('Mark as paid').click()
-    await expect(dialog.getByLabel('Paid date')).toHaveValue(today)
-    await dialog.getByLabel('Paid date').fill(offset(-1))
-    await dialog.getByLabel('Payment note').fill('ACH transfer')
-    await dialog.getByRole('button', { name: 'Mark as paid' }).click()
-    await expect(page.locator('.invoice-header .invoice-status')).toHaveText('Paid')
-    await expect(page.locator('.invoice-lock')).toContainText(offset(-1) + ' · ACH transfer')
-    await expect(paper).not.toContainText('ACH transfer')
+
+  async function recordPayment({ amount, date, method, note: paymentNote }) {
+    await button('Record payment').click()
+    const amountField = dialog.getByLabel('Amount (USD)')
+    await expect(dialog.getByLabel('Payment date')).toHaveValue(today)
+    if (amount !== undefined) await amountField.fill(amount)
+    await dialog.getByLabel('Payment date').fill(date)
+    if (method) {
+      await dialog.getByRole('combobox', { name: 'Method' }).click()
+      await page.getByRole('option', { name: method, exact: true }).click()
+    }
+    if (paymentNote !== undefined) await dialog.getByLabel('Payment note').fill(paymentNote)
+    await dialog.getByRole('button', { name: 'Record payment' }).click()
   }
-  await pay()
+
+  // Record a $1,000.00 partial payment / deposit first and verify progressive disclosure everywhere.
+  await recordPayment({
+    amount: '1000.00',
+    date: offset(-2),
+    method: 'Bank transfer',
+    note: 'Deposit wire note',
+  })
+  await expect(page.locator('.invoice-lock')).toContainText('$1,000.00 paid · $2,507.30 due')
+  await expect(paper).toContainText('Balance Due (USD)')
+  await expect(paper).toContainText('Amount Paid')
+  await expect(paper).toContainText('−$1,000.00')
+  await expect(paper).toContainText('$2,507.30')
+  await expect(paper).toContainText('Bank transfer')
+  await expect(paper).not.toContainText('Deposit wire note')
+  await visitor.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(banner).toContainText('$2,507.30 balance due')
+  await expect(banner).toContainText('$1,000.00 paid')
+  await expect(publicSheet).toContainText('Balance Due (USD)')
+  await expect(publicSheet).toContainText('−$1,000.00')
+  await expect(publicSheet).toContainText('Bank transfer')
+  await checkPublicText()
+  assert.equal((await downloadPdf(visitor)).suggestedFilename(), 'INV-0042.pdf')
+
+  // Verify InvoicesPage KPIs reflect partial payment and remaining balance accurately.
+  await nav('Back to invoices').click()
+  await expect(kpi('Overdue')).toContainText('$2,507.30')
+  await expect(kpi('Outstanding')).toContainText('$2,507.30')
+  await expect(kpi('Paid')).toContainText('$1,000.00')
+  await expect(page.locator('.invoices-table')).toContainText('$2,507.30 due')
+  await nav('View').click()
+
+  // Complete payment using the default remaining balance ($2,507.30).
+  await button('Record payment').click()
+  await expect(dialog.getByLabel('Amount (USD)')).toHaveValue('2507.30')
+  await dialog.getByLabel('Payment date').fill(offset(-1))
+  await dialog.getByRole('combobox', { name: 'Method' }).click()
+  await page.getByRole('option', { name: 'Card', exact: true }).click()
+  await dialog.getByLabel('Payment note').fill('ACH transfer')
+  await dialog.getByRole('button', { name: 'Record payment' }).click()
+  await expect(page.locator('.invoice-header .invoice-status')).toHaveText('Paid')
+  await expect(page.locator('.invoice-lock')).toContainText('Paid ' + offset(-1))
+  await expect(paper).toContainText('Balance Due')
+  await expect(paper).toContainText('$0.00')
+  await expect(paper).not.toContainText('ACH transfer')
+
   await visitor.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
   await expect(banner).toHaveText(/^Paid on .+ · \$3,507\.30$/)
   await checkPublicText()
@@ -526,14 +602,34 @@ try {
   await expect(visitor.getByRole('alert')).toHaveText('This invoice is no longer available.')
   await expect(publicSheet).toHaveCount(0)
   await checkPublicText()
-  assert.deepEqual(apiCalls, [sharedApi, sharedApi, sharedApi])
+  assert.deepEqual(apiCalls, [sharedApi, sharedApi, sharedApi, sharedApi])
   assert.deepEqual(await anonymous.cookies(), [])
   await anonymous.close()
-  console.log('Anonymous invoice, isolated API, mobile, print, PDF, payment update and revocation ok')
-  await confirm('Mark as unpaid')
+  console.log(
+    'Anonymous invoice, partial balance, isolated API, mobile, print, PDF, payment update and revocation ok',
+  )
+
+  // Reverse the final payment, verify balance reopens, then re-record it.
+  await page.getByRole('button', { name: `Remove payment of $2,507.30 on ${offset(-1)}` }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Remove payment', exact: true }).click()
   await expect(page.locator('.invoice-header .invoice-status')).toHaveText('Overdue')
-  await pay()
-  await nav('Back to invoices').click()
+  await expect(page.locator('.invoice-lock')).toContainText('$1,000.00 paid · $2,507.30 due')
+  await recordPayment({ date: offset(-1), method: 'Card', note: 'ACH transfer' })
+  await expect(page.locator('.invoice-header .invoice-status')).toHaveText('Paid')
+
+  // Duplicate paid invoice into a fresh draft with cleared number, today's date, recalculated due date, zero payments.
+  await button('Duplicate').click()
+  await expect(page).not.toHaveURL(draftUrl)
+  await expect(page).toHaveURL(/\/invoices\/[\w-]+$/)
+  await expect(page.locator('.invoice-header .invoice-status')).toHaveText('Draft')
+  await expect(field('Invoice #')).toHaveValue('')
+  await expect(field('Issue date')).toHaveValue(today)
+  await expect(field('Due date')).toHaveValue(offset(30))
+  await expect(field('Tax rate (%)')).toHaveValue('8.25')
+  await expect(field('Discount value')).toHaveValue('10')
+  await expect(paper.locator('.paper-total')).toContainText('$3,507.30')
+  await confirm('Discard draft')
+  await expect(page).toHaveURL(origin + '/invoices')
   await expect(kpi('Overdue')).toContainText('$0.00')
   await expect(kpi('Outstanding')).toContainText('$0.00')
   await expect(kpi('Paid')).toContainText('$3,507.30')
@@ -651,7 +747,7 @@ try {
   const exported = readFileSync(await (await exportEvent).path(), 'utf8')
   assert(exported.startsWith('\ufeff"Invoice #","Client","Issue date"'))
   assert(exported.includes('"INV-0042","' + name + '"') && !exported.includes('TIME-0043'))
-  assert(exported.endsWith('"$3,507.30",""\r\n'))
+  assert(exported.endsWith('"$3,507.30","$3,507.30","$0.00",""\r\n'))
   await button('Clear filters').click()
   await page.reload()
   await expect(button('Date Range, All Dates')).toBeVisible()
@@ -666,8 +762,12 @@ try {
   await expect(reportTable.locator('tbody td').nth(2)).toHaveText('$2,121.70')
   await back()
   await openReport('payments-collected', 'Payments Collected')
+  await expect(reportTable.locator('tbody tr')).toHaveCount(2)
+  await expect(reportTable).toContainText('Bank transfer')
+  await expect(reportTable).toContainText('Deposit wire note')
   await expect(reportTable).toContainText('ACH transfer')
-  await nav('INV-0042').click()
+  await expect(reportTable.locator('tfoot')).toContainText('$3,507.30')
+  await nav('INV-0042').first().click()
   await expect(page).toHaveURL(draftUrl)
   await page.goBack()
   await expect(reportTable).toContainText('ACH transfer')
@@ -691,6 +791,19 @@ try {
   await back()
   await expect(hub).toHaveCount(6)
   console.log('Reports hub, all six live reports, mobile width, URL filters, invoice links, CSV and PDF ok')
+  // Verify client directory and detail page reflect live metrics, project budget progress, invoices, and time.
+  await nav('Clients').click()
+  await expect(directoryRow).toContainText('$2,121.70')
+  await page.goto(clientDetailUrl)
+  await expect(page.locator('.report-metrics dd')).toHaveText(['0:00', '$2,121.70', '$5,629.00', '$3,507.30'])
+  await expect(page.locator('.project-row')).toContainText('15:00 / 20:00 (75%)')
+  await expect(page.locator('.client-detail')).toContainText('INV-0042')
+  await expect(page.locator('.client-detail')).toContainText('TIME-0043')
+  await expect(page.locator('.client-detail')).toContainText(note)
+  await page.setViewportSize({ width: 390, height: 844 })
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  await page.setViewportSize({ width: 1360, height: 960 })
+  console.log('Client directory, client detail metrics, project budget progress, invoices and recent time ok')
   // Verify deleting an issued invoice from the invoice page releases claimed time and removes it.
   await nav('Invoices').click()
   await button('New invoice').click()
