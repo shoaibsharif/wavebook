@@ -2,9 +2,11 @@ import { useRef, useState } from 'react'
 import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
 import { Copy, Plus } from 'lucide-react'
+import { projectBudgetProgress } from '../../lib/clients'
 import { addDaysIso, weekDaysOf } from '../../lib/date-ranges'
 import { formatHMM, parseDurationMinutes } from '../../lib/time'
 import type { TimeEntry } from '../../lib/types'
+import { BudgetIndicator } from '../ClientDetailPage'
 import { useTask } from '../shared'
 import { useWorkspace } from '../Workspace'
 import { dateLabel, total, type PeriodProps } from './DayView'
@@ -145,11 +147,14 @@ export function WeekMatrix({ date, lookup }: PeriodProps) {
               const { client, project, service } = lookup(row.assignment)
               const title = (client?.name ?? 'Internal') + ' — ' + (project?.name ?? 'No project')
               const subtitle = service ? 'Service: ' + service.name : 'No service'
+              const budget =
+                project && project.budgetType !== 'none' ? projectBudgetProgress(project, state) : null
               return (
                 <tr key={key}>
                   <th scope="row">
                     {title}
                     <p className="small">{subtitle}</p>
+                    {budget && <BudgetIndicator progress={budget} compact />}
                   </th>
                   {days.map(({ iso }) => (
                     <td key={iso}>

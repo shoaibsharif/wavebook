@@ -1,10 +1,12 @@
 import { useState } from 'react'
 import { Button } from '@ui-sdk/react/button'
 import { LockKeyhole, Pencil, Plus, Trash2 } from 'lucide-react'
+import { projectBudgetProgress } from '../../lib/clients'
 import { weekDaysOf } from '../../lib/date-ranges'
 import { entryBillableCents, formatHMM, resolveEntryRate } from '../../lib/time'
 import type { TimeEntry, Workspace } from '../../lib/types'
 import { Modal } from '../Account'
+import { BudgetIndicator } from '../ClientDetailPage'
 import { useTask } from '../shared'
 import { useWorkspace } from '../Workspace'
 import { EntryForm, type Assignment } from './EntryForm'
@@ -94,8 +96,10 @@ export function DayEntries({ date, lookup }: { date: string; lookup: Lookup }) {
 }
 
 function DayRow({ entry, lookup }: { entry: TimeEntry; lookup: Lookup }) {
+  const { state } = useWorkspace()
   const [editing, setEditing] = useState<TimeEntry>()
   const { client, project, service } = lookup(entry)
+  const budget = project && project.budgetType !== 'none' ? projectBudgetProgress(project, state) : null
   if (editing && !entry.invoiceId)
     return <EntryForm entry={editing} date={entry.date} close={() => setEditing(undefined)} />
   return (
@@ -103,6 +107,7 @@ function DayRow({ entry, lookup }: { entry: TimeEntry; lookup: Lookup }) {
       <div>
         <strong>{client?.name ?? 'Internal'}</strong>
         <p className="small">{project?.name ?? 'No project'}</p>
+        {budget && <BudgetIndicator progress={budget} compact />}
       </div>
       <div>
         {service?.name ?? 'No service'}

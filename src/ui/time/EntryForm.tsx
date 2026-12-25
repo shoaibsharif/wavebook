@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
 import { Textarea } from '@ui-sdk/react/textarea'
+import { projectBudgetProgress } from '../../lib/clients'
 import { formatHMM, parseDurationMinutes } from '../../lib/time'
 import type { TimeEntry, ActiveTimer } from '../../lib/types'
 import { Checkbox, useTask } from '../shared'
@@ -65,6 +66,13 @@ export function EntryForm({ entry, timer, date, close }: FormProps) {
   const [duration, setDuration] = useState(formatHMM(entry?.minutes ?? null))
   const [note, setNote] = useState(initial?.note ?? '')
   const minutes = parseDurationMinutes(duration)
+  const selectedProject = assignment.projectId
+    ? state.projects.find((p) => p.id === assignment.projectId)
+    : undefined
+  const budget =
+    selectedProject && selectedProject.budgetType !== 'none'
+      ? projectBudgetProgress(selectedProject, state)
+      : null
   async function save() {
     const { clientId, projectId, serviceId } = assignment
     const details = { clientId, projectId, serviceId, billable, note }
@@ -109,6 +117,11 @@ export function EntryForm({ entry, timer, date, close }: FormProps) {
           </label>
         )}
       </div>
+      {budget && (
+        <p className={'small budget-hint ' + (budget.over ? 'over' : budget.near ? 'near' : '')}>
+          Project budget: {budget.summary}
+        </p>
+      )}
       {minutes === undefined && (
         <p role="alert" className="warning">
           {durationError}

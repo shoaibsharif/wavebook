@@ -1,0 +1,501 @@
+import { useMemo, useState } from 'react'
+import { Link, useNavigate } from '@tanstack/react-router'
+import { Button } from '@ui-sdk/react/button'
+import { Input } from '@ui-sdk/react/input'
+import { ArrowLeft, Clock3, Mail, MapPin, Plus } from 'lucide-react'
+import {
+  formatClientTerms,
+  formatCurrencyTotals,
+  projectBudgetProgress,
+  summarizeClient,
+  type ProjectBudgetProgress,
+} from '../lib/clients'
+import { buildInitialDesign, invoiceDisplayStatus, invoiceDueNote, money } from '../lib/invoice'
+import { formatHMM } from '../lib/time'
+import type { BillingMethod, Client, Project, ProjectBudgetType } from '../lib/types'
+import { Modal } from './Account'
+import { StatusBadge } from './InvoiceSheet'
+import { ArchiveButton, RateField, useArchiveFilter, useTask } from './shared'
+import { canInvoice } from './time/AllEntriesView'
+import { dateLabel, entryLookup, EntryStatus } from './time/DayView'
+import { GenerateInvoiceModal } from './time/GenerateInvoiceModal'
+import { SelectField, useWorkspace } from './Workspace'
+
+const methods: Record<BillingMethod, string> = {
+  client_rate: 'Client rate',
+  project_rate: 'Project rate',
+  service_rate: 'Service rates',
+  flat_rate: 'Flat rate',
+}
+
+const budgetTypes: Record<ProjectBudgetType, string> = {
+  none: 'No budget',
+  hours: 'Hours budget',
+  amount: 'Amount budget',
+}
+
+export function BudgetIndicator({
+  progress,
+  compact = false,
+}: {
+  progress: ProjectBudgetProgress
+  compact?: boolean
+}) {
+  const tone = progress.over ? 'over' : progress.near ? 'near' : 'ok'
+  if (compact) {
+    return (
+      <div className={'budget-compact ' + tone} title={`Project budget: ${progress.summary}`}>
+        <span className="budget-track" aria-hidden="true">
+          <span className="budget-fill" style={{ width: `${progress.barPercent}%` }} />
+        </span>
+        <span>
+          {progress.usedLabel} / {progress.limitLabel}
+        </span>
+      </div>
+    )
+  }
+  return (
+    <div className={'budget-meter ' + tone}>
+      <div className="row between small">
+        <span>{progress.type === 'hours' ? 'Hours budget' : 'Amount budget'}</span>
+        <span>
+          {progress.summary}
+          {progress.over ? ' · Over budget' : ''}
+        </span>
+      </div>
+      <div
+        className="budget-track"
+        role="progressbar"
+        aria-label={progress.type === 'hours' ? 'Hours budget used' : 'Amount budget used'}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={progress.percent}
+      >
+        <div className="budget-fill" style={{ width: `${progress.barPercent}%` }} />
+      </div>
+    </div>
+  )
+}
+
+function ProjectEditor({ client, project, close }: { client: Client; project?: Project; close: () => void }) {
+  const { run } = useWorkspace()
+  const { act, busy, error } = useTask()
+  const [billingMethod, setMethod] = useState<BillingMethod>(project?.billingMethod ?? 'client_rate')
+  const [budgetType, setBudgetType] = useState<ProjectBudgetType>(project?.budgetType ?? 'none')
+  const [budgetRaw, setBudgetRaw] = useState(() => {
+    if (!project || project.budgetType === 'none' || project.budgetValue <= 0) return ''
+    return project.budgetType === 'hours'
+      ? String(Number((project.budgetValue / 60).toFixed(2)))
+      : String(project.budgetValue / 100)
+  })
+  const priced = billingMethod === 'project_rate' || billingMethod === 'flat_rate'
+  return (
+    <Modal initialFocus="input[name=name]" title={project ? 'Edit project' : 'Add project'} onClose={close}>
+      <form
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault()
+          const data = new FormData(e.currentTarget)
+          const numericBudget = Number(budgetRaw)
+          const budgetValue =
+            budgetType === 'none'
+              ? 0
+              : budgetType === 'hours'
+                ? Math.round(numericBudget * 60)
+                : Math.round(numericBudget * 100)
+          const fields = {
+            name: String(data.get('name')).trim(),
+            billingMethod,
+            rateCents: priced
+              ? Math.round(Number(data.get('rate')) * 100)
+              : project?.billingMethod === billingMethod
+                ? project.rateCents
+                : 0,
+            budgetType,
+            budgetValue,
+          }
+          act(async () => {
+            await run(
+              project
+                ? { op: 'editProject', id: project.id, ...fields }
+                : { op: 'addProject', clientId: client.id, ...fields },
+            )
+            close()
+          })
+        }}
+      >
+        <label>
+          Project name
+          <Input className="field" name="name" required maxLength={200} defaultValue={project?.name} />
+        </label>
+        <SelectField label="Billing method" options={methods} value={billingMethod} onChange={setMethod} />
+        {priced && (
+          <RateField
+            label={billingMethod === 'flat_rate' ? 'Flat price' : 'Hourly rate'}
+            cents={project?.rateCents}
+          />
+        )}
+        <SelectField
+          label="Project budget"
+          options={budgetTypes}
+          value={budgetType}
+          onChange={(next) => {
+            setBudgetType(next)
+            if (next === 'none') setBudgetRaw('')
+          }}
+        />
+        {budgetType !== 'none' && (
+          <label>
+            {budgetType === 'hours' ? 'Budget (hours)' : `Budget (${client.currency})`}
+            <Input
+              className="field"
+              name="budgetValue"
+              type="number"
+              required
+              min="0.01"
+              max={budgetType === 'hours' ? '100000' : '1000000000'}
+              step={budgetType === 'hours' ? 'any' : '0.01'}
+              placeholder={budgetType === 'hours' ? '20' : '5000.00'}
+              value={budgetRaw}
+              onValueChange={setBudgetRaw}
+            />
+          </label>
+        )}
+        {error}
+        <Button type="submit" className="btn primary" disabled={busy}>
+          {project ? 'Save project' : 'Add project'}
+        </Button>
+      </form>
+    </Modal>
+  )
+}
+
+const dateStyle = { month: 'short', day: 'numeric', year: 'numeric' } as const
+
+export function ClientDetailPage({ clientId }: { clientId: string }) {
+  const {
+    state,
+    run,
+    editClient,
+    status: { today },
+  } = useWorkspace()
+  const navigate = useNavigate()
+  const { act, busy, error } = useTask()
+  const [editor, setEditor] = useState<Project | 'new'>()
+  const [invoicingTime, setInvoicingTime] = useState(false)
+  const client = state.clients.find((c) => c.id === clientId)
+  const projects = useMemo(
+    () => state.projects.filter((p) => p.clientId === clientId),
+    [state.projects, clientId],
+  )
+  const { visible: visibleProjects, toggle: projectToggle } = useArchiveFilter(
+    projects,
+    'Show archived projects',
+  )
+  const lookup = useMemo(() => entryLookup(state), [state])
+  const clientEntries = useMemo(
+    () => state.entries.filter((e) => e.clientId === clientId).sort((a, b) => b.date.localeCompare(a.date)),
+    [state.entries, clientId],
+  )
+  const unbilledEntries = useMemo(() => clientEntries.filter(canInvoice), [clientEntries])
+  const clientInvoices = useMemo(
+    () => state.invoices.filter((i) => i.clientId === clientId).reverse(),
+    [state.invoices, clientId],
+  )
+  const summary = useMemo(() => (client ? summarizeClient(client, state) : null), [client, state])
+
+  if (!client || !summary) {
+    return (
+      <div className="client-detail stack">
+        <Link className="text-link row" to="/clients">
+          <ArrowLeft size={17} />
+          Back to clients
+        </Link>
+        <p className="panel inset">Client not found.</p>
+      </div>
+    )
+  }
+
+  async function createInvoice() {
+    if (!client) return
+    const design = buildInitialDesign({
+      client,
+      billing: state.billing,
+      today,
+      lineItems: [
+        { id: crypto.randomUUID(), title: '', description: '', quantity: 1, unit: '', rateCents: 0 },
+      ],
+    })
+    const { id } = await run({
+      op: 'draftInvoice',
+      clientId: client.id,
+      design: { ...design, title: 'INVOICE' },
+    })
+    await navigate({ to: '/invoices/$invoiceId', params: { invoiceId: id } })
+  }
+
+  const recentEntries = clientEntries.slice(0, 10)
+  return (
+    <div className="client-detail stack">
+      <Link className="text-link row" to="/clients">
+        <ArrowLeft size={17} />
+        Back to clients
+      </Link>
+      <div className="page-head">
+        <div>
+          <div className="row wrap">
+            <h1>{client.name}</h1>
+            {client.archived && <span className="badge archived">Archived</span>}
+          </div>
+          <div className="client-details client-detail-meta">
+            {(client.email || client.billingAddress) && (
+              <div className="client-contact">
+                {client.email && (
+                  <p className="row">
+                    <Mail size={15} />
+                    {client.email}
+                  </p>
+                )}
+                {client.billingAddress && (
+                  <p className="row top">
+                    <MapPin size={15} />
+                    <span>{client.billingAddress}</span>
+                  </p>
+                )}
+              </div>
+            )}
+            <div>
+              <p className="small">Hourly rate</p>
+              {money(client.rateCents, client.currency)}/hr {client.currency}
+            </div>
+            <div>
+              <p className="small">Payment terms</p>
+              {formatClientTerms(client.paymentTermsDays)}
+            </div>
+          </div>
+        </div>
+        <div className="row actions wrap">
+          <Button className="btn" onClick={() => editClient(client)}>
+            Edit
+          </Button>
+          <ArchiveButton
+            archived={client.archived}
+            onChange={(archived) => run({ op: 'editClient', id: client.id, archived })}
+          />
+          {unbilledEntries.length > 0 && (
+            <Button className="btn" onClick={() => setInvoicingTime(true)}>
+              <Clock3 size={16} />
+              Invoice unbilled time
+            </Button>
+          )}
+          <Button className="btn primary" disabled={busy} onClick={() => act(createInvoice)}>
+            <Plus />
+            New invoice
+          </Button>
+        </div>
+      </div>
+      {error}
+      <dl className="report-metrics">
+        <div className="panel">
+          <dt>Unbilled time</dt>
+          <dd>{formatHMM(summary.unbilledMinutes) || '0:00'}</dd>
+          <div className="small metric-sub">{money(summary.unbilledCents, client.currency)}</div>
+        </div>
+        <div className="panel">
+          <dt>Outstanding</dt>
+          <dd>{formatCurrencyTotals(summary.currencies, 'outstandingCents', client.currency)}</dd>
+        </div>
+        <div className="panel">
+          <dt>Total billed</dt>
+          <dd>{formatCurrencyTotals(summary.currencies, 'billedCents', client.currency)}</dd>
+        </div>
+        <div className="panel">
+          <dt>Collected</dt>
+          <dd>{formatCurrencyTotals(summary.currencies, 'collectedCents', client.currency)}</dd>
+        </div>
+      </dl>
+
+      <section className="panel inset stack">
+        <div className="row between wrap">
+          <h2>Projects</h2>
+          <div className="row wrap actions">
+            {projectToggle}
+            <Button className="btn" onClick={() => setEditor('new')}>
+              <Plus /> Add project
+            </Button>
+          </div>
+        </div>
+        {!visibleProjects.length ? (
+          <p className="small">{projects.length ? 'No active projects.' : 'No projects yet.'}</p>
+        ) : (
+          <div>
+            {visibleProjects.map((project) => {
+              const progress = projectBudgetProgress(project, state)
+              return (
+                <div className="list project-row" key={project.id}>
+                  <div className="project-row-main stack">
+                    <div className="row wrap">
+                      <strong>{project.name}</strong>
+                      <span className="badge">{methods[project.billingMethod]}</span>
+                      {project.archived && <span className="badge archived">Archived</span>}
+                      {project.billingMethod === 'project_rate' && (
+                        <span>{money(project.rateCents, client.currency)}/hr</span>
+                      )}
+                      {project.billingMethod === 'flat_rate' && (
+                        <span>{money(project.rateCents, client.currency)}</span>
+                      )}
+                    </div>
+                    {progress && <BudgetIndicator progress={progress} />}
+                  </div>
+                  <div className="row wrap actions">
+                    <Button className="btn" onClick={() => setEditor(project)}>
+                      Edit
+                    </Button>
+                    <ArchiveButton
+                      archived={project.archived}
+                      onChange={(archived) => run({ op: 'editProject', id: project.id, archived })}
+                    />
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </section>
+
+      <section className="panel">
+        <div className="row between wrap time-heading">
+          <h2>Invoices</h2>
+          {clientInvoices.length > 0 && (
+            <Link className="text-link" to="/invoices" search={{ clientId: client.id }}>
+              View all invoices
+            </Link>
+          )}
+        </div>
+        {!clientInvoices.length ? (
+          <p className="time-empty small">No invoices for this client yet.</p>
+        ) : (
+          <table className="time-table invoices-table">
+            <thead>
+              <tr>
+                <th>Invoice #</th>
+                <th>Issue / Due date</th>
+                <th>Status</th>
+                <th>Amount</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {clientInvoices.map((inv) => {
+                const status = invoiceDisplayStatus(inv, today)
+                const issued = inv.design.issueDate || inv.issuedAt?.slice(0, 10)
+                const due = inv.design.dueDate
+                return (
+                  <tr key={inv.id}>
+                    <td>
+                      <Link className="text-link" to="/invoices/$invoiceId" params={{ invoiceId: inv.id }}>
+                        {inv.number || inv.design.customNumber || 'Draft invoice'}
+                      </Link>
+                    </td>
+                    <td>
+                      {issued ? dateLabel(issued, dateStyle) : '—'}
+                      <div className={'small ' + status}>
+                        {inv.paidAt
+                          ? 'Paid ' + dateLabel(inv.paidAt.slice(0, 10), dateStyle)
+                          : due
+                            ? 'Due ' +
+                              dateLabel(due, dateStyle) +
+                              (status === 'draft' ? '' : ' · ' + invoiceDueNote(inv, today))
+                            : 'No due date'}
+                      </div>
+                    </td>
+                    <td>
+                      <StatusBadge status={status} />
+                    </td>
+                    <td>
+                      <strong>{money(inv.amountCents, inv.currency)}</strong>
+                      {inv.paidTotalCents > 0 && inv.balanceDueCents > 0 && (
+                        <div className="small">{money(inv.balanceDueCents, inv.currency)} due</div>
+                      )}
+                    </td>
+                    <td>
+                      <div className="row actions">
+                        <Link className="text-link" to="/invoices/$invoiceId" params={{ invoiceId: inv.id }}>
+                          {status === 'draft' ? 'Edit draft' : 'View'}
+                        </Link>
+                      </div>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        )}
+      </section>
+
+      <section className="panel">
+        <div className="row between wrap time-heading">
+          <h2>Recent time</h2>
+          {clientEntries.length > 0 && (
+            <Link className="text-link" to="/time-tracking" search={{ view: 'all', clientId: client.id }}>
+              View all time
+            </Link>
+          )}
+        </div>
+        {!recentEntries.length ? (
+          <p className="time-empty small">No time logged for this client yet.</p>
+        ) : (
+          <div className="time-scroll">
+            <table className="time-table">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Project / Service</th>
+                  <th>Note</th>
+                  <th>Duration</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {recentEntries.map((entry) => {
+                  const { project, service } = lookup(entry)
+                  return (
+                    <tr key={entry.id}>
+                      <td>{dateLabel(entry.date, dateStyle)}</td>
+                      <td>
+                        <strong>{project?.name ?? 'No project'}</strong>
+                        {service && <div className="small">{service.name}</div>}
+                      </td>
+                      <td className="time-note">{entry.note || '—'}</td>
+                      <td>
+                        <strong>{formatHMM(entry.minutes) || '—'}</strong>
+                      </td>
+                      <td>
+                        <EntryStatus entry={entry} />
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {editor && (
+        <ProjectEditor
+          client={client}
+          project={editor === 'new' ? undefined : editor}
+          close={() => setEditor(undefined)}
+        />
+      )}
+      {invoicingTime && (
+        <GenerateInvoiceModal
+          selected={unbilledEntries}
+          lookup={lookup}
+          close={() => setInvoicingTime(false)}
+        />
+      )}
+    </div>
+  )
+}

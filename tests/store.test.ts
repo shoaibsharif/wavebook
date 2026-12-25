@@ -852,3 +852,48 @@ test('duplicateInvoice copies any invoice status into a fresh draft with fresh l
   assert.equal(store.read().invoices.find((i) => i.id === sourceId)?.payments.length, 2)
   await rejects(run({ op: 'duplicateInvoice', id: 'missing' }), /not found/)
 })
+
+test('project budgets validate types/bounds, reset cleanly to none, and round-trip through backup', async () => {
+  const { store, run, clientId } = await setup()
+  await rejects(
+    run({ op: 'addProject', clientId, name: 'BadZero', budgetType: 'hours', budgetValue: 0 }),
+    /greater than zero/,
+  )
+  await rejects(
+    run({ op: 'addProject', clientId, name: 'BadNone', budgetType: 'none', budgetValue: 60 }),
+    /must be zero/,
+  )
+  await rejects(
+    run({ op: 'addProject', clientId, name: 'TooBig', budgetType: 'hours', budgetValue: 6_000_001 }),
+    /too large/,
+  )
+  const { id: hoursId } = await run({
+    op: 'addProject',
+    clientId,
+    name: 'Retainer',
+    budgetType: 'hours',
+    budgetValue: 1200,
+  })
+  const { id: amtId } = await run({
+    op: 'addProject',
+    clientId,
+    name: 'Fixed Cap',
+    budgetType: 'amount',
+    budgetValue: 250000,
+  })
+  const projects = store.read().projects
+  assert.equal(projects.find((p) => p.id === hoursId)?.budgetType, 'hours')
+  assert.equal(projects.find((p) => p.id === hoursId)?.budgetValue, 1200)
+  assert.equal(projects.find((p) => p.id === amtId)?.budgetType, 'amount')
+  assert.equal(projects.find((p) => p.id === amtId)?.budgetValue, 250000)
+
+  // Clearing budgetType back to 'none' automatically zeroes budgetValue.
+  await run({ op: 'editProject', id: hoursId, budgetType: 'none' })
+  assert.equal(store.read().projects.find((p) => p.id === hoursId)?.budgetType, 'none')
+  assert.equal(store.read().projects.find((p) => p.id === hoursId)?.budgetValue, 0)
+
+  const backup = store.backup()
+  const restored = new Store(memoryStorage())
+  restored.restore(backup)
+  assert.deepEqual(restored.backup(), backup)
+})
