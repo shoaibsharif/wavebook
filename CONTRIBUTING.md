@@ -19,9 +19,9 @@ If Chromium is already installed, skip the browser download and set `CHROMIUM_PA
 - `npm run format:check` checks formatting with Oxfmt. Run `npm run format` to apply it.
 - `npm run lint` runs Oxlint with TypeScript and React rules. Use `npm run lint:fix` to apply safe fixes.
 - `npm run check` checks TypeScript.
-- `npm test` runs the SQLite store, time, invoice, report, and PDF tests.
+- `npm test` runs the SQLite store, time, expense, mileage, invoice, estimate, recurring, reminder, email, report, ZIP, and PDF unit tests.
 - `npm run build` builds the production Worker and browser assets. Run `npm run preview` to inspect a built copy locally.
-- `npm run verify` runs isolated temporary Workers on a free loopback port. It exercises owner setup, OAuth scopes, MCP tools, time tracking, invoices, public `/i/:token` links, all six business reports, CSV/PDF exports, Backup v3 restore, and password recovery.
+- `npm run verify` runs isolated temporary Workers on a free loopback port. It exercises owner setup, OAuth consent scopes, MCP v1/v2 tools, time tracking, expenses and mileage, invoices and partial payments, estimates (`/e/:token`), recurring schedules, public links (`/i/:token`, `/c/:token`), all eight business reports, CSV/PDF/ZIP exports, Backup v7 restore, password recovery, and opt-in mock Resend email and reminder flows.
 
 To check the Worker package without deploying it, run `npx cf build && npx cf deploy --prebuilt --dry-run`.
 

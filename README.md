@@ -1,6 +1,6 @@
 # WaveBook
 
-WaveBook is an open-source, self-hosted time tracker and invoicing app for freelancers and solo contractors. It runs on a single Cloudflare Worker with a SQLite-backed Durable Object, so your business data stays in your own Cloudflare account with no external database, R2 bucket, or email service required.
+WaveBook is an open-source, self-hosted time tracker, expense tracker, and invoicing app for freelancers and solo contractors. It runs on a single Cloudflare Worker with a SQLite-backed Durable Object, so your business data stays in your own Cloudflare account with no external database, R2 bucket, or email service required.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/shoaibsharif/wavebook)
 
@@ -10,30 +10,47 @@ WaveBook is an open-source, self-hosted time tracker and invoicing app for freel
 
 ## Features
 
-- **Clients, projects, and services** with per-client currency, billing address, payment terms, project billing methods (client rate, project rate, service rate, or flat rate), and reusable billable services.
-- **Time tracking** across `Day`, `Week` (blur-save timesheet grid with copy previous week and copy rows), `Month` calendar, and `All` views, plus a persistent live timer, URL-persisted date-range filters, and CSV export.
-- **Customizable invoices** generated directly from unbilled time (`Grouped`, `Detailed`, or `Simple` lines) or created manually. Edit drafts and unsent issued invoices directly on the invoice sheet with `Plain`, `Modern`, and `Classic` templates, `Sans`/`Serif`/`Mono` fonts, custom accent colors, logo upload, discounts, taxes, and editable labels. Sent and paid invoices lock from editing; any invoice can be deleted to release billed time and revoke its share link.
-- **Plain client portal, share links, and PDFs** at `/i/:token` (single invoice), `/e/:token` (estimate review/accept), and `/c/:token` (passwordless per-client portal with balance summary, inline estimate review, open/paid invoices, optional `Pay invoice` link, single PDF, and bulk ZIP download) with live revocation and zero WaveBook branding or internal metadata.
-- **Zero-config sending & opt-in email automation** with a prefilled **Send** modal (`mailto:` + copy message) out of the box, plus optional Resend integration (`RESEND_API_KEY`) for 1-click direct email delivery, delivery history, and idempotent overdue invoice reminders.
-- **Six live business reports** under `/reports`: Revenue by Client, Invoice Details, Accounts Aging, Payments Collected, Time Entry Details, and Sales Tax Summary, each with URL-persisted filters, formula-safe CSV export, and plain landscape PDF export.
-- **OAuth MCP server** at `/api/mcp` for reading clients, projects, services, time, invoices, and billing defaults, logging or updating time (including blank hours), and drafting invoices.
+- **Clients, projects, budgets, and services:** compact `/clients` directory opening a `/clients/:clientId` client hub with unbilled, outstanding, billed, and collected totals, per-client currency and payment terms, project billing methods (client rate, project rate, service rate, or flat rate), optional hour or dollar project budgets with live progress bars, and reusable billable services.
+- **Time tracking:** `Day`, `Week` (blur-save timesheet grid with budget indicators, copy previous week, and copy rows), `Month` calendar, and `All` views, plus a persistent live timer, URL-persisted date filters, and CSV export.
+- **Expenses, mileage, and billable reimbursements:** dedicated `/expenses` page for business expenses and calculated mileage trips (stored in exact integer hundredths and tenths of a cent, such as `$0.725/mi`), overhead vs. client tracking, formula-safe CSV export, and pulling unbilled client expenses onto invoices alongside time entries with per-line `Taxable` toggles.
+- **Invoices, partial payments, and bulk ZIP export:** generate drafts from unbilled time and expenses (`Grouped`, `Detailed`, or `Simple` lines) or build manually. Edit directly on the invoice sheet with `Plain`, `Modern`, and `Classic` templates, `Sans`/`Serif`/`Mono` fonts, custom accent colors, logo upload, discounts, taxes, and editable labels. Record partial payments and deposits with method and notes, duplicate any invoice into a new draft, and download selected invoice PDFs as a client-side `.zip` archive.
+- **Estimates and recurring schedules:** switch between `Invoices | Estimates | Recurring` inside `/invoices`. Share passwordless `/e/:token` estimate links where clients can accept, request changes, or decline, then convert estimates into invoices in one click. Schedule weekly, biweekly, monthly, quarterly, or yearly recurring invoices (`Save as draft` or `Auto-issue`) on Cloudflare Durable Object alarms.
+- **Client portal, share links, and payment buttons:** unauthenticated, zero-branding links at `/i/:token` (single invoice), `/e/:token` (estimate review), and `/c/:token` (passwordless per-client portal with balance summary, inline estimate review, open and paid invoices, single PDF, and bulk ZIP download), with live revocation and optional universal `https://` `Pay invoice` links.
+- **Zero-config sending and opt-in email automation:** a prefilled **Send** modal (`mailto:` and copy message) works out of the box with zero secrets. Add `RESEND_API_KEY` and `WAVEBOOK_EMAIL_FROM` later for 1-click direct email delivery, delivery history, and idempotent overdue invoice reminders.
+- **Eight live business reports:** under `/reports`: Revenue by Client, Invoice Details, Accounts Aging, Payments Collected, Sales Tax Summary, Profit & Loss (cash-basis gross with a separate calculated `Mileage *` row and Prior Period comparison), Expense Details, and Time Entry Details, each with URL-persisted filters, formula-safe CSV export, and plain landscape PDF export.
+- **OAuth MCP server:** `/api/mcp` with 20 read/write tools (12 read and 8 write under OAuth consent version 2) for reading clients, projects, services, time, expenses, estimates, invoices, billing defaults, and live report summaries, logging or updating time and expenses, and drafting estimates or invoices.
 
 ## Screenshots
 
 <table>
   <tr>
-    <td align="center"><a href="docs/week-timesheet.png"><img src="docs/week-timesheet.png" width="260" alt="Weekly timesheet grid"></a><br>Weekly timesheet</td>
-    <td align="center"><a href="docs/invoices.png"><img src="docs/invoices.png" width="260" alt="Invoices dashboard with KPI cards"></a><br>Invoices dashboard</td>
-    <td align="center"><a href="docs/invoice-editor.png"><img src="docs/invoice-editor.png" width="260" alt="Direct-on-invoice editor and Customize panel"></a><br>Invoice editor</td>
+    <td align="center"><a href="docs/week-timesheet.png"><img src="docs/week-timesheet.png" width="260" alt="Weekly timesheet grid with project budget bars"></a><br>Weekly timesheet &amp; budgets</td>
+    <td align="center"><a href="docs/client-detail.png"><img src="docs/client-detail.png" width="260" alt="Client detail hub with KPIs, client portal card, and project budgets"></a><br>Client hub (<code>/clients/:id</code>)</td>
+    <td align="center"><a href="docs/expenses.png"><img src="docs/expenses.png" width="260" alt="Expenses and mileage tracker with billable status badges"></a><br>Expenses &amp; mileage</td>
   </tr>
   <tr>
-    <td align="center"><a href="docs/invoice.png"><img src="docs/invoice.png" width="260" alt="Issued invoice view with Edit, Delete, Mark as sent, Mark as paid, and Share link"></a><br>Issued invoice</td>
-    <td align="center"><a href="docs/public-invoice.png"><img src="docs/public-invoice.png" width="260" alt="Unauthenticated public client invoice page"></a><br>Client link (<code>/i/:token</code>)</td>
-    <td align="center"><a href="docs/reports.png"><img src="docs/reports.png" width="260" alt="Reports hub with six live business reports"></a><br>Reports hub</td>
+    <td align="center"><a href="docs/invoices.png"><img src="docs/invoices.png" width="260" alt="Invoices dashboard with switcher, KPI cards, partial status, and bulk ZIP download"></a><br>Invoices &amp; bulk ZIP</td>
+    <td align="center"><a href="docs/invoice-editor.png"><img src="docs/invoice-editor.png" width="260" alt="Direct-on-invoice editor with Customize panel and taxable toggles"></a><br>Invoice editor</td>
+    <td align="center"><a href="docs/invoice.png"><img src="docs/invoice.png" width="260" alt="Issued partially paid invoice view with payment ledger, Send, Duplicate, and payment link"></a><br>Partial payments &amp; Send</td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/estimates.png"><img src="docs/estimates.png" width="260" alt="Estimates dashboard with sent, accepted, and draft quotes"></a><br>Estimates dashboard</td>
+    <td align="center"><a href="docs/public-estimate.png"><img src="docs/public-estimate.png" width="260" alt="Unauthenticated public estimate link with Accept and Request changes actions"></a><br>Estimate link (<code>/e/:token</code>)</td>
+    <td align="center"><a href="docs/recurring.png"><img src="docs/recurring.png" width="260" alt="Recurring invoice schedules with cadence, next run, and auto-issue or draft modes"></a><br>Recurring schedules</td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/client-portal.png"><img src="docs/client-portal.png" width="260" alt="Passwordless unbranded client portal with balance summary, estimate review, Pay invoice link, and bulk ZIP"></a><br>Client portal (<code>/c/:token</code>)</td>
+    <td align="center"><a href="docs/public-invoice.png"><img src="docs/public-invoice.png" width="260" alt="Unauthenticated public invoice page with Pay invoice button and remaining balance"></a><br>Invoice link (<code>/i/:token</code>)</td>
+    <td align="center"><a href="docs/send-modal.png"><img src="docs/send-modal.png" width="260" alt="Zero-config Send modal with prefilled message, payment link, mailto, and copy actions"></a><br>Zero-config Send modal</td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/reports.png"><img src="docs/reports.png" width="260" alt="Reports hub with eight live business reports"></a><br>Reports hub (8 reports)</td>
+    <td align="center"><a href="docs/profit-and-loss.png"><img src="docs/profit-and-loss.png" width="260" alt="Profit and Loss report with Prior Period comparison and separate Mileage row"></a><br>Profit &amp; Loss</td>
+    <td align="center"><a href="docs/report-detail.png"><img src="docs/report-detail.png" width="260" alt="Invoice Details live report with paid and outstanding balances"></a><br>Invoice Details report</td>
   </tr>
 </table>
 
-Sample exports: [Invoice PDF](docs/example-invoice.pdf) · [Report PDF](docs/example-report.pdf) · [Mobile view](docs/mobile.png)
+Sample exports: [Invoice PDF](docs/example-invoice.pdf) · [Estimate PDF](docs/example-estimate.pdf) · [Profit &amp; Loss PDF](docs/example-report.pdf) · [Mobile view](docs/mobile.png)
 
 ## Deploy to Cloudflare
 
@@ -94,14 +111,14 @@ npm run dev
 
 1. Open [http://127.0.0.1:5173](http://127.0.0.1:5173). Visits to `http://localhost:5173` redirect there automatically.
 2. Copy `WAVEBOOK_SETUP_KEY` from the generated `.dev.vars` file into **Setup key** and create your owner account.
-3. Add a client (and optional projects) under **Clients**, add services and billing defaults under **Settings**, log time under **Time tracking**, and click **Generate invoice** to draft and customize your first invoice.
+3. Add a client (and optional projects with budgets) under **Clients**, add services and billing defaults under **Settings**, log time under **Time tracking** or expenses under **Expenses**, and click **Generate invoice** to draft and customize your first invoice.
 
 Keep `.dev.vars` and `.cloudflare/state/` private. [Download a backup](docs/self-hosting.md#back-up-and-restore) from **Settings** before clearing local state.
 
 ## Documentation and development
 
 - [Self-host on Cloudflare](docs/self-hosting.md): one-click and CLI deploys, custom domains, backups, and password recovery.
-- [Connect an MCP assistant](docs/mcp.md): OAuth setup and all 11 read/write MCP tools.
+- [Connect an MCP assistant](docs/mcp.md): OAuth setup and all 20 read/write MCP tools.
 - [Architecture notes](docs/architecture.md): SQLite Durable Object schema, invoicing invariants, and security model.
 - [Contribution guide](CONTRIBUTING.md): formatting (`npm run format`), linting (`npm run lint`), unit tests (`npm test`), and full browser/MCP verification (`npm run verify`).
 
