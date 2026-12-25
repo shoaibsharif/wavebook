@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
-import type { EmailPayload, EmailTransport } from '../src/server/email'
+import { classifyResendResponse, type EmailPayload, type EmailTransport } from '../src/server/email'
 import { runDueReminders } from '../src/server/reminders'
 import { Store, type ReminderFinalizeInput, type StoreStorage } from '../src/server/store'
 import type { Action } from '../src/lib/types'
@@ -202,11 +202,16 @@ test('reminders enforce B3 exact payload retry, 23h unknown cutoff, reclaim elig
   assert.equal(row1.attempt_count, 1)
   assert.equal(Date.parse(row1.next_attempt_at), startMs + 300_000)
 
-  // Attempt 2 at +5 min -> retries EXACT same stored payload_json and Idempotency-Key!
-  await runDueReminders(store, transport, sender, startMs + 300_000)
+  // P4-B4: Attempt 2 after advancing across midnight (+18h, so daysOverdue would change 7 -> 8 if rebuilt)
+  // MUST still send the EXACT byte-identical stored payload_json and Idempotency-Key!
+  const nextDayRetryMs = startMs + 18 * 3_600_000
+  t.mock.timers.setTime(nextDayRetryMs)
+  await runDueReminders(store, transport, sender, nextDayRetryMs)
   assert.equal(sentPayloads.length, 2)
   assert.equal(sentPayloads[1].key, sentPayloads[0].key)
   assert.equal(sentPayloads[1].json, sentPayloads[0].json)
+  assert(sentPayloads[1].json.includes('7 days past due'))
+  t.mock.timers.setTime(startMs)
 
   // Reclaim check: if balance changes after an ambiguous attempt -> marks 'unknown', NEVER resends!
   await run({
@@ -216,7 +221,7 @@ test('reminders enforce B3 exact payload retry, 23h unknown cutoff, reclaim elig
     paidAt: '2026-06-15',
     method: 'card',
   })
-  const afterBalanceChange = await runDueReminders(store, transport, sender, startMs + 300_000 + 900_000)
+  const afterBalanceChange = await runDueReminders(store, transport, sender, nextDayRetryMs + 900_000)
   assert.equal(afterBalanceChange.processed, 0)
   assert.equal(sentPayloads.length, 2)
   assert.equal(
@@ -379,4 +384,598 @@ test('reminders handle B4 Resend error classification (429 rate/quota, 401/403 c
   assert.equal(batch2.sent, 2)
   assert.equal(batch2.hasMore, false)
   assert.equal(store.nextReminderWakeAt(batchMs + 60_000), null)
+})
+
+test('reminders enforce all off-switches with positive controls (P4-B2)', async (t) => {
+  const startMs = Date.parse('2026-06-15T13:00:00Z') // 09:00 EDT
+  t.mock.timers.enable({ apis: ['Date'], now: startMs })
+
+  async function seedInvoice(
+    store: Store,
+    run: (a: Action) => Promise<{ id: string }>,
+    clientId: string,
+    { markSent = true } = {},
+  ) {
+    const { id } = await run({
+      op: 'draftInvoice',
+      clientId,
+      design: {
+        issueDate: '2026-06-01',
+        dueDate: '2026-06-08',
+        lineItems: [
+          { id: `l-${seq}`, title: 'Work', description: '', quantity: 1, unit: '', rateCents: 10000 },
+        ],
+      },
+    })
+    await run({ op: 'issueInvoice', id })
+    if (markSent) await run({ op: 'markSent', id })
+    assert(store.read().invoices.some((i) => i.id === id))
+    return id
+  }
+
+  // 1) reminders.enabled = false -> 0 sends; enable -> 1 send.
+  {
+    const { store, run } = createWorkspace('America/New_York')
+    const { id: clientId } = await run({
+      op: 'addClient',
+      name: 'C1',
+      email: 'ap@c1.example',
+      rateCents: 10000,
+    })
+    await run({
+      op: 'updateBilling',
+      billing: {
+        emailFrom: 'billing@studio.example',
+        reminders: { enabled: false, daysAfterDue: [7], sendHourLocal: 9 },
+      },
+    })
+    await seedInvoice(store, run, clientId)
+    let calls = 0
+    const transport: EmailTransport = {
+      async send() {
+        calls++
+        return { kind: 'sent', providerId: 're_1' }
+      },
+    }
+    assert.equal((await runDueReminders(store, transport, sender, startMs)).sent, 0)
+    assert.equal(calls, 0)
+    await run({
+      op: 'updateBilling',
+      billing: { reminders: { enabled: true, daysAfterDue: [7], sendHourLocal: 9 } },
+    })
+    assert.equal((await runDueReminders(store, transport, sender, startMs)).sent, 1)
+    assert.equal(calls, 1)
+  }
+
+  // 2) Invoice paused before first attempt -> 0 sends; unpause -> 1 send.
+  {
+    const { store, run } = createWorkspace('America/New_York')
+    const { id: clientId } = await run({
+      op: 'addClient',
+      name: 'C2',
+      email: 'ap@c2.example',
+      rateCents: 10000,
+    })
+    await run({
+      op: 'updateBilling',
+      billing: {
+        emailFrom: 'billing@studio.example',
+        reminders: { enabled: true, daysAfterDue: [7], sendHourLocal: 9 },
+      },
+    })
+    const invId = await seedInvoice(store, run, clientId)
+    await run({ op: 'setInvoiceRemindersPaused', id: invId, paused: true })
+    let calls = 0
+    const transport: EmailTransport = {
+      async send() {
+        calls++
+        return { kind: 'sent', providerId: 're_2' }
+      },
+    }
+    assert.equal((await runDueReminders(store, transport, sender, startMs)).sent, 0)
+    assert.equal(calls, 0)
+    await run({ op: 'setInvoiceRemindersPaused', id: invId, paused: false })
+    assert.equal((await runDueReminders(store, transport, sender, startMs)).sent, 1)
+    assert.equal(calls, 1)
+  }
+
+  // 3) Invoice paused while pending: !hadAmbiguous -> cancelled (no unknown delivery), hadAmbiguous -> unknown WITH delivery row!
+  {
+    const { storage, store, run } = createWorkspace('America/New_York')
+    const { id: clientId } = await run({
+      op: 'addClient',
+      name: 'C3',
+      email: 'ap@c3.example',
+      rateCents: 10000,
+    })
+    await run({
+      op: 'updateBilling',
+      billing: {
+        emailFrom: 'billing@studio.example',
+        reminders: { enabled: true, daysAfterDue: [7], sendHourLocal: 9 },
+      },
+    })
+    const invClean = await seedInvoice(store, run, clientId)
+    let calls = 0
+    const rateLimitTransport: EmailTransport = {
+      async send() {
+        calls++
+        return { kind: 'rate_limited', retryAfterMs: 60_000, error: '429' }
+      },
+    }
+    await runDueReminders(store, rateLimitTransport, sender, startMs)
+    assert.equal(calls, 1)
+    await run({ op: 'setInvoiceRemindersPaused', id: invClean, paused: true })
+    await runDueReminders(store, rateLimitTransport, sender, startMs + 60_000)
+    assert.equal(calls, 1)
+    assert.equal(
+      storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invClean)?.status,
+      'cancelled',
+    )
+    assert.equal(store.read().emailDeliveries.filter((d) => d.documentId === invClean).length, 0)
+
+    const invAmbig = await seedInvoice(store, run, clientId)
+    const ambigTransport: EmailTransport = {
+      async send() {
+        calls++
+        return { kind: 'ambiguous', error: '503' }
+      },
+    }
+    await runDueReminders(store, ambigTransport, sender, startMs)
+    assert.equal(calls, 2)
+    await run({ op: 'setInvoiceRemindersPaused', id: invAmbig, paused: true })
+    await runDueReminders(store, ambigTransport, sender, startMs + 300_000)
+    assert.equal(calls, 2)
+    assert.equal(
+      storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invAmbig)?.status,
+      'unknown',
+    )
+    assert.equal(store.read().emailDeliveries.find((d) => d.documentId === invAmbig)?.status, 'unknown')
+  }
+
+  // 4) Issued invoice not marked sent -> 0 sends; markSent -> 1 send.
+  {
+    const { store, run } = createWorkspace('America/New_York')
+    const { id: clientId } = await run({
+      op: 'addClient',
+      name: 'C4',
+      email: 'ap@c4.example',
+      rateCents: 10000,
+    })
+    await run({
+      op: 'updateBilling',
+      billing: {
+        emailFrom: 'billing@studio.example',
+        reminders: { enabled: true, daysAfterDue: [7], sendHourLocal: 9 },
+      },
+    })
+    const invId = await seedInvoice(store, run, clientId, { markSent: false })
+    let calls = 0
+    const transport: EmailTransport = {
+      async send() {
+        calls++
+        return { kind: 'sent', providerId: 're_4' }
+      },
+    }
+    assert.equal((await runDueReminders(store, transport, sender, startMs)).sent, 0)
+    assert.equal(calls, 0)
+    await run({ op: 'markSent', id: invId })
+    assert.equal((await runDueReminders(store, transport, sender, startMs)).sent, 1)
+    assert.equal(calls, 1)
+  }
+
+  // 5) Client with blank email -> 0 sends; adding email -> 1 send.
+  {
+    const { store, run } = createWorkspace('America/New_York')
+    const { id: clientId } = await run({ op: 'addClient', name: 'C5', email: '', rateCents: 10000 })
+    await run({
+      op: 'updateBilling',
+      billing: {
+        emailFrom: 'billing@studio.example',
+        reminders: { enabled: true, daysAfterDue: [7], sendHourLocal: 9 },
+      },
+    })
+    await seedInvoice(store, run, clientId)
+    let calls = 0
+    const transport: EmailTransport = {
+      async send() {
+        calls++
+        return { kind: 'sent', providerId: 're_5' }
+      },
+    }
+    assert.equal((await runDueReminders(store, transport, sender, startMs)).sent, 0)
+    assert.equal(calls, 0)
+    await run({ op: 'editClient', id: clientId, email: 'ap@c5.example' })
+    assert.equal((await runDueReminders(store, transport, sender, startMs)).sent, 1)
+    assert.equal(calls, 1)
+  }
+})
+
+test('reminders enforce non-vacuous B1 superseding, 97-day grace boundary, 08:59:59 gate, and activeFrom reset on daysAfterDue change (P4-B3, N1, P1-S6)', async (t) => {
+  const march1Ms = Date.parse('2026-03-01T15:00:00Z')
+  t.mock.timers.enable({ apis: ['Date'], now: march1Ms })
+  const { store, run } = createWorkspace('America/New_York')
+  const { id: clientId } = await run({
+    op: 'addClient',
+    name: 'Boundary Co',
+    email: 'ap@boundary.example',
+    rateCents: 10000,
+  })
+  await run({
+    op: 'updateBilling',
+    billing: {
+      emailFrom: 'billing@studio.example',
+      reminders: { enabled: true, daysAfterDue: [7, 14, 30], sendHourLocal: 9 },
+    },
+  })
+  assert.equal(store.read().billing.reminders.activeFrom, '2026-03-01')
+
+  async function addIssued(dueDate: string) {
+    const { id } = await run({
+      op: 'draftInvoice',
+      clientId,
+      design: {
+        issueDate: '2026-02-01',
+        dueDate,
+        lineItems: [
+          { id: `lb-${seq}`, title: 'Work', description: '', quantity: 1, unit: '', rateCents: 10000 },
+        ],
+      },
+    })
+    await run({ op: 'issueInvoice', id })
+    await run({ op: 'markSent', id })
+    return id
+  }
+
+  // Due 2026-05-25: on 2026-06-15 (21d overdue), BOTH step 7 (2026-06-01) and step 14 (2026-06-08) are >= activeFrom!
+  const invSuperseded = await addIssued('2026-05-25')
+  // Due 2026-03-10: on 2026-06-15 = exactly 97 days overdue -> eligible (step 30).
+  const inv97 = await addIssued('2026-03-10')
+  // Due 2026-03-09: on 2026-06-15 = 98 days overdue -> excluded (> 97d cutoff).
+  const inv98 = await addIssued('2026-03-09')
+  // Due 2026-03-01: on 2026-06-15 = 106 days overdue -> excluded.
+  const inv106 = await addIssued('2026-03-01')
+
+  const keys: string[] = []
+  const transport: EmailTransport = {
+    async send(_p, key) {
+      keys.push(key)
+      return { kind: 'sent', providerId: `re_${keys.length}` }
+    },
+  }
+
+  // N1: 12:59:59Z = 08:59:59 EDT (1 second before sendHourLocal=9) -> 0 sends!
+  const beforeNineMs = Date.parse('2026-06-15T12:59:59Z')
+  t.mock.timers.setTime(beforeNineMs)
+  assert.equal((await runDueReminders(store, transport, sender, beforeNineMs)).sent, 0)
+  assert.equal(keys.length, 0)
+
+  // 13:00:00Z = 09:00:00 EDT -> invSuperseded sends ONLY step 14 (superseding step 7), inv97 sends step 30, inv98 & inv106 send 0!
+  const atNineMs = Date.parse('2026-06-15T13:00:00Z')
+  t.mock.timers.setTime(atNineMs)
+  const firstRun = await runDueReminders(store, transport, sender, atNineMs)
+  assert.equal(firstRun.sent, 2)
+  assert.deepEqual(
+    [...keys].sort(),
+    [`wb-rem-${inv97}-2026-03-10-s30`, `wb-rem-${invSuperseded}-2026-05-25-s14`].sort(),
+  )
+  assert(!keys.some((k) => k.includes(inv98) || k.includes(inv106)))
+
+  // Second run sends 0 (step 7 is permanently superseded by step 14).
+  assert.equal((await runDueReminders(store, transport, sender, atNineMs + 60_000)).sent, 0)
+  assert.equal(keys.length, 2)
+
+  // P1-S6: Changing daysAfterDue from [30] to [7] resets activeFrom to today so 7-29d overdue backlog is NOT emailed!
+  const { store: s2, run: run2 } = createWorkspace('America/New_York')
+  t.mock.timers.setTime(march1Ms)
+  const { id: c2 } = await run2({ op: 'addClient', name: 'S6 Co', email: 'ap@s6.example', rateCents: 10000 })
+  await run2({
+    op: 'updateBilling',
+    billing: {
+      emailFrom: 'billing@studio.example',
+      reminders: { enabled: true, daysAfterDue: [30], sendHourLocal: 9 },
+    },
+  })
+  const { id: backlogInv } = await run2({
+    op: 'draftInvoice',
+    clientId: c2,
+    design: {
+      issueDate: '2026-05-20',
+      dueDate: '2026-06-01', // 14 days overdue on 2026-06-15
+      lineItems: [{ id: 's6-l', title: 'Work', description: '', quantity: 1, unit: '', rateCents: 10000 }],
+    },
+  })
+  await run2({ op: 'issueInvoice', id: backlogInv })
+  await run2({ op: 'markSent', id: backlogInv })
+
+  t.mock.timers.setTime(atNineMs)
+  await run2({
+    op: 'updateBilling',
+    billing: { reminders: { enabled: true, daysAfterDue: [7], sendHourLocal: 9 } },
+  })
+  assert.equal(s2.read().billing.reminders.activeFrom, '2026-06-15')
+  const s6Keys: string[] = []
+  const s6Res = await runDueReminders(
+    s2,
+    {
+      async send(_p, k) {
+        s6Keys.push(k)
+        return { kind: 'sent', providerId: 're_s6' }
+      },
+    },
+    sender,
+    atNineMs,
+  )
+  assert.equal(s6Res.sent, 0)
+  assert.equal(s6Keys.length, 0)
+})
+
+test('reminders handle P1-S1/S2 drift, P1-S3/P4-B4 409/422/400 table, P2-B1 invalid API key, and P4-B5 pending/unknown backup round-trip', async (t) => {
+  const startMs = Date.parse('2026-06-15T13:00:00Z')
+  t.mock.timers.enable({ apis: ['Date'], now: startMs })
+  const { storage, store, run } = createWorkspace('America/New_York')
+  const { id: clientId } = await run({
+    op: 'addClient',
+    name: 'Drift Co',
+    email: 'ap@drift.example',
+    rateCents: 10000,
+  })
+  await run({
+    op: 'updateBilling',
+    billing: {
+      defaultPaymentUrl: 'https://pay.example.com/v1',
+      emailFrom: 'billing@studio.example',
+      reminders: { enabled: true, daysAfterDue: [7], sendHourLocal: 9 },
+    },
+  })
+
+  async function addDue(label: string) {
+    const { id } = await run({
+      op: 'draftInvoice',
+      clientId,
+      design: {
+        issueDate: '2026-06-01',
+        dueDate: '2026-06-08',
+        lineItems: [
+          { id: `ld-${seq}`, title: label, description: '', quantity: 1, unit: '', rateCents: 10000 },
+        ],
+      },
+    })
+    await run({ op: 'issueInvoice', id })
+    await run({ op: 'markSent', id })
+    return id
+  }
+
+  // P1-S1: Non-ambiguous 429 followed by updating defaultPaymentUrl rebuilds fresh payload with the new payment URL!
+  const invFresh = await addDue('Fresh retry')
+  const sentTexts: string[] = []
+  let mode: ReminderFinalizeInput = { kind: 'rate_limited', retryAfterMs: 60_000, error: '429' }
+  const transport: EmailTransport = {
+    async send(payload) {
+      sentTexts.push(payload.text)
+      return mode
+    },
+  }
+  await runDueReminders(store, transport, sender, startMs)
+  assert(sentTexts[0].includes('https://pay.example.com/v1'))
+  await run({ op: 'updateBilling', billing: { defaultPaymentUrl: 'https://pay.example.com/v2' } })
+  mode = { kind: 'sent', providerId: 're_v2' }
+  const retryFresh = await runDueReminders(store, transport, sender, startMs + 60_000)
+  assert.equal(retryFresh.sent, 1)
+  assert(sentTexts[1].includes('https://pay.example.com/v2'))
+  assert(!sentTexts[1].includes('https://pay.example.com/v1'))
+  assert.equal(
+    storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invFresh)?.status,
+    'sent',
+  )
+
+  // P1-S2 (a): Ambiguous 503 followed by updating defaultPaymentUrl marks 'unknown' without resending AND does not block next due invoice!
+  const invUrlDrift = await addDue('URL drift')
+  mode = { kind: 'ambiguous', error: '503' }
+  await runDueReminders(store, transport, sender, startMs)
+  await run({ op: 'updateBilling', billing: { defaultPaymentUrl: 'https://pay.example.com/v3' } })
+  const invSiblingA = await addDue('Sibling A')
+  const sentBeforeUrlDrift = sentTexts.length
+  mode = { kind: 'sent', providerId: 're_sib_a' }
+  const afterUrlDrift = await runDueReminders(store, transport, sender, startMs + 300_000)
+  assert.equal(afterUrlDrift.sent, 1)
+  assert.equal(sentTexts.length, sentBeforeUrlDrift + 1)
+  assert.equal(
+    storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invUrlDrift)?.status,
+    'unknown',
+  )
+  assert.equal(
+    storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invSiblingA)?.status,
+    'sent',
+  )
+
+  // P1-S2 (b): Ambiguous 503 followed by updating emailFrom marks 'unknown' without resending AND does not block next due invoice!
+  const invFromDrift = await addDue('From drift')
+  mode = { kind: 'ambiguous', error: '503' }
+  await runDueReminders(store, transport, sender, startMs)
+  await run({ op: 'updateBilling', billing: { emailFrom: 'accounts@verified.example' } })
+  const newSender = { fromEmail: 'accounts@verified.example', replyTo: sender.replyTo }
+  const invSiblingB = await addDue('Sibling B')
+  const sentBeforeFromDrift = sentTexts.length
+  mode = { kind: 'sent', providerId: 're_sib_b' }
+  const afterFromDrift = await runDueReminders(store, transport, newSender, startMs + 300_000)
+  assert.equal(afterFromDrift.sent, 1)
+  assert.equal(sentTexts.length, sentBeforeFromDrift + 1)
+  assert.equal(
+    storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invFromDrift)
+      ?.status,
+    'unknown',
+  )
+  assert.equal(
+    storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invSiblingB)?.status,
+    'sent',
+  )
+
+  // P4-B4 table: rejected (first attempt -> failed), rejected (after ambiguous -> unknown), concurrent_conflict -> pending retry same key, idempotency_mismatch -> unknown + delivery row.
+  const invRejClean = await addDue('Rejected clean')
+  const claimClean = store.claimNextDueReminder(startMs, newSender)!
+  assert.equal(claimClean.invoiceId, invRejClean)
+  store.finalizeReminderAttempt(claimClean, { kind: 'rejected', error: 'Bad recipient' }, startMs)
+  assert.equal(
+    storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invRejClean)?.status,
+    'failed',
+  )
+
+  const invRejAmbig = await addDue('Rejected after ambiguous')
+  const claimAmbig1 = store.claimNextDueReminder(startMs, newSender)!
+  assert.equal(claimAmbig1.invoiceId, invRejAmbig)
+  store.finalizeReminderAttempt(claimAmbig1, { kind: 'ambiguous', error: '503' }, startMs)
+  const claimAmbig2 = store.claimNextDueReminder(startMs + 300_000, newSender)!
+  assert.equal(claimAmbig2.invoiceId, invRejAmbig)
+  assert.equal(claimAmbig2.hadAmbiguousAttempt, true)
+  store.finalizeReminderAttempt(claimAmbig2, { kind: 'rejected', error: '422' }, startMs + 300_000)
+  assert.equal(
+    storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invRejAmbig)?.status,
+    'unknown',
+  )
+  assert.equal(store.read().emailDeliveries.find((d) => d.documentId === invRejAmbig)?.status, 'unknown')
+
+  const invConcurrent = await addDue('Concurrent 409')
+  const claimConc1 = store.claimNextDueReminder(startMs, newSender)!
+  assert.equal(claimConc1.invoiceId, invConcurrent)
+  store.finalizeReminderAttempt(
+    claimConc1,
+    { kind: 'concurrent_conflict', retryAfterMs: 60_000, error: '409 concurrent' },
+    startMs,
+  )
+  assert.equal(
+    storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invConcurrent)
+      ?.status,
+    'pending',
+  )
+  const claimConc2 = store.claimNextDueReminder(startMs + 60_000, newSender)!
+  assert.equal(claimConc2.invoiceId, invConcurrent)
+  assert.equal(claimConc2.idempotencyKey, claimConc1.idempotencyKey)
+  assert.deepEqual(claimConc2.payload, claimConc1.payload)
+  store.finalizeReminderAttempt(claimConc2, { kind: 'sent', providerId: 're_conc' }, startMs + 60_000)
+  assert.equal(
+    storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invConcurrent)
+      ?.status,
+    'sent',
+  )
+
+  const invMismatch = await addDue('Idempotency mismatch 409')
+  const claimMis = store.claimNextDueReminder(startMs, newSender)!
+  assert.equal(claimMis.invoiceId, invMismatch)
+  store.finalizeReminderAttempt(
+    claimMis,
+    { kind: 'idempotency_mismatch', error: 'invalid_idempotent_request' },
+    startMs,
+  )
+  assert.equal(
+    storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invMismatch)?.status,
+    'unknown',
+  )
+  assert.equal(store.read().emailDeliveries.find((d) => d.documentId === invMismatch)?.status, 'unknown')
+
+  // P2-B1: HTTP 400 "API key is invalid" classified as config_error stops batch without consuming step!
+  const invBadKey = await addDue('Bad API key')
+  const badKeyTransport: EmailTransport = {
+    async send() {
+      return classifyResendResponse(
+        400,
+        JSON.stringify({ name: 'validation_error', message: 'API key is invalid' }),
+        new Headers(),
+        startMs,
+      )
+    },
+  }
+  const badKeyRun = await runDueReminders(store, badKeyTransport, newSender, startMs)
+  assert.equal(badKeyRun.stoppedEarly, true)
+  assert(store.emailHealth().configError)
+  assert.equal(
+    storage.db.prepare(`SELECT COUNT(*) AS n FROM wb_invoice_reminders WHERE invoice_id=?`).get(invBadKey)?.n,
+    0,
+  )
+  await run({ op: 'updateBilling', billing: { emailFrom: 'accounts@verified.example' } })
+
+  // P4-B5: Pending + unknown reminder rows both export in consumedReminders (pending as unknown),
+  // survive restore, and produce 0 sends when reminders are re-enabled!
+  const { storage: b5Storage, store: b5Store, run: b5Run } = createWorkspace('America/New_York')
+  const { id: b5ClientId } = await b5Run({
+    op: 'addClient',
+    name: 'B5 Co',
+    email: 'ap@b5.example',
+    rateCents: 10000,
+  })
+  await b5Run({
+    op: 'updateBilling',
+    billing: {
+      emailFrom: 'billing@studio.example',
+      reminders: { enabled: true, daysAfterDue: [7], sendHourLocal: 9 },
+    },
+  })
+  const makeB5Inv = async (label: string) => {
+    const { id } = await b5Run({
+      op: 'draftInvoice',
+      clientId: b5ClientId,
+      design: {
+        issueDate: '2026-06-01',
+        dueDate: '2026-06-08',
+        lineItems: [
+          { id: `lb5-${seq}`, title: label, description: '', quantity: 1, unit: '', rateCents: 10000 },
+        ],
+      },
+    })
+    await b5Run({ op: 'issueInvoice', id })
+    await b5Run({ op: 'markSent', id })
+    return id
+  }
+  const idB5A = await makeB5Inv('Pending B5')
+  const idB5B = await makeB5Inv('Unknown B5')
+
+  const claimP = b5Store.claimNextDueReminder(startMs, sender)!
+  assert(claimP)
+  const invPendingB5 = claimP.invoiceId
+  b5Store.finalizeReminderAttempt(claimP, { kind: 'ambiguous', error: '503 leaving pending' }, startMs)
+  const claimU = b5Store.claimNextDueReminder(startMs, sender)!
+  assert(claimU)
+  const invUnknownB5 = claimU.invoiceId
+  assert.deepEqual(new Set([invPendingB5, invUnknownB5]), new Set([idB5A, idB5B]))
+  b5Store.finalizeReminderAttempt(claimU, { kind: 'idempotency_mismatch', error: '409 mismatch' }, startMs)
+  assert.equal(
+    b5Storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invPendingB5)
+      ?.status,
+    'pending',
+  )
+  assert.equal(
+    b5Storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invUnknownB5)
+      ?.status,
+    'unknown',
+  )
+
+  const snap = b5Store.backup()
+  assert.deepEqual(snap.invoices.find((i) => i.id === invPendingB5)?.consumedReminders, [
+    { dueDate: '2026-06-08', step: 7, status: 'unknown' },
+  ])
+  assert.deepEqual(snap.invoices.find((i) => i.id === invUnknownB5)?.consumedReminders, [
+    { dueDate: '2026-06-08', step: 7, status: 'unknown' },
+  ])
+
+  const restored = new Store(memoryStorage(), 'America/New_York')
+  restored.restore(snap)
+  await restored.run({
+    op: 'updateBilling',
+    requestId: 'p4b5-reenable',
+    billing: { reminders: { enabled: true, daysAfterDue: [7], sendHourLocal: 9 } },
+  })
+  let restoredCalls = 0
+  const afterRestore = await runDueReminders(
+    restored,
+    {
+      async send() {
+        restoredCalls++
+        return { kind: 'sent', providerId: 're_never' }
+      },
+    },
+    sender,
+    startMs + 300_000,
+  )
+  assert.equal(afterRestore.sent, 0)
+  assert.equal(restoredCalls, 0)
 })

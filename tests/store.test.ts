@@ -5,7 +5,19 @@ import { Store, InputError, sha256, type StoreStorage } from '../src/server/stor
 import type { Action, Outcome } from '../src/lib/types'
 import { MIGRATIONS, type Backup } from '../src/server/store-schema'
 import { line } from './fixtures'
+import { parsePaymentUrl } from '../src/lib/invoice'
 import { buildTimeInvoiceLines } from '../src/lib/time'
+
+function assertNoTableContains(db: DatabaseSync, needle: string) {
+  const tables = db
+    .prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`)
+    .all() as { name: string }[]
+  assert(tables.length > 0)
+  for (const { name } of tables) {
+    const dump = JSON.stringify(db.prepare(`SELECT * FROM "${name}"`).all())
+    assert(!dump.includes(needle), `table ${name} leaked secret string`)
+  }
+}
 
 /** node:sqlite adapter matching the slice of DurableObjectStorage the store uses. */
 function memoryStorage(db = new DatabaseSync(':memory:')): StoreStorage & { db: DatabaseSync } {
@@ -313,7 +325,7 @@ test('upgrades v2 paid invoices (including $0 paid, draft stray fields, and NULL
   assert.equal(migratedNull.read().invoices[0].payments[0].note, '')
 })
 
-test('upgrades populated v3 schema cleanly to v4 preserving payments, budgets, links, claims and billing', async () => {
+test('upgrades populated v3 schema cleanly to latest preserving payments, budgets, links, claims and billing', async () => {
   const storage = memoryStorage()
   const { db } = storage
   db.exec(
@@ -819,7 +831,7 @@ test('issued-only payment ledger and link actions rotate secrets and redact priv
   assert.equal(store.read().invoices[0].design.notes, 'Unlocked again')
 })
 
-test('backup v5 restores all records and settings once, rejects bad references, totals, payments, claims, estimates and recurring schedules', async () => {
+test('backup restores all records and settings once, rejects bad references, totals, payments, claims, estimates and recurring schedules', async () => {
   const { store, run, log, clientId, entry, standalone } = await setup()
   await run({
     op: 'setTimer',
@@ -1742,7 +1754,7 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
   assert.equal(revokedRes.status, 404)
   assert.equal(revokedRes.error, missingRes.error)
 
-  // Backup round-trip + v4 -> v6 upgrade + estimateSeq clamping on restore (S8).
+  // Backup round-trip + v4 -> v7 upgrade + estimateSeq clamping on restore (S8).
   const snap = store.backup()
   assert.equal(snap.version, 7)
   assert.equal(snap.estimateSeq, 6)
@@ -1759,7 +1771,7 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
   await restoredSnap.run({ op: 'sendEstimate', id: nextEst, requestId: rid() })
   assert.equal(restoredSnap.read().estimates.at(-1)?.number, 'EST-0007')
 
-  // Literal frozen v4 backup JSON fixture upgrades cleanly to v5 (P4-S16).
+  // Literal frozen v4 backup JSON fixture upgrades cleanly to v7 (P4-S16).
   const frozenV4 = {
     format: 'wavebook.backup' as const,
     version: 4 as const,
@@ -1890,7 +1902,7 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
   assert.deepEqual(restoredV4.read().recurringSchedules, [])
 })
 
-test('upgrades populated literal v4 schema cleanly to v5 and enforces SQLite expense CHECK constraints', async () => {
+test('upgrades populated literal v4 schema cleanly to latest and enforces SQLite expense CHECK constraints', async () => {
   const storage = memoryStorage()
   const { db } = storage
   // Literal v4 DDL snapshot from finalized Milestone 2 HEAD f0cc0e3.
@@ -2482,7 +2494,7 @@ test('expenses support mileage rateMills, category normalization, partial locks,
   assert.equal(shrunkBatch.design.lineItems.length, 100)
   assert.equal(store.read().expenses.find((e) => e.id === batchIds[100])?.invoiceId, null)
 
-  // Backup v6 round-trip and isolated rejection mutation tests (B7, P1-N1).
+  // Backup v7 round-trip and isolated rejection mutation tests (B7, P1-N1).
   const b6 = store.backup()
   assert.equal(b6.version, 7)
   assert.equal(b6.expenses.length, 104)
@@ -2724,7 +2736,7 @@ test('expenses support mileage rateMills, category normalization, partial locks,
   })
   assert.equal(bigStore.read().invoices.find((i) => i.id === bigRunInvId)?.design.lineItems.length, 501)
 
-  // P7-B2: True literal frozen v5 backup fixture (matching f0cc0e3) upgrades cleanly to v6.
+  // P7-B2: True literal frozen v5 backup fixture (matching f0cc0e3) upgrades cleanly to v7.
   const v5Design = {
     template: 'plain' as const,
     font: 'sans' as const,
@@ -3077,6 +3089,7 @@ test('upgrades populated literal v5 schema cleanly to v6 and enforces Milestone 
   assert.equal(state.revision, 42)
   assert.equal(state.clients[0].activePortalLink, false)
   assert.equal(state.invoices[0].number, 'INV-0007')
+  assert.equal(state.invoices[0].activeLink, true)
   assert.equal(state.invoices[0].paymentLinkMode, 'inherit')
   assert.equal(state.invoices[0].paymentUrl, '')
   assert.equal(state.invoices[0].remindersPaused, false)
@@ -3086,6 +3099,15 @@ test('upgrades populated literal v5 schema cleanly to v6 and enforces Milestone 
   assert.equal(state.invoices[0].balanceDueCents, 12500)
   assert.equal(state.expenses[0].invoiceId, 'inv-v5')
   assert.equal(state.estimates[0].number, 'EST-0003')
+  assert.equal(state.estimates[0].activeLink, true)
+  assert.equal(
+    db.prepare(`SELECT digest FROM wb_invoice_links WHERE id='il-v5' AND revoked_at IS NULL`).get()?.digest,
+    'digest-inv-v5',
+  )
+  assert.equal(
+    db.prepare(`SELECT digest FROM wb_estimate_links WHERE id='el-v5' AND revoked_at IS NULL`).get()?.digest,
+    'digest-est-v5',
+  )
   assert.equal(state.recurringSchedules[0].runs.length, 1)
   assert.equal(store.mcpConsentVersion('mcp-client-v5'), 2)
   assert.equal(store.receiptResultId('req-v5', 'addClient'), 'c-v5')
@@ -3168,8 +3190,9 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
   const ONE_PX_PNG =
     'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
 
-  // Reject unsafe payment URLs (http, javascript, data, uppercase scheme, credentials, control chars, >2048).
-  for (const badUrl of [
+  // Reject unsafe payment URLs (http, javascript, data, uppercase scheme, credentials, control chars, >2048,
+  // and Unicode expanding >2048 after percent-encoding) across billing, draftInvoice, editDraft, and setInvoicePaymentLink (P4-S1).
+  const badPaymentUrls = [
     'http://pay.example.com/1',
     'javascript:alert(1)',
     'data:text/html,<script>alert(1)</script>',
@@ -3178,9 +3201,48 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
     'https://pay.example.com/ok\r\nX-Injected: 1',
     'https://pay.example.com/ok\u2028bad',
     'https://pay.example.com/' + 'a'.repeat(2040),
-  ]) {
+    'https://pay.example.com/' + 'é'.repeat(700),
+  ]
+  const normalizedUrl = parsePaymentUrl('https://PAY.EXAMPLE.COM/pay?a=1')
+  assert.equal(normalizedUrl, 'https://pay.example.com/pay?a=1')
+  assert.equal(parsePaymentUrl(normalizedUrl!), normalizedUrl)
+
+  const { id: probeDraftId } = await run({
+    op: 'draftInvoice',
+    clientId,
+    design: {
+      lineItems: [{ id: 'lp-bad', title: 'Probe', description: '', quantity: 1, unit: '', rateCents: 100 }],
+    },
+  })
+  for (const badUrl of badPaymentUrls) {
+    assert.equal(parsePaymentUrl(badUrl), null)
     await rejects(run({ op: 'updateBilling', billing: { defaultPaymentUrl: badUrl } }), /https:\/\//i)
+    await rejects(
+      run({
+        op: 'draftInvoice',
+        clientId,
+        paymentLinkMode: 'custom',
+        paymentUrl: badUrl,
+        design: { lineItems: [line] },
+      }),
+      /https:\/\//i,
+    )
+    await rejects(
+      run({
+        op: 'editDraft',
+        id: probeDraftId,
+        expectedRevision: 1,
+        paymentLinkMode: 'custom',
+        paymentUrl: badUrl,
+      }),
+      /https:\/\//i,
+    )
+    await rejects(
+      run({ op: 'setInvoicePaymentLink', id: probeDraftId, paymentLinkMode: 'custom', paymentUrl: badUrl }),
+      /https:\/\//i,
+    )
   }
+  await run({ op: 'discardInvoice', id: probeDraftId })
 
   await run({
     op: 'updateBilling',
@@ -3349,9 +3411,47 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
   assert.equal(portalReplay.id, clientId)
   assert.equal(portalReplay.token, undefined)
   assert.equal(store.read().clients.find((c) => c.id === clientId)?.activePortalLink, true)
-  // Raw portal token is never persisted in SQLite.
-  const linkRows = storage.db.prepare('SELECT digest FROM wb_client_links').all()
-  assert(!JSON.stringify(linkRows).includes(portalToken1))
+  // P4-S6: Raw portal token is never persisted in ANY SQLite table.
+  assertNoTableContains(storage.db, portalToken1)
+
+  // P4-B1: Cross-client portal isolation — Client B has its own issued invoice, sent estimate, and portal link.
+  const { id: clientBId } = await run({
+    op: 'addClient',
+    name: 'Rival Corp B',
+    email: 'ap@rivalb.example',
+    rateCents: 20000,
+  })
+  const { id: invBId } = await run({
+    op: 'draftInvoice',
+    clientId: clientBId,
+    design: {
+      issueDate: '2026-06-01',
+      dueDate: '2026-06-05',
+      lineItems: [
+        { id: 'lb-1', title: 'Rival Work', description: '', quantity: 1, unit: '', rateCents: 77700 },
+      ],
+    },
+  })
+  await run({ op: 'issueInvoice', id: invBId })
+  const invBNum = store.read().invoices.find((i) => i.id === invBId)!.number!
+  const { id: estBId } = await run({
+    op: 'draftEstimate',
+    clientId: clientBId,
+    design: {
+      issueDate: '2026-06-02',
+      dueDate: '2026-07-02',
+      lineItems: [
+        { id: 'eb-1', title: 'Rival Proposal', description: '', quantity: 1, unit: '', rateCents: 88800 },
+      ],
+    },
+  })
+  await run({ op: 'sendEstimate', id: estBId })
+  const estBNum = store.read().estimates.find((e) => e.id === estBId)!.number!
+  const { token: portalTokenB } = await run({ op: 'clientPortalLink', id: clientBId })
+  const portalB = await store.publicClientPortal(portalTokenB!)
+  assert(portalB)
+  const estBPortal = portalB.estimates[0]
+  assert(estBPortal)
 
   // Revoking /i/:token does NOT hide invInheritId from /c/:token.
   await run({ op: 'invoiceRevoke', id: invInheritId })
@@ -3365,10 +3465,64 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
   assert.equal(portal.summary.currencies[0].overdueCount, 1)
   assert.equal(portal.summary.currencies[0].openInvoiceCount, 3)
   assert.equal(portal.summary.currencies[0].paidInvoiceCount, 1)
-  assert.equal(portal.invoices.length, 4) // 3 open + 1 paid; draft dupId excluded
-  assert.equal(portal.estimates.length, 2) // 1 sent + 1 accepted; estDraftId excluded
+  assert.equal(portal.invoices.length, 4) // 3 open + 1 paid; draft dupId and Client B excluded
+  assert.equal(portal.estimates.length, 2) // 1 sent + 1 accepted; estDraftId and Client B excluded
   // Deduplicated logos: single 1px PNG shared across business + docs
   assert.equal(portal.logos.length, 1)
+
+  // P4-S5: Exact allowed keys on portal root, invoices, and estimates.
+  assert.deepEqual(Object.keys(portal).sort(), [
+    'business',
+    'client',
+    'estimates',
+    'invoices',
+    'logos',
+    'summary',
+    'today',
+  ])
+  const allowedInvKeys = new Set([
+    'client',
+    'status',
+    'number',
+    'issuedAt',
+    'paidAt',
+    'currency',
+    'showHours',
+    'business',
+    'details',
+    'design',
+    'amountCents',
+    'paidTotalCents',
+    'balanceDueCents',
+    'payments',
+    'paymentUrl',
+    'logoIndex',
+  ])
+  for (const inv of portal.invoices) {
+    for (const k of Object.keys(inv)) assert(allowedInvKeys.has(k), `unexpected portal invoice key ${k}`)
+  }
+  const allowedEstKeys = new Set([
+    'ref',
+    'client',
+    'status',
+    'number',
+    'sentAt',
+    'respondedAt',
+    'responderName',
+    'responseSource',
+    'responseNote',
+    'currency',
+    'showHours',
+    'business',
+    'details',
+    'design',
+    'amountCents',
+    'revision',
+    'logoIndex',
+  ])
+  for (const est of portal.estimates) {
+    for (const k of Object.keys(est)) assert(allowedEstKeys.has(k), `unexpected portal estimate key ${k}`)
+  }
 
   const portalByNum = new Map(portal.invoices.map((i) => [i.number, i]))
   const invInheritNum = store.read().invoices.find((i) => i.id === invInheritId)!.number!
@@ -3380,10 +3534,11 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
   assert.equal(portalByNum.get(invNoneNum)?.paymentUrl, undefined)
   assert.equal(portalByNum.get(invPaidNum)?.paymentUrl, undefined)
 
-  // Strict public redaction audit: zero internal UUIDs, private notes, expenses internals, drafts, or tokens.
+  // Strict public redaction & cross-client isolation audit (P4-B1, P4-S5).
   const serialized = JSON.stringify(portal)
   for (const secret of [
     clientId,
+    clientBId,
     projectId,
     entryId,
     expId,
@@ -3391,11 +3546,24 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
     invCustomId,
     invNoneId,
     invPaidId,
+    invBId,
+    invBNum,
     dupId,
     estOpenId,
     estOwnerId,
     estDraftId,
+    estBId,
+    estBNum,
+    'Rival Corp B',
+    '77700',
+    '88800',
     portalToken1,
+    portalTokenB!,
+    invShareToken!,
+    paidShareToken!,
+    'billing@studionorth.example',
+    'remindersPaused',
+    'paymentLinkMode',
     'PRIVATE OWNER PAYMENT NOTE',
     'SECRET WIRE NOTE',
     'PRIVATE OWNER ESTIMATE NOTE',
@@ -3407,6 +3575,16 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
   ]) {
     assert(!serialized.includes(secret), `portal payload leaked ${secret}`)
   }
+
+  // P4-B1: Client A's portal token cannot respond to Client B's estimate ref!
+  const crossClientResp = await store.respondClientPortalEstimate(portalToken1, {
+    ref: estBPortal.ref,
+    revision: estBPortal.revision,
+    action: 'accept',
+    signerName: 'Intruder',
+  })
+  assert.equal(crossClientResp.status, 404)
+  assert.equal(store.read().estimates.find((e) => e.id === estBId)?.status, 'sent')
 
   // Portal estimate respond: missing signerName -> 400, stale revision -> 409 with refreshed portal, valid -> 200.
   const openEstPortal = portal.estimates.find((e) => e.status === 'sent')!
@@ -3455,7 +3633,7 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
     }
   }
 
-  // Rotating portal token invalidates old token & old estimate refs; revoking disables portal completely.
+  // Rotating portal token invalidates old token & old estimate refs (even when submitted against the new token!); revoking disables portal completely.
   const { token: portalToken2 } = await run({ op: 'clientPortalLink', id: clientId })
   assert.equal(await store.publicClientPortal(portalToken1), null)
   assert.equal(
@@ -3468,23 +3646,51 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
     ).status,
     404,
   )
+  assert.equal(
+    (
+      await store.respondClientPortalEstimate(portalToken2!, {
+        ref: openEstPortal.ref,
+        revision: 1,
+        action: 'decline',
+      })
+    ).status,
+    404,
+  )
   assert(await store.publicClientPortal(portalToken2!))
   await run({ op: 'clientPortalRevoke', id: clientId })
   assert.equal(await store.publicClientPortal(portalToken2!), null)
   assert.equal(store.read().clients.find((c) => c.id === clientId)?.activePortalLink, false)
 
-  // Backup v7 isolated mutation rejections + restore safety (reminders disabled, portal links deleted).
+  // Backup v7 isolated mutation rejections + full round-trip + restore safety (P4-B5, P4-S1, P4-S2).
   await run({ op: 'clientPortalLink', id: clientId })
+  storage.db
+    .prepare(
+      `INSERT INTO wb_invoice_reminders (id,invoice_id,due_date,reminder_step,status,first_attempt_at,claimed_at)
+       VALUES ('rem-b7-1',?,'2026-06-10',7,'sent','2026-06-17T13:00:00Z','2026-06-17T13:00:00Z')`,
+    )
+    .run(invInheritId)
   const b7 = store.backup()
   assert.equal(b7.version, 7)
+  assert.deepEqual(b7.invoices.find((i) => i.id === invInheritId)?.consumedReminders, [
+    { dueDate: '2026-06-10', step: 7, status: 'sent' },
+  ])
   const v7Mutations: [string, RegExp, (b: Backup) => void][] = [
-    [
-      'bad default payment url',
+    ...badPaymentUrls.map((badUrl, idx): [string, RegExp, (b: Backup) => void] => [
+      `bad default payment url #${idx}`,
       /https:\/\//i,
       (b) => {
-        b.billing.defaultPaymentUrl = 'javascript:alert(1)'
+        b.billing.defaultPaymentUrl = badUrl
       },
-    ],
+    ]),
+    ...badPaymentUrls.map((badUrl, idx): [string, RegExp, (b: Backup) => void] => [
+      `bad invoice payment url #${idx}`,
+      /https:\/\//i,
+      (b) => {
+        const inv = b.invoices.find((i) => i.id === invCustomId)!
+        inv.paymentLinkMode = 'custom'
+        inv.paymentUrl = badUrl
+      },
+    ]),
     [
       'custom mode missing url',
       /custom payment link/i,
@@ -3501,6 +3707,89 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
         const inv = b.invoices.find((i) => i.id === invNoneId)!
         inv.paymentLinkMode = 'none'
         inv.paymentUrl = 'https://pay.example.com/illegal'
+      },
+    ],
+    [
+      'inherit mode with url',
+      /must be empty/i,
+      (b) => {
+        const inv = b.invoices.find((i) => i.id === invInheritId)!
+        inv.paymentLinkMode = 'inherit'
+        inv.paymentUrl = 'https://pay.example.com/illegal'
+      },
+    ],
+    [
+      'CRLF in emailFrom',
+      /email address/i,
+      (b) => {
+        b.billing.emailFrom = 'billing@studio.example\r\nBcc: evil@x.example'
+      },
+    ],
+    [
+      'CRLF in emailReplyTo',
+      /email address/i,
+      (b) => {
+        b.billing.emailReplyTo = 'owner@studio.example\r\nBcc: evil@x.example'
+      },
+    ],
+    [
+      'sendHourLocal out of range (24)',
+      /sendHourLocal|<=23|23/i,
+      (b) => {
+        b.billing.reminders.sendHourLocal = 24
+      },
+    ],
+    [
+      'daysAfterDue 0',
+      /daysAfterDue|>=1|1/i,
+      (b) => {
+        b.billing.reminders.daysAfterDue = [0]
+      },
+    ],
+    [
+      'daysAfterDue 91',
+      /daysAfterDue|<=90|90/i,
+      (b) => {
+        b.billing.reminders.daysAfterDue = [91]
+      },
+    ],
+    [
+      'daysAfterDue duplicate',
+      /strictly increasing/i,
+      (b) => {
+        b.billing.reminders.daysAfterDue = [7, 7]
+      },
+    ],
+    [
+      'consumed reminder step 0',
+      /step|>=1|1/i,
+      (b) => {
+        const inv = b.invoices.find((i) => i.id === invInheritId)!
+        inv.consumedReminders = [{ dueDate: '2026-06-10', step: 0, status: 'sent' }]
+      },
+    ],
+    [
+      'consumed reminder step 91',
+      /step|<=90|90/i,
+      (b) => {
+        const inv = b.invoices.find((i) => i.id === invInheritId)!
+        inv.consumedReminders = [{ dueDate: '2026-06-10', step: 91, status: 'sent' }]
+      },
+    ],
+    [
+      'consumed reminder bad status',
+      /status|sent|unknown/i,
+      (b) => {
+        const inv = b.invoices.find((i) => i.id === invInheritId)!
+        inv.consumedReminders = [{ dueDate: '2026-06-10', step: 7, status: 'pending' as 'sent' }]
+      },
+    ],
+    [
+      'consumed reminder bad date',
+      /dueDate|date/i,
+      (b) => {
+        const inv = b.invoices.find((i) => i.id === invInheritId)!
+        inv.consumedReminders = [{ dueDate: 'not-a-date', step: 7, status: 'sent' }]
       },
     ],
     [
@@ -3535,6 +3824,10 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
   assert.equal(restoredB7.read().billing.reminders.enabled, false)
   assert.equal(restoredB7.read().clients.find((c) => c.id === clientId)?.activePortalLink, false)
   assert.equal(restoredB7Storage.db.prepare('SELECT COUNT(*) AS n FROM wb_client_links').get()?.n, 0)
+  // P4-B5: Full v7 backup round-trip asserting paymentLinkMode, paymentUrl, remindersPaused, and consumedReminders survive!
+  const expectedB7: Backup = JSON.parse(JSON.stringify(b7))
+  expectedB7.billing.reminders.enabled = false
+  assert.deepEqual(JSON.parse(JSON.stringify(restoredB7.backup())), expectedB7)
 
   // True literal populated frozenV6 backup fixture (matching e426f66) upgrades cleanly to v7.
   const v6Design = {
@@ -3770,30 +4063,50 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
   }
   const restoredV6 = new Store(memoryStorage())
   restoredV6.restore(frozenV6)
-  const v6State = restoredV6.read()
-  assert.equal(restoredV6.backup().version, 7)
-  assert.equal(v6State.billing.defaultPaymentUrl, '')
-  assert.equal(v6State.billing.emailFrom, '')
-  assert.equal(v6State.billing.reminders.enabled, false)
-  assert.equal(v6State.invoices[0].paymentLinkMode, 'inherit')
-  assert.equal(v6State.invoices[0].paymentUrl, '')
-  assert.equal(v6State.invoices[0].remindersPaused, false)
-  assert.deepEqual(v6State.invoices[0].expenseIds, ['exp-v6'])
-  assert.equal(v6State.recurringSchedules[0].active, false)
+  // P4-S3: Full deepEqual on upgraded v6 -> v7 backup snapshot.
+  const expectedUpgradedV6: Backup = {
+    ...frozenV6,
+    version: 7,
+    billing: {
+      ...frozenV6.billing,
+      defaultPaymentUrl: '',
+      emailFrom: '',
+      emailReplyTo: '',
+      reminders: { enabled: false, activeFrom: '', daysAfterDue: [3, 14, 30], sendHourLocal: 9 },
+    },
+    invoices: frozenV6.invoices.map((inv) => ({
+      ...inv,
+      paymentLinkMode: 'inherit',
+      paymentUrl: '',
+      remindersPaused: false,
+      consumedReminders: [],
+    })),
+    recurringSchedules: frozenV6.recurringSchedules.map((rec) => ({
+      ...rec,
+      active: false,
+    })),
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(restoredV6.backup())), expectedUpgradedV6)
 })
 
-test('client portal caps invoices at 200, estimates at 50, and deduplicated logo bytes at 1MB', async (t) => {
+test('client portal caps invoices at 200 (soonest due first), estimates at 50, and deduplicated logo bytes at 1MB (P4-S11)', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-06-15T12:00:00Z') })
   const { store, run, clientId } = await setup()
   const { token } = await run({ op: 'clientPortalLink', id: clientId })
 
+  // 4 distinct ~300KB PNG data URLs totaling ~1.2MB (> MAX_PORTAL_LOGO_BYTES = 1_000_000).
+  const bigLogos = ['A', 'B', 'C', 'D'].map((ch) => 'data:image/png;base64,' + ch.repeat(300_000))
+
+  // Create 205 invoices with strictly distinct due dates; first 4 (soonest due) get the 4 distinct 300KB logos.
   for (let i = 0; i < 205; i++) {
+    const dueDate = new Date(Date.UTC(2026, 5, 1 + i)).toISOString().slice(0, 10)
     const { id } = await run({
       op: 'draftInvoice',
       clientId,
       design: {
         issueDate: '2026-06-01',
-        dueDate: '2026-06-30',
+        dueDate,
+        logoDataUrl: i < 4 ? bigLogos[i] : '',
         lineItems: [
           { id: `l-${i}`, title: `Item ${i}`, description: '', quantity: 1, unit: '', rateCents: 100 },
         ],
@@ -3821,6 +4134,20 @@ test('client portal caps invoices at 200, estimates at 50, and deduplicated logo
   assert.equal(portal.invoices.length, 200)
   assert.equal(portal.summary.invoicesTruncated, true)
   assert.equal(portal.summary.currencies[0].openInvoiceCount, 205)
+  // Soonest 200 due dates are kept in ascending order (2026-06-01 .. 2026-12-17); 2026-12-18..22 are truncated.
+  assert.equal(portal.invoices[0].design.dueDate, '2026-06-01')
+  assert.equal(
+    portal.invoices[199].design.dueDate,
+    new Date(Date.UTC(2026, 5, 200)).toISOString().slice(0, 10),
+  )
+  // First 3 logos fit (~900KB <= 1MB), 4th exceeds 1MB cap and is omitted.
+  assert.equal(portal.logos.length, 3)
+  const totalLogoBytes = portal.logos.reduce((sum, l) => sum + l.length, 0)
+  assert(totalLogoBytes <= 1_000_000)
+  assert.equal(portal.invoices[0].logoIndex, 0)
+  assert.equal(portal.invoices[1].logoIndex, 1)
+  assert.equal(portal.invoices[2].logoIndex, 2)
+  assert.equal(portal.invoices[3].logoIndex, undefined)
   assert.equal(portal.estimates.length, 50)
   assert.equal(portal.summary.estimatesTruncated, true)
   assert.equal(portal.summary.openEstimateCount, 53)

@@ -198,4 +198,19 @@ test('zonedLocalHourToUtcMs handles UTC, DST spring-forward, fall-back, and frac
   assert.equal(zonedLocalHourToUtcMs('2026-06-15', 9, 'Asia/Kolkata'), Date.UTC(2026, 5, 15, 3, 30, 0))
   assert.equal(zonedLocalHourToUtcMs('2026-06-15', 9, 'Asia/Kathmandu'), Date.UTC(2026, 5, 15, 3, 15, 0))
   assert.equal(localDayStartUtcMs('2026-06-15', 'Asia/Kolkata'), Date.UTC(2026, 5, 14, 18, 30, 0))
+
+  // Africa/Cairo midnight DST spring-forward on 2026-04-24 (00:00 does not exist; clocks jump 23:59:59 EET -> 01:00:00 EEST = 2026-04-23T22:00:00Z).
+  const cairoMidnight = zonedLocalHourToUtcMs('2026-04-24', 0, 'Africa/Cairo')
+  assert.equal(cairoMidnight, Date.UTC(2026, 3, 23, 22, 0, 0))
+  assert.equal(localDayStartUtcMs('2026-04-24', 'Africa/Cairo'), cairoMidnight)
+  const cairoAt = localDateTimeParts(cairoMidnight, 'Africa/Cairo')
+  assert.deepEqual(
+    { date: cairoAt.date, hour: cairoAt.hour, minute: cairoAt.minute },
+    { date: '2026-04-24', hour: 1, minute: 0 },
+  )
+  const cairoJustBefore = localDateTimeParts(cairoMidnight - 1_000, 'Africa/Cairo')
+  assert.deepEqual(
+    { date: cairoJustBefore.date, hour: cairoJustBefore.hour, minute: cairoJustBefore.minute },
+    { date: '2026-04-23', hour: 23, minute: 59 },
+  )
 })

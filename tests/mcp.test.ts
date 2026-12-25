@@ -779,79 +779,125 @@ test('MCP strictly isolates payment URLs, portal links, email settings, and remi
   })
   await run({ op: 'issueInvoice', id: issuedInvId })
   await run({ op: 'setInvoiceRemindersPaused', id: issuedInvId, paused: true })
+  const { id: estId } = await run({
+    op: 'draftEstimate',
+    clientId,
+    design: {
+      issueDate: '2026-06-10',
+      dueDate: '2026-07-10',
+      lineItems: [{ id: 'e1', title: 'Proposal', description: '', quantity: 1, unit: '', rateCents: 40000 }],
+    },
+  })
+  await run({ op: 'sendEstimate', id: estId })
 
   // Zero portal, email, payment link, or reminder tools exist in MCP v1 or v2.
-  const allV2Tools = await listToolNames(store, { write: true, consentVersion: 2 })
-  for (const name of allV2Tools) {
-    assert.doesNotMatch(name, /portal|email|reminder|payment_url|send/i)
-  }
-
-  // All MCP read endpoints strip Milestone 4 fields and never leak portal tokens or payment URLs.
   for (const consentVersion of [1, 2]) {
-    const clientsRes = await callTool(store, 'list_clients', {}, { write: false, consentVersion })
-    assert.equal(clientsRes.isError, false)
-    const clientRow = (clientsRes.data.clients as Record<string, unknown>[])[0]
-    assert(!('activePortalLink' in clientRow))
-    assert(!JSON.stringify(clientsRes.data).includes(portalToken))
-
-    const profileRes = await callTool(store, 'get_billing_profile', {}, { write: false, consentVersion })
-    assert.equal(profileRes.isError, false)
-    for (const forbidden of ['defaultPaymentUrl', 'emailFrom', 'emailReplyTo', 'reminders']) {
-      assert(!(forbidden in profileRes.data), `get_billing_profile v${consentVersion} leaked ${forbidden}`)
-    }
-    assert(!JSON.stringify(profileRes.data).includes('stripe.com'))
-    assert(!JSON.stringify(profileRes.data).includes('billing@studio.example'))
-
-    const invRes = await callTool(store, 'get_invoice', { id: issuedInvId }, { write: false, consentVersion })
-    assert.equal(invRes.isError, false)
-    for (const forbidden of ['paymentLinkMode', 'paymentUrl', 'remindersPaused']) {
-      assert(!(forbidden in invRes.data), `get_invoice v${consentVersion} leaked ${forbidden}`)
-    }
-    assert(!JSON.stringify(invRes.data).includes('pay.wise.com'))
-
-    const listRes = await callTool(store, 'list_invoices', {}, { write: false, consentVersion })
-    assert.equal(listRes.isError, false)
-    const invSummary = (listRes.data.invoices as Record<string, unknown>[])[0]
-    for (const forbidden of ['paymentLinkMode', 'paymentUrl', 'remindersPaused']) {
-      assert(!(forbidden in invSummary), `list_invoices v${consentVersion} leaked ${forbidden}`)
+    const toolNames = await listToolNames(store, { write: true, consentVersion })
+    for (const name of toolNames) {
+      assert.doesNotMatch(
+        name,
+        /portal|email|reminder|payment_url|send/i,
+        `v${consentVersion} exposed ${name}`,
+      )
     }
   }
 
-  // MCP write schemas reject paymentUrl, paymentLinkMode, remindersPaused, and email fields via strictObject.
-  const forbiddenDraftPayloads: [string, Record<string, unknown>][] = [
-    ['paymentUrl on draft_invoice', { clientId, paymentUrl: 'https://evil.example/pay' }],
-    ['paymentLinkMode on draft_invoice', { clientId, paymentLinkMode: 'custom' }],
-    ['remindersPaused on draft_invoice', { clientId, remindersPaused: true }],
-    ['emailFrom on draft_invoice', { clientId, emailFrom: 'spoof@evil.example' }],
+  // All MCP read endpoints strip Milestone 4 fields and never leak portal tokens, payment URLs, or email config.
+  const leakedSecrets = [
+    portalToken,
+    'stripe.com',
+    'pay.wise.com',
+    'billing@studio.example',
+    'owner@studio.example',
+    'defaultPaymentUrl',
+    'paymentLinkMode',
+    'paymentUrl',
+    'remindersPaused',
+    'activePortalLink',
+    'emailFrom',
+    'emailReplyTo',
   ]
-  for (const [label, args] of forbiddenDraftPayloads) {
-    const res = await callTool(store, 'draft_invoice', {
-      ...args,
-      lineItems: [{ title: 'Work', quantity: 1, rateCents: 1000 }],
-    })
-    assert.equal(res.isError, true, `expected rejection for ${label}`)
+  for (const consentVersion of [1, 2]) {
+    const readChecks: [string, Record<string, unknown>][] = [
+      ['list_clients', {}],
+      ['list_projects', {}],
+      ['list_services', {}],
+      ['list_time', {}],
+      ['get_billing_profile', {}],
+      ['list_invoices', {}],
+      ['get_invoice', { id: issuedInvId }],
+      ...(consentVersion === 2
+        ? ([
+            ['list_expenses', {}],
+            ['list_estimates', {}],
+            ['get_estimate', { id: estId }],
+            ['get_report_summary', { kind: 'profit-and-loss', from: '2026-01-01', to: '2026-12-31' }],
+            ['get_report_summary', { kind: 'invoice-details', from: '2026-01-01', to: '2026-12-31' }],
+          ] as [string, Record<string, unknown>][])
+        : []),
+    ]
+    for (const [toolName, args] of readChecks) {
+      const res = await callTool(store, toolName, args, { write: false, consentVersion })
+      assert.equal(res.isError, false, `${toolName} v${consentVersion} failed`)
+      const body = JSON.stringify(res.data)
+      for (const secret of leakedSecrets) {
+        assert(!body.includes(secret), `${toolName} v${consentVersion} leaked ${secret}`)
+      }
+    }
   }
+
+  // MCP write schemas reject paymentUrl, paymentLinkMode, remindersPaused, and email fields via strictObject,
+  // naming the unrecognized key and creating zero invoices, while identical positive control calls succeed.
+  const invoiceCountBefore = store.read().invoices.length
+  const baseDraftArgs = {
+    clientId,
+    lineItems: [{ title: 'Work', quantity: 1, rateCents: 1000 }],
+  }
+  const forbiddenDraftPayloads: [string, Record<string, unknown>][] = [
+    ['paymentUrl', { paymentUrl: 'https://evil.example/pay' }],
+    ['paymentLinkMode', { paymentLinkMode: 'custom' }],
+    ['remindersPaused', { remindersPaused: true }],
+    ['emailFrom', { emailFrom: 'spoof@evil.example' }],
+  ]
+  for (const [key, extra] of forbiddenDraftPayloads) {
+    const res = await callTool(store, 'draft_invoice', { ...baseDraftArgs, ...extra })
+    assert.equal(res.isError, true, `expected rejection for ${key} on draft_invoice`)
+    assert.match(String(res.data.error), new RegExp(key), `error should identify ${key}`)
+  }
+  assert.equal(store.read().invoices.length, invoiceCountBefore)
+  const draftControl = await callTool(store, 'draft_invoice', {
+    ...baseDraftArgs,
+    requestId: 'mcp-b8-draft-control',
+  })
+  assert.equal(draftControl.isError, false)
+  assert.equal(store.read().invoices.length, invoiceCountBefore + 1)
 
   const forbiddenUpdatePayloads: [string, Record<string, unknown>][] = [
-    [
-      'paymentUrl on update_invoice_draft',
-      { id: invId, expectedRevision: 1, paymentUrl: 'https://evil.example/pay' },
-    ],
-    ['paymentLinkMode on update_invoice_draft', { id: invId, expectedRevision: 1, paymentLinkMode: 'none' }],
-    ['remindersPaused on update_invoice_draft', { id: invId, expectedRevision: 1, remindersPaused: false }],
-    [
-      'emailFrom on update_invoice_draft',
-      { id: invId, expectedRevision: 1, emailFrom: 'spoof@evil.example' },
-    ],
+    ['paymentUrl', { paymentUrl: 'https://evil.example/pay' }],
+    ['paymentLinkMode', { paymentLinkMode: 'none' }],
+    ['remindersPaused', { remindersPaused: false }],
+    ['emailFrom', { emailFrom: 'spoof@evil.example' }],
   ]
-  for (const [label, args] of forbiddenUpdatePayloads) {
-    const res = await callTool(store, 'update_invoice_draft', args)
-    assert.equal(res.isError, true, `expected rejection for ${label}`)
+  for (const [key, extra] of forbiddenUpdatePayloads) {
+    const res = await callTool(store, 'update_invoice_draft', {
+      id: invId,
+      expectedRevision: 1,
+      ...extra,
+    })
+    assert.equal(res.isError, true, `expected rejection for ${key} on update_invoice_draft`)
+    assert.match(String(res.data.error), new RegExp(key), `error should identify ${key}`)
   }
+  const updateControl = await callTool(store, 'update_invoice_draft', {
+    id: invId,
+    expectedRevision: 1,
+    notes: 'Positive control update',
+  })
+  assert.equal(updateControl.isError, false)
 
-  // Original payment URL and remindersPaused remain completely untouched after rejected MCP attempts.
+  // Original payment URL and remindersPaused remain completely untouched after rejected MCP attempts and positive control.
   const unchanged = store.read().invoices.find((i) => i.id === invId)!
   assert.equal(unchanged.paymentLinkMode, 'custom')
   assert.equal(unchanged.paymentUrl, 'https://pay.wise.com/custom-invoice')
+  assert.equal(unchanged.design.notes, 'Positive control update')
   assert.equal(store.read().invoices.find((i) => i.id === issuedInvId)?.remindersPaused, true)
 })
