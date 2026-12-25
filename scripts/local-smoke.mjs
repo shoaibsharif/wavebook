@@ -294,6 +294,7 @@ assert.deepEqual(
 )
 assert.equal(invoices[0].entryCount, 2)
 assert.equal(invoices[0].displayStatus, 'draft')
+assert.equal(invoices[0].balanceDueCents, 0)
 const patch = {
   id: standalone.id,
   expectedRevision: standalone.revision,
@@ -329,7 +330,7 @@ await fails(
   { ...patch, expectedRevision: issued.revision },
   /Only draft invoices can be edited\./,
 )
-// Verify partial payment visibility over MCP read tools and revert to keep fixture clean.
+// Verify partial, overdue-partial, outstanding, and fully paid visibility over MCP read tools.
 const { id: partialDraftId } = await run({
   op: 'draftInvoice',
   clientId,
@@ -350,19 +351,70 @@ await run({
   method: 'bank_transfer',
   note: 'MCP partial deposit',
 })
+const { id: overduePartialId } = await run({
+  op: 'draftInvoice',
+  clientId,
+  design: {
+    customNumber: 'MCP-OVERDUE-PARTIAL',
+    dueDate: '2025-01-01',
+    lineItems: [
+      { id: 'op_line', title: 'Late milestone', description: '', quantity: 1, unit: '', rateCents: 8000 },
+    ],
+  },
+})
+await run({ op: 'issueInvoice', id: overduePartialId })
+await run({
+  op: 'recordPayment',
+  invoiceId: overduePartialId,
+  amountCents: 2000,
+  paidAt: status.today,
+  method: 'card',
+  note: 'Late deposit',
+})
 const partialList = await tool('list_invoices', { clientId, status: 'partial' })
-assert.equal(partialList.invoices.length, 1)
-assert.equal(partialList.invoices[0].id, partialDraftId)
+assert.deepEqual(
+  partialList.invoices.map((i) => i.id),
+  [partialDraftId, overduePartialId],
+)
 assert.equal(partialList.invoices[0].paidTotalCents, 4000)
 assert.equal(partialList.invoices[0].balanceDueCents, 6000)
 assert.equal(partialList.invoices[0].paymentCount, 1)
 assert.equal(partialList.invoices[0].paidAt, null)
+assert.equal(partialList.invoices[1].displayStatus, 'overdue')
+const outstandingList = await tool('list_invoices', { clientId, status: 'outstanding' })
+assert.deepEqual(
+  outstandingList.invoices.map((i) => i.id),
+  [partialDraftId, overduePartialId],
+)
 const partialDetail = await tool('get_invoice', { id: partialDraftId })
 assert.equal(partialDetail.displayStatus, 'partial')
 assert.equal(partialDetail.paidTotalCents, 4000)
 assert.equal(partialDetail.balanceDueCents, 6000)
+assert.equal(partialDetail.paymentNote, 'MCP partial deposit')
 assert.equal(partialDetail.payments.length, 1)
+assert.equal(partialDetail.payments[0].amountCents, 4000)
+assert.equal(partialDetail.payments[0].paidAt, status.today)
+assert.equal(partialDetail.payments[0].method, 'bank_transfer')
+assert.equal(partialDetail.payments[0].note, 'MCP partial deposit')
+await run({
+  op: 'recordPayment',
+  invoiceId: partialDraftId,
+  paidAt: status.today,
+  method: 'card',
+  note: 'Final settlement',
+})
+const fullDetail = await tool('get_invoice', { id: partialDraftId })
+assert.equal(fullDetail.displayStatus, 'paid')
+assert.equal(fullDetail.paidAt, status.today)
+assert.equal(fullDetail.balanceDueCents, 0)
+assert.equal(fullDetail.paymentNote, 'Final settlement')
+const paidList = await tool('list_invoices', { clientId, status: 'paid' })
+assert.deepEqual(
+  paidList.invoices.map((i) => i.id),
+  [partialDraftId],
+)
 await run({ op: 'discardInvoice', id: partialDraftId })
+await run({ op: 'discardInvoice', id: overduePartialId })
 console.log(
   'Custom draft, discount, tax, invoice list/details with partial payments, partial edit, stale revision and issued lock ok',
 )

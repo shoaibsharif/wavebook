@@ -5,7 +5,10 @@ async function shared(origin, token, expected = 200) {
   const response = await fetch(origin + '/api/shared-invoice/' + token)
   assert.equal(response.status, expected)
   const data = await response.json()
-  assert.doesNotMatch(JSON.stringify(data), /"(?:id|invoiceId|clientId|entryIds|note|paymentNote)":/)
+  assert.doesNotMatch(
+    JSON.stringify(data),
+    /"(?:id|invoiceId|revision|clientId|entryIds|sentAt|note|paymentNote|activeLink)":/,
+  )
   return data
 }
 

@@ -272,7 +272,7 @@ export function ClientDetailPage({ clientId }: { clientId: string }) {
         <div className="panel">
           <dt>Unbilled time</dt>
           <dd>
-            {formatHMM(summary.unbilledMinutes) || '0:00'}
+            {formatHMM(summary.unbilledMinutes) || '0:00'}{' '}
             <span className="small metric-sub">{money(summary.unbilledCents, client.currency)}</span>
           </dd>
         </div>

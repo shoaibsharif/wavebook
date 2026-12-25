@@ -75,7 +75,7 @@ try {
   for (const text of ['billing@example.org', '$125.00/hr', 'Net 30', 'No projects', '$0.00']) {
     await expect(directoryRow).toContainText(text)
   }
-  await directoryRow.getByRole('link', { name }).click()
+  await directoryRow.getByRole('link', { name, exact: true }).click()
   await expect(page).toHaveURL(/\/clients\/[\w-]+$/)
   const clientDetailUrl = page.url()
   await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
@@ -564,6 +564,7 @@ try {
   await expect(paper).not.toContainText('Deposit wire note')
   await visitor.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
   await expect(banner).toContainText('$2,507.30 balance due')
+  await expect(banner).toContainText('overdue')
   await expect(banner).toContainText('$1,000.00 paid')
   await expect(publicSheet).toContainText('Balance Due (USD)')
   await expect(publicSheet).toContainText('−$1,000.00')
@@ -571,30 +572,41 @@ try {
   await checkPublicText()
   assert.equal((await downloadPdf(visitor)).suggestedFilename(), 'INV-0042.pdf')
 
-  // Verify InvoicesPage KPIs reflect partial payment and remaining balance accurately.
+  // Verify InvoicesPage KPIs reflect partial payment and clicking Collected displays the partial invoice.
   await nav('Back to invoices').click()
   await expect(kpi('Overdue')).toContainText('$2,507.30')
   await expect(kpi('Outstanding')).toContainText('$2,507.30')
-  await expect(kpi('Paid')).toContainText('$1,000.00')
+  await expect(kpi('Collected')).toContainText('$1,000.00')
+  await expect(kpi('Collected')).toContainText('1 · 1 partial')
+  await kpi('Collected').click()
+  await expect(page).toHaveURL(/status=collected/)
+  await expect(page.locator('.invoices-table tbody tr')).toHaveCount(1)
+  await expect(page.locator('.invoices-table')).toContainText('INV-0042')
+  await kpi('Collected').click()
   await expect(page.locator('.invoices-table')).toContainText('$2,507.30 due')
   await nav('View').click()
 
   // Complete payment using the default remaining balance ($2,507.30).
+  const finalPayDate = offset(-1)
+  const expectedPaidLabel = new Date(finalPayDate).toLocaleDateString('en-US', {
+    dateStyle: 'medium',
+    timeZone: 'UTC',
+  })
   await button('Record payment').click()
   await expect(dialog.getByLabel('Amount (USD)')).toHaveValue('2507.30')
-  await dialog.getByLabel('Payment date').fill(offset(-1))
+  await dialog.getByLabel('Payment date').fill(finalPayDate)
   await dialog.getByRole('combobox', { name: 'Method' }).click()
   await page.getByRole('option', { name: 'Card', exact: true }).click()
   await dialog.getByLabel('Payment note').fill('ACH transfer')
   await dialog.getByRole('button', { name: 'Record payment' }).click()
   await expect(page.locator('.invoice-header .invoice-status')).toHaveText('Paid')
-  await expect(page.locator('.invoice-lock')).toContainText('Paid ' + offset(-1))
+  await expect(page.locator('.invoice-lock')).toContainText('Paid ' + finalPayDate)
   await expect(paper).toContainText('Balance Due')
   await expect(paper).toContainText('$0.00')
   await expect(paper).not.toContainText('ACH transfer')
 
   await visitor.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
-  await expect(banner).toHaveText(/^Paid on .+ · \$3,507\.30$/)
+  await expect(banner).toHaveText(`Paid on ${expectedPaidLabel} · $3,507.30`)
   await checkPublicText()
   await confirm('Revoke link')
   await expect(button('Create share link')).toBeVisible()
@@ -632,7 +644,7 @@ try {
   await expect(page).toHaveURL(origin + '/invoices')
   await expect(kpi('Overdue')).toContainText('$0.00')
   await expect(kpi('Outstanding')).toContainText('$0.00')
-  await expect(kpi('Paid')).toContainText('$3,507.30')
+  await expect(kpi('Collected')).toContainText('$3,507.30')
   await capture('pr4-invoices-list', 960)
   await capture('pr4-mobile', 844, 390)
   assert.equal(await nav('INV-0042').evaluate((el) => el.getClientRects().length), 1)
@@ -646,7 +658,7 @@ try {
   await expect(kpi('Draft')).toContainText('$0.00')
   await choose('Currency', 'EUR')
   await expect(kpi('Draft')).toContainText('€1,960.00')
-  await expect(kpi('Paid')).toContainText('€0.00')
+  await expect(kpi('Collected')).toContainText('€0.00')
   await nav('Edit draft').click()
   await confirm('Discard draft')
   await expect(page).toHaveURL(origin + '/invoices')
@@ -795,7 +807,12 @@ try {
   await nav('Clients').click()
   await expect(directoryRow).toContainText('$2,121.70')
   await page.goto(clientDetailUrl)
-  await expect(page.locator('.report-metrics dd')).toHaveText(['0:00', '$2,121.70', '$5,629.00', '$3,507.30'])
+  await expect(page.locator('.report-metrics dd')).toHaveText([
+    '0:00 $0.00',
+    '$2,121.70',
+    '$5,629.00',
+    '$3,507.30',
+  ])
   await expect(page.locator('.project-row')).toContainText('15:00 / 20:00 (75%)')
   await expect(page.locator('.client-detail')).toContainText('INV-0042')
   await expect(page.locator('.client-detail')).toContainText('TIME-0043')

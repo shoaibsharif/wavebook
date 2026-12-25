@@ -136,6 +136,24 @@ test('display states prioritize paid, overdue, partial, sent and issued with inc
     balanceDueCents: 0,
     paidAt: '2024-02-28',
   })
+  // Out-of-order / backdated payments still derive paidAt from the latest date.
+  assert.equal(
+    invoicePaymentSummary({
+      amountCents: 15000,
+      payments: [
+        { id: 'p2', invoiceId: 'i', amountCents: 10000, paidAt: '2024-02-28', method: 'card', note: '' },
+        {
+          id: 'p1',
+          invoiceId: 'i',
+          amountCents: 5000,
+          paidAt: '2024-02-20',
+          method: 'bank_transfer',
+          note: '',
+        },
+      ],
+    }).paidAt,
+    '2024-02-28',
+  )
   assert.equal(paymentMethodLabel('bank_transfer'), 'Bank transfer')
   assert.equal(paymentMethodLabel(''), '')
   assert.equal(invoiceDueNote(sent, today), 'Due in 7 days')

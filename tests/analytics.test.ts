@@ -115,23 +115,32 @@ test('Revenue by Client groups issued amounts including partial payments in one 
   assert.equal(report('revenue-by-client', invoices, { clientId: 'other' }).rows.length, 1)
 })
 
-test('Invoice Details tracks partial status, paid/balance columns and sums rounded adjustments', () => {
+test('Invoice Details tracks partial status (including overdue partials), $0 unpaid outstanding, paid/balance columns and adjustments', () => {
   const sent = invoice('7', { sentAt: today })
   const overdue = invoice('8', { sentAt: today, design: { ...design, dueDate: '2026-12-22' } })
   const partial = invoice('11', {
     sentAt: today,
     payments: [payment('pay-11', '11', 2500, today, 'bank_transfer', 'Deposit')],
   })
-  const invoices = [paid, unpaid, draft, sent, overdue, partial, euro]
+  const overduePartial = invoice('12', {
+    sentAt: today,
+    design: { ...design, dueDate: '2026-12-20' },
+    payments: [payment('pay-12', '12', 3000, today, 'card', 'Late deposit')],
+  })
+  const zeroUnpaid = invoice('13', {
+    design: { ...design, lineItems: [{ ...line, quantity: 1, rateCents: 0 }] },
+    amountCents: 0,
+  })
+  const invoices = [paid, unpaid, draft, sent, overdue, partial, overduePartial, zeroUnpaid, euro]
   for (const [status, ids] of Object.entries({
-    all: ['1', '2', '3', '7', '8', '11'],
-    outstanding: ['2', '7', '8', '11'],
+    all: ['1', '2', '3', '7', '8', '11', '12', '13'],
+    outstanding: ['2', '7', '8', '11', '12', '13'],
     paid: ['1'],
-    partial: ['11'],
+    partial: ['11', '12'],
     draft: ['3'],
-    issued: ['2'],
+    issued: ['2', '13'],
     sent: ['7'],
-    overdue: ['8'],
+    overdue: ['8', '12'],
   })) {
     const r = report('invoice-details', invoices, { status })
     assert.deepEqual(
@@ -141,7 +150,7 @@ test('Invoice Details tracks partial status, paid/balance columns and sums round
   }
   assert.deepEqual(
     report('invoice-details', invoices).summary.map((s) => s.value),
-    ['6', '$600.06', '$125.01', '$375.04'],
+    ['8', '$700.07', '$155.01', '$445.05'],
   )
   const discounted = invoice('9', {
     design: {

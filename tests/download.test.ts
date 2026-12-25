@@ -35,7 +35,7 @@ async function render(invoice: Invoice | PublicInvoice | BusinessReport) {
     return original.call(this, text, options)
   }
   try {
-    const bytes = 'kind' in invoice ? await businessReportPdf(invoice) : await invoicePdf(invoice)
+    const bytes = 'kind' in invoice ? await businessReportPdf(invoice) : await invoicePdf(invoice, today)
     const doc = await PDFDocument.load(bytes, { updateMetadata: false })
     const text = drawn.join(' ')
     if ('kind' in invoice)
@@ -210,6 +210,49 @@ test('partially paid invoice PDF shows Amount Paid, Balance Due, and payment his
   ])
     assert(text.includes(needle), needle)
   assert.doesNotMatch(text, /private owner deposit note|private-pay/)
+})
+
+test('partially paid PublicInvoice PDF shows Amount Paid, Balance Due, and payment history without branding', async () => {
+  const { text } = await render({
+    ...shared,
+    paidTotalCents: 6000,
+    balanceDueCents: 9000,
+    payments: [{ amountCents: 6000, paidAt: today, method: 'card' }],
+  })
+  for (const needle of [
+    'Partially paid',
+    'Balance Due (USD)',
+    'Total $150.00',
+    'Amount Paid −$60.00',
+    'Balance Due $90.00',
+    'Payments',
+    `${today} · Card $60.00`,
+  ])
+    assert(text.includes(needle), needle)
+})
+
+test('multi-payment paid invoice paginates cleanly with afterTotal and payment history', async () => {
+  const { text, pages } = await render({
+    ...shared,
+    paidAt: '2026-12-10',
+    paidTotalCents: 15000,
+    balanceDueCents: 0,
+    payments: Array.from({ length: 12 }, (_, i) => ({
+      amountCents: i === 11 ? 1800 : 1200,
+      paidAt: `2026-12-${String(i + 1).padStart(2, '0')}`,
+      method: i % 2 ? 'card' : 'bank_transfer',
+    })),
+    design: {
+      ...design,
+      lineItems: [{ ...line, description: 'Work line\n'.repeat(42) + 'Final deliverable' }],
+    },
+  })
+  assert(pages >= 2)
+  assert(text.includes('Total paid $150.00'))
+  assert(text.includes('Balance Due $0.00'))
+  assert(text.includes('Payments'))
+  assert(text.includes('2026-12-01 · Bank transfer $12.00'))
+  assert(text.includes('2026-12-12 · Card $18.00'))
 })
 
 for (const font of ['serif', 'mono'] as const) {
