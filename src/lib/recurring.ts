@@ -7,6 +7,7 @@ import type {
   RecurringCadence,
   RecurringMode,
   RecurringPaymentTerms,
+  RecurringSchedule,
   RecurringTemplate,
 } from './types'
 
@@ -123,6 +124,18 @@ export function resolveRecurringDueDate(
       ? paymentTerms.days
       : (client?.paymentTermsDays ?? billing.defaultPaymentTermsDays)
   return addDaysIso(issueDate, days)
+}
+
+export function applyPauseToRecurringDraft(
+  draft: RecurringSchedule | undefined,
+  pausedFromRevision: number,
+): RecurringSchedule | undefined {
+  if (!draft) return undefined
+  return {
+    ...draft,
+    active: false,
+    revision: draft.revision === pausedFromRevision ? pausedFromRevision + 1 : draft.revision,
+  }
 }
 
 export function buildInitialRecurringTemplate({

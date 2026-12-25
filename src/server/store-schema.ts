@@ -12,7 +12,7 @@ export class InputError extends Error {
 
 export function sanitizeSingleLine(value: string) {
   return value
-    .replace(/\p{Cf}+/gu, '')
+    .replace(/(?![\u200C\u200D])(?:\p{Cf}|[\u115F\u1160\u3164\uFFA0])/gu, '')
     .replace(/\p{Cc}+/gu, ' ')
     .replace(/ +/g, ' ')
     .trim()

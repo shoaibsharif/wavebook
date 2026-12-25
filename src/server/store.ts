@@ -1645,6 +1645,11 @@ export class Store {
         const client = this.clients(schedule.clientId)[0]
         if (client?.archived) throw new InputError('Cannot run a recurring schedule for an archived client')
       }
+      if (schedule.mode === 'auto_issue' && !hasAutoIssueContent(schedule.template)) {
+        throw new InputError(
+          'Add at least one line item with a title, description, or amount before running an auto-issue schedule',
+        )
+      }
       const result = this.executeOccurrenceInTx(id, nowMs, { bumpMeta: false })
       if (!result.invoiceId) throw new InputError('Schedule has already completed all occurrences')
       return { id: result.invoiceId }

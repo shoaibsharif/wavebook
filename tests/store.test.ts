@@ -1601,13 +1601,19 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
   assert.equal(est.responseSource, 'client')
   assert.equal(est.responderName, 'Alice Smith')
 
-  // Conflicting replay (decline after accept with old revision) returns 409 (P4-S11).
+  // Conflicting replay (decline after accept with old or current revision) returns 409 (P4-S11).
   const conflictDecline = await store.respondPublicEstimate(token, {
     revision: preAcceptRev,
     action: 'decline',
     note: 'Changed my mind',
   })
   assert.equal(conflictDecline.status, 409)
+  const conflictDeclineCurrentRev = await store.respondPublicEstimate(token, {
+    revision: est.revision,
+    action: 'decline',
+    note: 'Changed my mind at current revision',
+  })
+  assert.equal(conflictDeclineCurrentRev.status, 409)
 
   // Accepted estimate is locked from editing, but owner can reopen before conversion (B1).
   await rejects(run({ op: 'editEstimate', id: estId, expectedRevision: est.revision }), /Accepted estimates/)

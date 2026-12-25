@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { localToday } from '../src/lib/date-ranges'
 import {
+  applyPauseToRecurringDraft,
   localDateAlarmEpochMs,
   MAX_RETRY_ATTEMPTS,
   nextRecurringDate,
@@ -566,8 +567,11 @@ test('out-of-range dates, past updateRecurring guard, blank auto_issue guard, an
            ('corrupt-low', NULL, 'Bad', 'monthly', 1, '0202-06-01', 'never', 'auto_draft', 'default', 1, 'USD', 1, '${JSON.stringify(edited.template).replaceAll("'", "''")}', 1)
   `)
   assert.equal(store.nextWakeAt(Date.now()), localDateAlarmEpochMs('2027-06-01', 'UTC'))
+  // When only corrupt schedules remain active, nextWakeAt returns null cleanly.
+  await run({ op: 'setRecurringActive', id: healthyId, expectedRevision: 2, active: false })
+  assert.equal(store.nextWakeAt(Date.now()), null)
 
-  // P1-S6: Blank placeholder line item cannot activate as auto_issue.
+  // P1-S6: Blank placeholder line item cannot activate, run now, or be saved onto an active auto_issue schedule.
   const blankLine = { id: 'blank-1', title: '', description: '', quantity: 1, unit: '', rateCents: 0 }
   const { id: blankId } = await run({
     op: 'createRecurring',
@@ -580,6 +584,73 @@ test('out-of-range dates, past updateRecurring guard, blank auto_issue guard, an
   await rejects(
     run({ op: 'setRecurringActive', id: blankId, expectedRevision: 1, active: true }),
     /line item/i,
+  )
+  await rejects(run({ op: 'runRecurringNow', id: blankId, expectedRevision: 1 }), /line item/i)
+
+  const { id: activeAutoId } = await run({
+    op: 'createRecurring',
+    clientId,
+    cadence: 'monthly',
+    nextRunDate: '2027-03-01',
+    mode: 'auto_issue',
+    template: { lineItems: [line] },
+  })
+  await run({ op: 'setRecurringActive', id: activeAutoId, expectedRevision: 1, active: true })
+  await rejects(
+    run({
+      op: 'updateRecurring',
+      id: activeAutoId,
+      expectedRevision: 2,
+      template: { ...edited.template, lineItems: [blankLine] },
+    }),
+    /line item/i,
+  )
+
+  // Pausing with a stale unsaved draft must preserve conflict detection; pausing a current draft stays saveable.
+  const staleDraft = {
+    ...store.read().recurringSchedules.find((s) => s.id === activeAutoId)!,
+    template: { ...edited.template, lineItems: [{ ...line, rateCents: 100_00 }] },
+  }
+  await run({
+    op: 'updateRecurring',
+    id: activeAutoId,
+    expectedRevision: staleDraft.revision,
+    template: { ...edited.template, lineItems: [{ ...line, rateCents: 500_00 }] },
+  })
+  const remoteRev = store.read().recurringSchedules.find((s) => s.id === activeAutoId)!.revision
+  await run({ op: 'setRecurringActive', id: activeAutoId, expectedRevision: remoteRev, active: false })
+  const pausedStaleDraft = applyPauseToRecurringDraft(staleDraft, remoteRev)!
+  assert.equal(pausedStaleDraft.active, false)
+  assert.equal(pausedStaleDraft.revision, staleDraft.revision)
+  await rejects(
+    run({
+      op: 'updateRecurring',
+      id: activeAutoId,
+      expectedRevision: pausedStaleDraft.revision,
+      template: pausedStaleDraft.template,
+    }),
+    /Revision changed/,
+  )
+
+  await run({ op: 'setRecurringActive', id: activeAutoId, expectedRevision: remoteRev + 1, active: true })
+  const currentDraft = store.read().recurringSchedules.find((s) => s.id === activeAutoId)!
+  await run({
+    op: 'setRecurringActive',
+    id: activeAutoId,
+    expectedRevision: currentDraft.revision,
+    active: false,
+  })
+  const pausedCurrentDraft = applyPauseToRecurringDraft(currentDraft, currentDraft.revision)!
+  assert.equal(pausedCurrentDraft.revision, currentDraft.revision + 1)
+  await run({
+    op: 'updateRecurring',
+    id: activeAutoId,
+    expectedRevision: pausedCurrentDraft.revision,
+    template: { ...pausedCurrentDraft.template, lineItems: [{ ...line, rateCents: 600_00 }] },
+  })
+  assert.equal(
+    store.read().recurringSchedules.find((s) => s.id === activeAutoId)!.template.lineItems[0].rateCents,
+    600_00,
   )
 })
 

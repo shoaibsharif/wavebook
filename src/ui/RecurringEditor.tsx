@@ -5,7 +5,7 @@ import { Input } from '@ui-sdk/react/input'
 import { ArrowLeft, Pause, Play, Zap } from 'lucide-react'
 import { invoiceLayout } from '../lib/documents/layout'
 import { computeInvoiceTotals } from '../lib/invoice'
-import { CADENCE_LABELS, RECURRING_MODE_LABELS } from '../lib/recurring'
+import { applyPauseToRecurringDraft, CADENCE_LABELS, RECURRING_MODE_LABELS } from '../lib/recurring'
 import type {
   Invoice,
   InvoiceDesign,
@@ -44,11 +44,19 @@ function termsToKey(terms: RecurringPaymentTerms): string {
   return String(terms.days)
 }
 
-function termsOptionsFor(terms: RecurringPaymentTerms): Record<string, string> {
-  if (terms.type !== 'days') return BASE_TERMS_OPTIONS
-  const key = String(terms.days)
-  if (Object.hasOwn(BASE_TERMS_OPTIONS, key)) return BASE_TERMS_OPTIONS
-  return { ...BASE_TERMS_OPTIONS, [key]: `Net ${terms.days}` }
+function termsOptionsFor(
+  savedTerms: RecurringPaymentTerms,
+  draftTerms: RecurringPaymentTerms,
+): Record<string, string> {
+  let options = BASE_TERMS_OPTIONS
+  for (const terms of [savedTerms, draftTerms]) {
+    if (terms.type !== 'days') continue
+    const key = String(terms.days)
+    if (!Object.hasOwn(options, key)) {
+      options = { ...options, [key]: `Net ${terms.days}` }
+    }
+  }
+  return options
 }
 
 function keyToTerms(key: string): RecurringPaymentTerms {
@@ -196,7 +204,7 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
         expectedRevision: schedule.revision,
         active: false,
       })
-      setDraft((prev) => (prev ? { ...prev, active: false, revision: schedule.revision + 1 } : undefined))
+      setDraft((prev) => applyPauseToRecurringDraft(prev, schedule.revision))
       return
     }
     if (!form.current?.reportValidity()) return
@@ -243,8 +251,9 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
     }
   }
 
-  const display = recurringDisplayStatus(current)
+  const display = recurringDisplayStatus(schedule)
   const completed = isRecurringCompleted(current)
+  const savedCompleted = isRecurringCompleted(schedule)
   const termsSummary = termsSummaryLabel(
     current.paymentTerms,
     client?.paymentTermsDays ?? billing.defaultPaymentTermsDays,
@@ -277,7 +286,7 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
           >
             Save changes
           </Button>
-          {!completed && (
+          {!savedCompleted && (
             <Button className="btn" disabled={busy || tooLarge} onClick={() => act(runNow)}>
               <Zap size={16} />
               Run now
@@ -286,7 +295,7 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
           <Button className="btn danger" disabled={busy} onClick={() => act(remove)}>
             Delete
           </Button>
-          {!completed && (
+          {(schedule.active || !savedCompleted) && (
             <Button
               className={schedule.active ? 'btn' : 'btn primary'}
               disabled={busy || (!schedule.active && (tooLarge || !!client?.archived))}
@@ -353,7 +362,7 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
               <SelectField
                 label="Payment terms"
                 value={termsToKey(current.paymentTerms)}
-                options={termsOptionsFor(current.paymentTerms)}
+                options={termsOptionsFor(schedule.paymentTerms, current.paymentTerms)}
                 onChange={(k) => patchSchedule({ paymentTerms: keyToTerms(k) })}
               />
               <SelectField<RecurringMode>

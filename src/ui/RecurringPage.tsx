@@ -54,7 +54,7 @@ function countMissedOccurrences(schedule: RecurringSchedule, today: string): num
   let count = 0
   let cursor = schedule.nextRunDate
   let totalRuns = schedule.runCount
-  while (cursor < today && count < 1000) {
+  while (cursor <= today && count < 1000) {
     if (schedule.endCondition.type === 'after_count' && totalRuns >= schedule.endCondition.maxRuns) break
     if (schedule.endCondition.type === 'on_date' && cursor > schedule.endCondition.endDate) break
     count++

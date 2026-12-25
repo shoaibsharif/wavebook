@@ -1043,6 +1043,11 @@ try {
     'page',
   )
   await expect(page.locator('.invoices-table tbody tr')).toHaveCount(1)
+  await page.goto(page.url() + '&status=draft')
+  await expect(billingSwitch.getByRole('link', { name: 'Estimates', exact: true })).toHaveAttribute(
+    'aria-current',
+    'page',
+  )
   console.log(
     'Client detail Estimates and Recurring filtered links and filtered BillingSwitch aria-current ok',
   )

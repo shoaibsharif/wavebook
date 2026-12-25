@@ -3,7 +3,7 @@ import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
 import { Textarea } from '@ui-sdk/react/textarea'
 import { CircleAlert, CircleCheck, Info, MessageSquare, Printer } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { estimateDisplayStatus, money } from '../lib/invoice'
 import type { PublicEstimate } from '../lib/types'
 import { DownloadEstimate, EstimateSheet } from '../ui/InvoiceSheet'
@@ -326,6 +326,19 @@ function PublicEstimatePage() {
   const { token } = Route.useParams()
   const [override, setOverride] = useState<{ token: string; value: PublicEstimate | null } | null>(null)
   const [feedback, setFeedback] = useState<{ token: string; message: string } | null>(null)
+  const activeOverride = override && override.token === token ? override : null
+  const estimate =
+    activeOverride === null
+      ? loaded
+      : activeOverride.value === null
+        ? null
+        : !loaded || activeOverride.value.revision >= loaded.revision
+          ? activeOverride.value
+          : loaded
+  const currentRevisionRef = useRef<number | null>(estimate?.revision ?? null)
+  useEffect(() => {
+    currentRevisionRef.current = estimate?.revision ?? null
+  }, [estimate?.revision])
 
   useEffect(() => {
     let cancelled = false
@@ -341,6 +354,9 @@ function PublicEstimatePage() {
         if (!response.ok) return
         const fresh = (await response.json()) as PublicEstimate
         if (cancelled) return
+        if (currentRevisionRef.current !== null && fresh.revision > currentRevisionRef.current) {
+          setFeedback((prev) => (prev && prev.token === token ? null : prev))
+        }
         setOverride((prev) => {
           const prevVal = prev && prev.token === token ? prev.value : undefined
           if (prevVal === null) return prev
@@ -358,15 +374,6 @@ function PublicEstimatePage() {
     }
   }, [token])
 
-  const activeOverride = override && override.token === token ? override : null
-  const estimate =
-    activeOverride === null
-      ? loaded
-      : activeOverride.value === null
-        ? null
-        : !loaded || activeOverride.value.revision >= loaded.revision
-          ? activeOverride.value
-          : loaded
   if (!estimate) return <Unavailable />
   const activeFeedback = feedback && feedback.token === token ? feedback.message : ''
   const sender = estimate.design.businessName.trim() || estimate.business.trim().split(/\r?\n/, 1)[0]

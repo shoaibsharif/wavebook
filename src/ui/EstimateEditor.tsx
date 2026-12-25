@@ -64,7 +64,7 @@ function Editor({
   const { totalCents: amountCents, subtotalCents } = computeInvoiceTotals(d.lineItems, d.discount, d.tax)
   const tooLarge = !Number.isSafeInteger(amountCents) || !Number.isSafeInteger(subtotalCents)
   const lockedExternally = estimate.status === 'accepted' || estimate.convertedInvoiceId !== null
-  const staleRevision = !!draft && estimate.revision !== draft.revision
+  const staleRevision = !busy && !!draft && estimate.revision !== draft.revision
   const blockedByRemote = lockedExternally || staleRevision
   const live = { ...current, amountCents }
   useBlocker({
