@@ -157,6 +157,9 @@ export class WorkspaceObject extends DurableObject<Env> {
       await this.ctx.storage.setAlarm(nowMs)
       return
     }
+    if (this.store.alarmTimeZone() !== this.timeZone) {
+      this.store.setAlarmTimeZone(this.timeZone)
+    }
     const emailReady = this.emailSender().ready
     const wakeAt = this.store.nextWakeAt(nowMs, { emailReady })
     const floor = options?.fromAlarm ? nowMs + ALARM_FLOOR_MS : nowMs + 1_000
@@ -166,9 +169,6 @@ export class WorkspaceObject extends DurableObject<Env> {
       if (desiredMs === null) {
         await this.ctx.storage.deleteAlarm()
         return
-      }
-      if (this.store.alarmTimeZone() !== this.timeZone) {
-        this.store.setAlarmTimeZone(this.timeZone)
       }
       await this.ctx.storage.setAlarm(desiredMs)
       return
@@ -197,9 +197,6 @@ export class WorkspaceObject extends DurableObject<Env> {
     if (current === null || Math.abs(current - desiredMs) > 1_000) {
       await this.ctx.storage.setAlarm(desiredMs)
     }
-    if (this.store.alarmTimeZone() !== this.timeZone) {
-      this.store.setAlarmTimeZone(this.timeZone)
-    }
   }
 
   private async repairAlarmIfNeeded() {
@@ -213,32 +210,47 @@ export class WorkspaceObject extends DurableObject<Env> {
   override async alarm(): Promise<void> {
     if (this.alarmRunning) return
     this.alarmRunning = true
+    let ranRecurring = false
     let recurringError = false
+    let ranReminders = false
     let reminderError = false
     try {
-      try {
-        this.store.runDueJobs(Date.now())
-      } catch (err) {
-        recurringError = true
-        console.error('Recurring alarm failed', err instanceof Error ? err.message : err)
+      const recurringBackoff = this.store.alarmBackoff('recurring')
+      if (recurringBackoff.nextAllowedAtMs <= Date.now()) {
+        ranRecurring = true
+        try {
+          this.store.runDueJobs(Date.now())
+        } catch (err) {
+          recurringError = true
+          console.error('Recurring alarm failed', err instanceof Error ? err.message : err)
+        }
       }
 
       try {
         this.store.reapExpiredManualDeliveries(Date.now())
-        const sender = this.emailSender()
-        if (sender.ready) {
-          const baseUrl = resolveResendBaseUrl(this.env)
-          const transport = resendTransport({ apiKey: sender.apiKey, baseUrl })
-          await runDueReminders(
-            this.store,
-            transport,
-            { fromEmail: sender.fromEmail, replyTo: sender.replyTo || undefined },
-            () => Date.now(),
-          )
-        }
       } catch (err) {
-        reminderError = true
-        console.error('Reminder alarm failed', err instanceof Error ? err.message : err)
+        console.error('Manual delivery reap failed', err instanceof Error ? err.message : err)
+      }
+
+      const reminderBackoff = this.store.alarmBackoff('reminders')
+      if (reminderBackoff.nextAllowedAtMs <= Date.now()) {
+        ranReminders = true
+        try {
+          const sender = this.emailSender()
+          if (sender.ready) {
+            const baseUrl = resolveResendBaseUrl(this.env)
+            const transport = resendTransport({ apiKey: sender.apiKey, baseUrl })
+            await runDueReminders(
+              this.store,
+              transport,
+              { fromEmail: sender.fromEmail, replyTo: sender.replyTo || undefined },
+              () => Date.now(),
+            )
+          }
+        } catch (err) {
+          reminderError = true
+          console.error('Reminder alarm failed', err instanceof Error ? err.message : err)
+        }
       }
 
       const updateSourceBackoff = (source: 'recurring' | 'reminders', failed: boolean) => {
@@ -251,8 +263,8 @@ export class WorkspaceObject extends DurableObject<Env> {
           this.store.setAlarmBackoff(source, { streak: 0, nextAllowedAtMs: 0 })
         }
       }
-      updateSourceBackoff('recurring', recurringError)
-      updateSourceBackoff('reminders', reminderError)
+      if (ranRecurring) updateSourceBackoff('recurring', recurringError)
+      if (ranReminders) updateSourceBackoff('reminders', reminderError)
     } finally {
       this.lastAlarmRunAt = Date.now()
       this.alarmRunCount++

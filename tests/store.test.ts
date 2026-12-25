@@ -2992,7 +2992,7 @@ test('expenses support mileage rateMills, category normalization, partial locks,
   assert.equal(store.receiptResultId(rollbackRid, 'draftInvoice'), null)
 })
 
-test('upgrades populated literal v5 schema cleanly to v6 and enforces Milestone 4 SQLite CHECK constraints', () => {
+test('upgrades populated literal v5 schema cleanly to latest and enforces Milestone 4 SQLite CHECK constraints', () => {
   const storage = memoryStorage()
   const { db } = storage
   db.exec('PRAGMA foreign_keys = ON')
@@ -3576,7 +3576,8 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
     assert(!serialized.includes(secret), `portal payload leaked ${secret}`)
   }
 
-  // P4-B1: Client A's portal token cannot respond to Client B's estimate ref!
+  // P4-B1 & Slice C S1: Client A's portal token cannot respond to Client B's estimate —
+  // tested with BOTH B's ref AND B's ref computed under Client A's portal token (catching a missing client filter)!
   const crossClientResp = await store.respondClientPortalEstimate(portalToken1, {
     ref: estBPortal.ref,
     revision: estBPortal.revision,
@@ -3584,6 +3585,19 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
     signerName: 'Intruder',
   })
   assert.equal(crossClientResp.status, 404)
+  const moveEstimate = storage.db.prepare('UPDATE wb_estimates SET client_id=? WHERE id=?')
+  moveEstimate.run(clientId, estBId)
+  const refUnderA = (await store.publicClientPortal(portalToken1))!.estimates.find(
+    (e) => e.number === estBNum,
+  )!.ref
+  moveEstimate.run(clientBId, estBId)
+  const crossClientUnderARef = await store.respondClientPortalEstimate(portalToken1, {
+    ref: refUnderA,
+    revision: estBPortal.revision,
+    action: 'accept',
+    signerName: 'Intruder',
+  })
+  assert.equal(crossClientUnderARef.status, 404)
   assert.equal(store.read().estimates.find((e) => e.id === estBId)?.status, 'sent')
 
   // Portal estimate respond: missing signerName -> 400, stale revision -> 409 with refreshed portal, valid -> 200.
@@ -3734,21 +3748,21 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
     ],
     [
       'sendHourLocal out of range (24)',
-      /sendHourLocal|<=23|23/i,
+      /sendHourLocal/i,
       (b) => {
         b.billing.reminders.sendHourLocal = 24
       },
     ],
     [
       'daysAfterDue 0',
-      /daysAfterDue|>=1|1/i,
+      /daysAfterDue/i,
       (b) => {
         b.billing.reminders.daysAfterDue = [0]
       },
     ],
     [
       'daysAfterDue 91',
-      /daysAfterDue|<=90|90/i,
+      /daysAfterDue/i,
       (b) => {
         b.billing.reminders.daysAfterDue = [91]
       },
@@ -3762,7 +3776,7 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
     ],
     [
       'consumed reminder step 0',
-      /step|>=1|1/i,
+      /consumedReminders/i,
       (b) => {
         const inv = b.invoices.find((i) => i.id === invInheritId)!
         inv.consumedReminders = [{ dueDate: '2026-06-10', step: 0, status: 'sent' }]
@@ -3770,7 +3784,7 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
     ],
     [
       'consumed reminder step 91',
-      /step|<=90|90/i,
+      /consumedReminders/i,
       (b) => {
         const inv = b.invoices.find((i) => i.id === invInheritId)!
         inv.consumedReminders = [{ dueDate: '2026-06-10', step: 91, status: 'sent' }]
@@ -3778,7 +3792,7 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
     ],
     [
       'consumed reminder bad status',
-      /status|sent|unknown/i,
+      /consumedReminders|Invalid option/i,
       (b) => {
         const inv = b.invoices.find((i) => i.id === invInheritId)!
         inv.consumedReminders = [{ dueDate: '2026-06-10', step: 7, status: 'pending' as 'sent' }]
@@ -3786,7 +3800,7 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
     ],
     [
       'consumed reminder bad date',
-      /dueDate|date/i,
+      /consumedReminders|dueDate/i,
       (b) => {
         const inv = b.invoices.find((i) => i.id === invInheritId)!
         inv.consumedReminders = [{ dueDate: 'not-a-date', step: 7, status: 'sent' }]
@@ -3820,6 +3834,11 @@ test('client portal lifecycle, strict redaction, caps, estimate respond, payment
 
   const restoredB7Storage = memoryStorage()
   const restoredB7 = new Store(restoredB7Storage)
+  // Slice C S2: Prove b7 genuinely carries non-default paymentLinkMode, paymentUrl, and remindersPaused=true before restore.
+  const b7Custom = b7.invoices.find((i) => i.id === invCustomId)!
+  assert.equal(b7Custom.remindersPaused, true)
+  assert.equal(b7Custom.paymentLinkMode, 'custom')
+  assert.equal(b7Custom.paymentUrl, 'https://pay.wise.com/inv-custom')
   restoredB7.restore(b7)
   assert.equal(restoredB7.read().billing.reminders.enabled, false)
   assert.equal(restoredB7.read().clients.find((c) => c.id === clientId)?.activePortalLink, false)
@@ -4094,19 +4113,21 @@ test('client portal caps invoices at 200 (soonest due first), estimates at 50, a
   const { store, run, clientId } = await setup()
   const { token } = await run({ op: 'clientPortalLink', id: clientId })
 
-  // 4 distinct ~300KB PNG data URLs totaling ~1.2MB (> MAX_PORTAL_LOGO_BYTES = 1_000_000).
+  // 4 distinct ~300KB synthetic PNG-prefixed data URLs totaling ~1.2MB (> MAX_PORTAL_LOGO_BYTES = 1_000_000).
   const bigLogos = ['A', 'B', 'C', 'D'].map((ch) => 'data:image/png;base64,' + ch.repeat(300_000))
 
-  // Create 205 invoices with strictly distinct due dates; first 4 (soonest due) get the 4 distinct 300KB logos.
+  // Slice C S3: Insert 205 invoices in shuffled due-date order ((i * 37) % 205 is a bijection over 0..204)
+  // so the soonest-due-first assertion genuinely exercises sorting rather than insertion order.
   for (let i = 0; i < 205; i++) {
-    const dueDate = new Date(Date.UTC(2026, 5, 1 + i)).toISOString().slice(0, 10)
+    const dueOffset = (i * 37) % 205
+    const dueDate = new Date(Date.UTC(2026, 5, 1 + dueOffset)).toISOString().slice(0, 10)
     const { id } = await run({
       op: 'draftInvoice',
       clientId,
       design: {
         issueDate: '2026-06-01',
         dueDate,
-        logoDataUrl: i < 4 ? bigLogos[i] : '',
+        logoDataUrl: dueOffset < 4 ? bigLogos[dueOffset] : '',
         lineItems: [
           { id: `l-${i}`, title: `Item ${i}`, description: '', quantity: 1, unit: '', rateCents: 100 },
         ],

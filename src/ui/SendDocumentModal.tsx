@@ -148,6 +148,7 @@ export function SendDocumentModal(props: SendDocumentProps) {
   }
 
   async function mintAndInsertLink() {
+    if (sendBusy) return
     if (
       activeLink &&
       !(await ask({

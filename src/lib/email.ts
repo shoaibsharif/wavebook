@@ -15,8 +15,15 @@ function wellFormed(value: string): string {
   return typeof fn === 'function' ? fn.call(value) : value
 }
 
-function sliceCodePoints(value: string, max: number): string {
-  return Array.from(wellFormed(value)).slice(0, max).join('')
+function sliceCodePoints(value: string, maxUnits: number): string {
+  const clean = wellFormed(value)
+  if (clean.length <= maxUnits) return clean
+  let cut = clean.slice(0, maxUnits)
+  if (cut.length > 0) {
+    const last = cut.charCodeAt(cut.length - 1)
+    if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1)
+  }
+  return cut
 }
 
 export function hasForbiddenHeaderChars(value: string): boolean {

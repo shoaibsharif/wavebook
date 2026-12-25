@@ -131,23 +131,19 @@ function PortalEstimateModal({
 }) {
   const [mode, setMode] = useState<'idle' | 'accept' | 'other'>('idle')
   const [reviewedRevision, setReviewedRevision] = useState(estimate.revision)
+  const [acknowledgedRevision, setAcknowledgedRevision] = useState(estimate.revision)
   const [otherAction, setOtherAction] = useState<'request_changes' | 'decline'>('request_changes')
   const [signerName, setSignerName] = useState('')
   const [note, setNote] = useState('')
   const [feedback, setFeedback] = useState('')
   const [busy, setBusy] = useState(false)
-  const seenRevisionRef = useRef(estimate.revision)
-  const submittingRef = useRef(false)
 
-  // P3-S7: Surface a clear alert if the estimate's revision advances while the modal is open.
-  useEffect(() => {
-    if (estimate.revision !== seenRevisionRef.current) {
-      seenRevisionRef.current = estimate.revision
-      if (!submittingRef.current && mode === 'idle' && estimate.status === 'sent') {
-        setFeedback('This estimate was updated. Please review the latest terms before responding.')
-      }
-    }
-  }, [estimate.revision, estimate.status, mode])
+  // P3-S7 / Slice B S2: Purely derive update alert when revision advances; remains pending until user returns to idle.
+  const updatedBanner =
+    !busy && mode === 'idle' && estimate.status === 'sent' && estimate.revision !== acknowledgedRevision
+      ? 'This estimate was updated. Please review the latest terms before responding.'
+      : ''
+  const alertMessage = feedback || updatedBanner
 
   const hydrated = useMemo(() => hydrateEstimate(estimate, logos, today), [estimate, logos, today])
   const expired = estimateDisplayStatus(estimate, today) === 'expired'
@@ -155,7 +151,6 @@ function PortalEstimateModal({
   async function submit(action: 'accept' | 'request_changes' | 'decline') {
     if (busy) return
     setBusy(true)
-    submittingRef.current = true
     setFeedback('')
     try {
       const res = await fetch(`/api/portal/${token}/respond`, {
@@ -177,7 +172,7 @@ function PortalEstimateModal({
       if (res.ok && data.client) {
         const nextPortal = data as PublicClientPortal
         const refreshedEst = nextPortal.estimates.find((e) => e.ref === estimate.ref)
-        if (refreshedEst) seenRevisionRef.current = refreshedEst.revision
+        if (refreshedEst) setAcknowledgedRevision(refreshedEst.revision)
         onPortalUpdated(nextPortal)
         setMode('idle')
         setFeedback('')
@@ -186,7 +181,7 @@ function PortalEstimateModal({
       if (res.status === 409 && data.portal) {
         const refreshedEst = data.portal.estimates.find((e) => e.ref === estimate.ref)
         if (refreshedEst) {
-          seenRevisionRef.current = refreshedEst.revision
+          setAcknowledgedRevision(refreshedEst.revision)
         } else {
           // P3-S1: Preserve error visibility if the estimate disappeared from the updated portal.
           onPortalNotice(data.error ?? 'This estimate is no longer available.')
@@ -198,7 +193,6 @@ function PortalEstimateModal({
     } catch {
       setFeedback('Could not submit your response. Check your connection and try again.')
     } finally {
-      submittingRef.current = false
       setBusy(false)
     }
   }
@@ -216,9 +210,9 @@ function PortalEstimateModal({
           </div>
         </div>
         <PortalEstimateStatusBanner estimate={estimate} today={today} />
-        {feedback && (
+        {alertMessage && (
           <p className="warning" role="alert">
-            {feedback}
+            {alertMessage}
           </p>
         )}
         {estimate.status === 'sent' && (
@@ -240,6 +234,7 @@ function PortalEstimateModal({
                     onClick={() => {
                       setFeedback('')
                       setReviewedRevision(estimate.revision)
+                      setAcknowledgedRevision(estimate.revision)
                       setMode('other')
                     }}
                   >
@@ -251,6 +246,7 @@ function PortalEstimateModal({
                     onClick={() => {
                       setFeedback('')
                       setReviewedRevision(estimate.revision)
+                      setAcknowledgedRevision(estimate.revision)
                       setMode('accept')
                     }}
                   >
@@ -491,6 +487,12 @@ export function ClientPortal({
     ? (portal.invoices.find((inv) => inv.number === selectedInvoiceNumber) ?? null)
     : null
 
+  // Slice B S1: Clear stale selection and surface a notice during render if an open estimate disappears on refresh or 409.
+  if (selectedEstimateRef && !selectedEstimate) {
+    setSelectedEstimateRef(null)
+    if (!portalNotice) setPortalNotice('This estimate is no longer available.')
+  }
+
   const businessLogo =
     portal.business.headerStyle === 'logo' && portal.business.logoIndex !== undefined
       ? (portal.logos[portal.business.logoIndex] ?? '')
@@ -653,7 +655,7 @@ export function ClientPortal({
                         className={est.status === 'sent' ? 'btn primary' : 'btn'}
                         aria-label={
                           est.status === 'sent'
-                            ? `Review and respond to estimate ${est.number}`
+                            ? `Review & respond to estimate ${est.number}`
                             : `View estimate ${est.number}`
                         }
                         onClick={() => {

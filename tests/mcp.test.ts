@@ -789,6 +789,20 @@ test('MCP strictly isolates payment URLs, portal links, email settings, and remi
     },
   })
   await run({ op: 'sendEstimate', id: estId })
+  await run({
+    op: 'logExpense',
+    expense: {
+      kind: 'amount',
+      date: '2026-06-11',
+      vendor: 'Cloud Host',
+      category: 'Software & Hosting',
+      description: 'Hosting',
+      amountCents: 1200,
+      clientId,
+      projectId: null,
+      billable: true,
+    },
+  })
 
   // Zero portal, email, payment link, or reminder tools exist in MCP v1 or v2.
   for (const consentVersion of [1, 2]) {
@@ -839,6 +853,11 @@ test('MCP strictly isolates payment URLs, portal links, email settings, and remi
     for (const [toolName, args] of readChecks) {
       const res = await callTool(store, toolName, args, { write: false, consentVersion })
       assert.equal(res.isError, false, `${toolName} v${consentVersion} failed`)
+      // Slice C N-5: Ensure list read checks are non-empty so field stripping is genuinely exercised.
+      if (toolName === 'list_clients') assert((res.data.clients as unknown[]).length > 0)
+      if (toolName === 'list_invoices') assert((res.data.invoices as unknown[]).length > 0)
+      if (toolName === 'list_estimates') assert((res.data.estimates as unknown[]).length > 0)
+      if (toolName === 'list_expenses') assert((res.data.expenses as unknown[]).length > 0)
       const body = JSON.stringify(res.data)
       for (const secret of leakedSecrets) {
         assert(!body.includes(secret), `${toolName} v${consentVersion} leaked ${secret}`)

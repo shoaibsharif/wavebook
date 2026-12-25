@@ -533,6 +533,61 @@ test('reminders enforce all off-switches with positive controls (P4-B2)', async 
     assert.equal(store.read().emailDeliveries.find((d) => d.documentId === invAmbig)?.status, 'unknown')
   }
 
+  // 3b) Slice C S4: Disabling reminders globally while retries are pending (both clean and ambiguous).
+  {
+    const { storage, store, run } = createWorkspace('America/New_York')
+    const { id: clientId } = await run({
+      op: 'addClient',
+      name: 'C3b',
+      email: 'ap@c3b.example',
+      rateCents: 10000,
+    })
+    await run({
+      op: 'updateBilling',
+      billing: {
+        emailFrom: 'billing@studio.example',
+        reminders: { enabled: true, daysAfterDue: [7], sendHourLocal: 9 },
+      },
+    })
+    const idA = await seedInvoice(store, run, clientId)
+    const idB = await seedInvoice(store, run, clientId)
+    let calls = 0
+    const claim1 = store.claimNextDueReminder(startMs, sender)!
+    const invClean = claim1.invoiceId
+    store.finalizeReminderAttempt(
+      claim1,
+      { kind: 'rate_limited', retryAfterMs: 60_000, error: '429' },
+      startMs,
+    )
+    const claim2 = store.claimNextDueReminder(startMs, sender)!
+    const invAmbig = claim2.invoiceId
+    assert.deepEqual(new Set([invClean, invAmbig]), new Set([idA, idB]))
+    store.finalizeReminderAttempt(claim2, { kind: 'ambiguous', error: '503' }, startMs)
+
+    await run({
+      op: 'updateBilling',
+      billing: { reminders: { enabled: false, daysAfterDue: [7], sendHourLocal: 9 } },
+    })
+    const disabledTransport: EmailTransport = {
+      async send() {
+        calls++
+        return { kind: 'sent', providerId: 're_never' }
+      },
+    }
+    const res = await runDueReminders(store, disabledTransport, sender, startMs + 300_000)
+    assert.equal(res.sent, 0)
+    assert.equal(calls, 0)
+    assert.equal(
+      storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invClean)?.status,
+      'cancelled',
+    )
+    assert.equal(
+      storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invAmbig)?.status,
+      'unknown',
+    )
+    assert.equal(store.read().emailDeliveries.find((d) => d.documentId === invAmbig)?.status, 'unknown')
+  }
+
   // 4) Issued invoice not marked sent -> 0 sends; markSent -> 1 send.
   {
     const { store, run } = createWorkspace('America/New_York')
@@ -893,6 +948,136 @@ test('reminders handle P1-S1/S2 drift, P1-S3/P4-B4 409/422/400 table, P2-B1 inva
     0,
   )
   await run({ op: 'updateBilling', billing: { emailFrom: 'accounts@verified.example' } })
+  // Slice C N-3: Saving email settings clears configError and the unconsumed invBadKey reminder sends on the next run!
+  assert.equal(store.emailHealth().configError, undefined)
+  mode = { kind: 'sent', providerId: 're_bad_key_recovered' }
+  const recoveredBadKey = await runDueReminders(store, transport, newSender, startMs)
+  assert.equal(recoveredBadKey.sent, 1)
+  assert.equal(
+    storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invBadKey)?.status,
+    'sent',
+  )
+
+  // Slice A V1: Expired crash lease (claim_id non-null, finalize never called) is treated as ambiguous on reclaim:
+  // preserves exact idempotencyKey + payload across midnight and marks unknown if payment URL changed!
+  {
+    const { storage: v1Storage, store: v1Store, run: v1Run } = createWorkspace('America/New_York')
+    const { id: v1Client } = await v1Run({
+      op: 'addClient',
+      name: 'Crash Co',
+      email: 'ap@crash.example',
+      rateCents: 10000,
+    })
+    await v1Run({
+      op: 'updateBilling',
+      billing: {
+        defaultPaymentUrl: 'https://pay.example.com/crash-v1',
+        emailFrom: 'billing@studio.example',
+        reminders: { enabled: true, daysAfterDue: [7], sendHourLocal: 9 },
+      },
+    })
+    const makeCrashInv = async (label: string) => {
+      const { id } = await v1Run({
+        op: 'draftInvoice',
+        clientId: v1Client,
+        design: {
+          issueDate: '2026-06-01',
+          dueDate: '2026-06-08',
+          lineItems: [
+            { id: `lv1-${seq}`, title: label, description: '', quantity: 1, unit: '', rateCents: 10000 },
+          ],
+        },
+      })
+      await v1Run({ op: 'issueInvoice', id })
+      await v1Run({ op: 'markSent', id })
+      return id
+    }
+    const invCrashSame = await makeCrashInv('Crash replay')
+    const crashClaim1 = v1Store.claimNextDueReminder(startMs, sender)!
+    assert.equal(crashClaim1.invoiceId, invCrashSame)
+    assert.equal(crashClaim1.hadAmbiguousAttempt, false)
+    // Crash before finalize! Reclaim after 15-min lease expiry (even +18h across midnight) MUST keep exact key + payload!
+    const crashReclaim = v1Store.claimNextDueReminder(startMs + 18 * 3_600_000, sender)!
+    assert.equal(crashReclaim.invoiceId, invCrashSame)
+    assert.equal(crashReclaim.hadAmbiguousAttempt, true)
+    assert.notEqual(crashReclaim.claimId, crashClaim1.claimId)
+    assert.equal(crashReclaim.idempotencyKey, crashClaim1.idempotencyKey)
+    assert.deepEqual(crashReclaim.payload, crashClaim1.payload)
+    v1Store.finalizeReminderAttempt(
+      crashReclaim,
+      { kind: 'sent', providerId: 're_crash_ok' },
+      startMs + 18 * 3_600_000,
+    )
+
+    // Crash before finalize + payment URL changes before lease expires -> MUST mark unknown (never rebuild & double-send)!
+    const invCrashDrift = await makeCrashInv('Crash drift')
+    const driftClaim = v1Store.claimNextDueReminder(startMs, sender)!
+    assert.equal(driftClaim.invoiceId, invCrashDrift)
+    await v1Run({ op: 'updateBilling', billing: { defaultPaymentUrl: 'https://pay.example.com/crash-v2' } })
+    assert.equal(v1Store.claimNextDueReminder(startMs + 16 * 60_000, sender), null)
+    assert.equal(
+      v1Storage.db.prepare(`SELECT status FROM wb_invoice_reminders WHERE invoice_id=?`).get(invCrashDrift)
+        ?.status,
+      'unknown',
+    )
+    assert.equal(
+      v1Store.read().emailDeliveries.find((d) => d.documentId === invCrashDrift)?.status,
+      'unknown',
+    )
+  }
+
+  // Slice A S1: Clearing a client's email while a non-ambiguous 429 retry is pending deletes the row instead of cancelling,
+  // so restoring the email still delivers the step!
+  {
+    const { storage: s1Storage, store: s1Store, run: s1Run } = createWorkspace('America/New_York')
+    const { id: s1Client } = await s1Run({
+      op: 'addClient',
+      name: 'Email Edit Co',
+      email: 'ap@edit.example',
+      rateCents: 10000,
+    })
+    await s1Run({
+      op: 'updateBilling',
+      billing: {
+        emailFrom: 'billing@studio.example',
+        reminders: { enabled: true, daysAfterDue: [7], sendHourLocal: 9 },
+      },
+    })
+    const { id: invS1 } = await s1Run({
+      op: 'draftInvoice',
+      clientId: s1Client,
+      design: {
+        issueDate: '2026-06-01',
+        dueDate: '2026-06-08',
+        lineItems: [
+          { id: 'ls1', title: 'Edit email', description: '', quantity: 1, unit: '', rateCents: 10000 },
+        ],
+      },
+    })
+    await s1Run({ op: 'issueInvoice', id: invS1 })
+    await s1Run({ op: 'markSent', id: invS1 })
+    const c1 = s1Store.claimNextDueReminder(startMs, sender)!
+    s1Store.finalizeReminderAttempt(c1, { kind: 'rate_limited', retryAfterMs: 60_000, error: '429' }, startMs)
+    await s1Run({ op: 'editClient', id: s1Client, email: '' })
+    assert.equal(s1Store.claimNextDueReminder(startMs + 60_000, sender), null)
+    assert.equal(
+      s1Storage.db.prepare(`SELECT COUNT(*) AS n FROM wb_invoice_reminders WHERE invoice_id=?`).get(invS1)?.n,
+      0,
+    )
+    await s1Run({ op: 'editClient', id: s1Client, email: 'fixed@edit.example' })
+    const resent = await runDueReminders(
+      s1Store,
+      {
+        async send(payload) {
+          assert.equal(payload.to, 'fixed@edit.example')
+          return { kind: 'sent', providerId: 're_fixed_email' }
+        },
+      },
+      sender,
+      startMs + 120_000,
+    )
+    assert.equal(resent.sent, 1)
+  }
 
   // P4-B5: Pending + unknown reminder rows both export in consumedReminders (pending as unknown),
   // survive restore, and produce 0 sends when reminders are re-enabled!

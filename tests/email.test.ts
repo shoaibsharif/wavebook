@@ -121,20 +121,25 @@ test('header sanitization, email validation, sender precedence, mailto encoding,
     '"Studio North: Design" <billing@studio.example>',
   )
 
-  // P2-S1: Code-point truncation never splits surrogate pairs and never throws URIError in buildMailtoHref.
-  const longEmojiSubject = 'a'.repeat(199) + '🚀' + 'tail'
+  // P2-S1 & Slice A N1: UTF-16 bounded surrogate-safe truncation never splits surrogate pairs, stays within UTF-16 max,
+  // and never throws URIError in buildMailtoHref.
+  const longEmojiSubject = 'a'.repeat(198) + '🚀' + 'tail'
   const truncatedSubject = sanitizeEmailHeaderText(longEmojiSubject, 200)
-  assert.equal(Array.from(truncatedSubject).length, 200)
+  assert.equal(truncatedSubject.length, 200)
   assert(truncatedSubject.endsWith('🚀'))
-  const truncatedName = sanitizeDisplayName('a'.repeat(79) + '🚀' + 'tail')
-  assert.equal(Array.from(truncatedName).length, 80)
+  const boundaryEmojiSubject = sanitizeEmailHeaderText('a'.repeat(199) + '🚀' + 'tail', 200)
+  assert.equal(boundaryEmojiSubject, 'a'.repeat(199))
+  const allEmojiSubject = sanitizeEmailHeaderText('🚀'.repeat(250), 200)
+  assert.equal(allEmojiSubject.length, 200)
+  const truncatedName = sanitizeDisplayName('a'.repeat(78) + '🚀' + 'tail')
+  assert.equal(truncatedName.length, 80)
   assert(truncatedName.endsWith('🚀'))
   const emojiReminder = buildOverdueReminderEmail({
     invoice: {
       number: 'INV-0001',
       client: 'Acme',
       currency: 'USD',
-      details: 'a'.repeat(1999) + '🚀' + 'extra',
+      details: 'a'.repeat(1998) + '🚀' + 'extra',
       business: 'Studio',
       design: { dueDate: '2026-06-01' } as never,
     },
@@ -145,7 +150,7 @@ test('header sanitization, email validation, sender precedence, mailto encoding,
   assert(emojiReminder.text.includes('🚀'))
   assert(!emojiReminder.text.includes('extra'))
   assert.doesNotThrow(() =>
-    buildMailtoHref({ to: 'ap@acme.example', subject: truncatedSubject, body: emojiReminder.text }),
+    buildMailtoHref({ to: 'ap@acme.example', subject: boundaryEmojiSubject, body: emojiReminder.text }),
   )
 
   // P2-S1 / Nits: Invalid ISO date falls back to raw string, $0 unpaid invoice never says "paid in full",
@@ -731,14 +736,35 @@ test('sendManualEmail enforces B6 crash/replay protocol, stores hash only, sets 
   assert.equal('replayed' in replayAtCap.body && replayAtCap.body.replayed, true)
   assert.equal(sentCalls.length, callsBeforeCap)
 
-  // Next local day resets daily cap cleanly.
-  const nextDayMs = startMs + 86_400_000
-  t.mock.timers.setTime(nextDayMs)
+  // Slice C N-4: Local-midnight daily cap reset in America/New_York (EDT = UTC-4):
+  // 2026-06-16T03:59:59Z = 2026-06-15 23:59:59 EDT (still capped 429); 04:00:00Z = 2026-06-16 00:00:00 EDT (allowed 200)!
+  const beforeMidnightMs = Date.parse('2026-06-16T03:59:59Z')
+  t.mock.timers.setTime(beforeMidnightMs)
+  const stillCapped = await sendManualEmail({
+    store,
+    transport,
+    sender,
+    nowMs: beforeMidnightMs,
+    maxPerDay: 4,
+    rawBody: {
+      requestId: 'req-before-midnight',
+      documentKind: 'invoice',
+      documentId: invId,
+      to: 'ap@acme.example',
+      subject: 'Still capped',
+      text: 'One second before local midnight',
+    },
+  })
+  assert.equal(stillCapped.status, 429)
+  assert.equal(sentCalls.length, callsBeforeCap)
+
+  const atMidnightMs = Date.parse('2026-06-16T04:00:00Z')
+  t.mock.timers.setTime(atMidnightMs)
   const nextDayOk = await sendManualEmail({
     store,
     transport,
     sender,
-    nowMs: nextDayMs,
+    nowMs: atMidnightMs,
     maxPerDay: 4,
     rawBody: {
       requestId: 'req-next-day',
@@ -746,7 +772,7 @@ test('sendManualEmail enforces B6 crash/replay protocol, stores hash only, sets 
       documentId: invId,
       to: 'ap@acme.example',
       subject: 'Next day send',
-      text: 'Allowed after midnight',
+      text: 'Allowed right at local midnight',
     },
   })
   assert.equal(nextDayOk.status, 200)
@@ -866,9 +892,11 @@ test('sendManualEmail preserves ambiguous history (P1-B1), guards estimate numbe
   const sentEst = store.read().estimates.find((e) => e.id === estDraftId)!
   assert.equal(sentEst.status, 'sent')
   assert.notEqual(sentEst.number, 'EST-COLLIDE')
+  assert.equal(sentEst.design.customNumber, '')
   assert(sentEst.number?.startsWith('EST-'))
 
-  // P1-S5: Abandoned pending manual send shows status='unknown' in store.read() at >=23h and is persisted by reapExpiredManualDeliveries().
+  // P1-S5, Slice A S2 & Slice C S5: Abandoned pending manual send is NOT reaped early (<23h),
+  // NOT reaped while an in-flight retry lease is still active, and IS persisted as unknown once both expire!
   const abandonedBody = {
     requestId: 'req-abandoned',
     documentKind: 'invoice' as const,
@@ -884,6 +912,13 @@ test('sendManualEmail preserves ambiguous history (P1-B1), guards estimate numbe
     502,
   )
   const after23h = startMs + 6000 + 23 * 3_600_000 + 1
+  // Slice C S5: Too early (<23h) -> reaps 0 and stays pending.
+  assert.equal(store.reapExpiredManualDeliveries(after23h - 2), 0)
+  assert.equal(
+    storage.db.prepare(`SELECT status FROM wb_email_deliveries WHERE request_id=?`).get('req-abandoned')
+      ?.status,
+    'pending',
+  )
   t.mock.timers.setTime(after23h)
   const readDelivery = store.read().emailDeliveries.find((d) => d.subject === 'Abandoned')
   assert.equal(readDelivery?.status, 'unknown')
@@ -899,4 +934,47 @@ test('sendManualEmail preserves ambiguous history (P1-B1), guards estimate numbe
       ?.status,
     'unknown',
   )
+
+  // Slice A S2: Active in-flight retry lease claimed at T+22h59m55s is NOT reaped at T+23h00m05s so finalize succeeds!
+  const leaseBaseMs = startMs + 10_000
+  const inFlightClaim1 = store.claimManualEmail({
+    requestId: 'req-inflight-edge',
+    documentKind: 'invoice',
+    documentId: invId,
+    recipient: 'ap@acme.example',
+    subject: 'Edge retry',
+    payloadSha256: 'hash-edge',
+    nowMs: leaseBaseMs,
+  })
+  assert.equal(inFlightClaim1.state, 'claimed')
+  store.finalizeManualEmail({
+    deliveryId: inFlightClaim1.deliveryId,
+    claimId: inFlightClaim1.claimId,
+    documentKind: 'invoice',
+    documentId: invId,
+    outcome: { kind: 'ambiguous', error: 'timeout' },
+    nowMs: leaseBaseMs + 1_000,
+  })
+  const retryClaimAtEdge = store.claimManualEmail({
+    requestId: 'req-inflight-edge',
+    documentKind: 'invoice',
+    documentId: invId,
+    recipient: 'ap@acme.example',
+    subject: 'Edge retry',
+    payloadSha256: 'hash-edge',
+    nowMs: leaseBaseMs + 23 * 3_600_000 - 5_000,
+  })
+  assert.equal(retryClaimAtEdge.state, 'claimed')
+  // Reaper fires 10s later (past 23h, but within the 60s active lease) -> MUST NOT reap!
+  assert.equal(store.reapExpiredManualDeliveries(leaseBaseMs + 23 * 3_600_000 + 5_000), 0)
+  const edgeFin = store.finalizeManualEmail({
+    deliveryId: retryClaimAtEdge.deliveryId,
+    claimId: retryClaimAtEdge.claimId,
+    documentKind: 'invoice',
+    documentId: invId,
+    outcome: { kind: 'sent', providerId: 're_edge_ok' },
+    nowMs: leaseBaseMs + 23 * 3_600_000 + 6_000,
+  })
+  assert.equal(edgeFin.applied, true)
+  assert.equal(edgeFin.delivery?.status, 'sent')
 })

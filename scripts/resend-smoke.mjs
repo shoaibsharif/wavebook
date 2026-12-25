@@ -114,11 +114,9 @@ export async function verifyResendFixture({ origin, api, login, mockResend }) {
     502,
   )
   assert.match(badSend.error, /API key is invalid/)
-  assert.equal(
-    (await api('workspace')).invoices.find((i) => i.id === manualInvId)?.sentAt,
-    undefined,
-    '401 send failure must not set sentAt',
-  )
+  const manualInvAfter401 = (await api('workspace')).invoices.find((i) => i.id === manualInvId)
+  assert(manualInvAfter401, 'expected manualInvId in workspace')
+  assert.equal(manualInvAfter401.sentAt, undefined, '401 send failure must not set sentAt')
 
   // 2. Playwright browser verification: Settings unlocked + 401 banner + save clears banner + 320/360/390px + direct Send email!
   mockResend.setNextResponse(200, { id: 're_mock_manual_1' })

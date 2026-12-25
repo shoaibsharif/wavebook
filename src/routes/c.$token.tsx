@@ -61,6 +61,7 @@ function ClientPortalRoute() {
   const { token } = Route.useParams()
   const [override, setOverride] = useState<{ token: string; value: PublicClientPortal | null } | null>(null)
   const seqRef = useRef(0)
+  const appliedRef = useRef(0)
   const portal = override && override.token === token ? override.value : loaded
 
   useEffect(() => {
@@ -70,14 +71,16 @@ function ClientPortalRoute() {
       const seq = ++seqRef.current
       try {
         const response = await fetch(`/api/portal/${token}`, { credentials: 'omit' })
-        if (cancelled || seq !== seqRef.current) return
+        if (cancelled || seq < appliedRef.current) return
         if (response.status === 404) {
+          appliedRef.current = seq
           setOverride({ token, value: null })
           return
         }
         if (!response.ok) return
         const fresh = (await response.json()) as PublicClientPortal
-        if (!cancelled && seq === seqRef.current) {
+        if (!cancelled && seq >= appliedRef.current) {
+          appliedRef.current = seq
           setOverride({ token, value: fresh })
         }
       } catch {
@@ -99,7 +102,7 @@ function ClientPortalRoute() {
       token={token}
       portal={portal}
       onPortalUpdated={(value) => {
-        seqRef.current++
+        appliedRef.current = ++seqRef.current
         setOverride({ token, value })
       }}
     />

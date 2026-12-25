@@ -1388,11 +1388,9 @@ try {
   // Clicking mailto: must NEVER auto-mark sent; verify server state still has no sentAt before clicking Mark as sent!
   await expect(dialog.getByText('Did you send it?')).toBeVisible()
   const wsBeforeMarkSent = await (await page.request.get(origin + '/api/workspace')).json()
-  assert.equal(
-    wsBeforeMarkSent.invoices.find((i) => i.number === 'TIME-0043')?.sentAt,
-    undefined,
-    'clicking mailto: must not auto-mark TIME-0043 sent',
-  )
+  const timeInvBeforeSent = wsBeforeMarkSent.invoices.find((i) => i.number === 'TIME-0043')
+  assert(timeInvBeforeSent, 'expected TIME-0043 in workspace')
+  assert.equal(timeInvBeforeSent.sentAt, undefined, 'clicking mailto: must not auto-mark TIME-0043 sent')
   await dialog.getByRole('button', { name: 'Mark as sent', exact: true }).click()
   await expect(dialog.getByText('Marked as sent.')).toBeVisible()
   // Create /i/ link inside Send modal and verify it inserts into the message body & mailto href.
@@ -1500,7 +1498,7 @@ try {
   await portalPage
     .locator('.portal-row')
     .filter({ hasText: 'EST-0002' })
-    .getByRole('button', { name: 'Review and respond to estimate EST-0002' })
+    .getByRole('button', { name: 'Review & respond to estimate EST-0002' })
     .click()
   await assertModalFits(portalPage, 'Portal estimate review')
   await portalPage.getByRole('dialog').getByRole('button', { name: 'Accept estimate', exact: true }).click()
@@ -1513,7 +1511,8 @@ try {
   await button('Save changes').click()
   await expect(button('Edit estimate')).toBeVisible()
 
-  // P5-S2: Simulate tab refocus while Accept form is open; background portal refetch must NOT silently swap reviewedRevision!
+  // P5-S2 / Slice B S3: Simulate tab refocus while Accept form is open and wait for the refreshed $487.13 to render;
+  // background portal refetch must NOT silently swap reviewedRevision!
   const refocusFetch = portalPage.waitForResponse(
     (res) => res.url().includes('/api/portal/' + portalToken) && res.request().method() === 'GET',
   )
@@ -1522,6 +1521,7 @@ try {
     window.dispatchEvent(new Event('focus'))
   })
   await refocusFetch
+  await expect(portalPage.getByRole('dialog')).toContainText('$487.13')
 
   await portalPage
     .getByRole('dialog')

@@ -948,14 +948,17 @@ export class Store {
 
   reapExpiredManualDeliveries(nowMs = Date.now()): number {
     const cutoffIso = new Date(nowMs - REMINDER_IDEMPOTENCY_WINDOW_MS).toISOString()
+    const leaseCutoffIso = new Date(nowMs - MANUAL_SEND_LEASE_MS).toISOString()
     return this.storage.transactionSync(() => {
       this.q(
         `UPDATE wb_email_deliveries
          SET status='unknown', claim_id=NULL, claimed_at=NULL,
              error_message='Delivery could not be confirmed within the 23-hour retry window.'
          WHERE kind='manual_send' AND status='pending'
-           AND first_attempt_at IS NOT NULL AND first_attempt_at <= ?`,
+           AND first_attempt_at IS NOT NULL AND first_attempt_at <= ?
+           AND (claim_id IS NULL OR claimed_at IS NULL OR claimed_at <= ?)`,
         cutoffIso,
+        leaseCutoffIso,
       )
       const count = Number(this.one<{ n: number }>('SELECT changes() AS n')?.n ?? 0)
       if (count > 0) this.setMeta('revision', this.meta('revision') + 1)
@@ -1841,6 +1844,7 @@ export class Store {
                 number = this.estimateNumber(design.customNumber)
               } catch {
                 // Never roll back a confirmed sent delivery if a custom number collided in flight (P1-S4).
+                design.customNumber = ''
                 number = this.estimateNumber('')
               }
               this.q(
@@ -1980,6 +1984,7 @@ export class Store {
         invoiceId: string
         dueDate: string
         reminderStep: number
+        claimId: string | null
         attemptCount: number
         hadAmbiguousAttempt: number
         recipient: string
@@ -1992,7 +1997,7 @@ export class Store {
       // Pass 1: Reclaim due pending reminders (retries honor next_attempt_at at any local hour).
       const pendingRows = this.q<PendingReminderRow>(
         `SELECT id, invoice_id AS invoiceId, due_date AS dueDate, reminder_step AS reminderStep,
-         attempt_count AS attemptCount, had_ambiguous_attempt AS hadAmbiguousAttempt,
+         claim_id AS claimId, attempt_count AS attemptCount, had_ambiguous_attempt AS hadAmbiguousAttempt,
          recipient, expected_balance_cents AS expectedBalanceCents,
          idempotency_key AS idempotencyKey, payload_json AS payloadJson,
          first_attempt_at AS firstAttemptAt
@@ -2003,7 +2008,8 @@ export class Store {
       )
 
       for (const row of pendingRows) {
-        const hadAmbiguous = !!row.hadAmbiguousAttempt
+        // V1: An expired crash lease (non-null claim_id) must be treated as ambiguous so we never delete/rebuild an in-flight send.
+        const hadAmbiguous = !!row.hadAmbiguousAttempt || row.claimId !== null
         const invRow = this.one<InvoiceRow>(invoiceQuery + ' WHERE i.id=?', row.invoiceId)
         const inv = invRow ? toInvoice(invRow, [], [], this.payments(invRow.id)) : null
         const client = inv?.clientId ? (this.clients(inv.clientId)[0] ?? null) : null
@@ -2012,6 +2018,13 @@ export class Store {
         const currentDueDate = inv?.design.dueDate ?? ''
 
         // Re-check eligibility first: paid, paused, deleted, invalid recipient, or reminders disabled.
+        const invalidRecipientOnly =
+          !!inv &&
+          inv.status === 'issued' &&
+          currentBalance > 0 &&
+          !inv.remindersPaused &&
+          billing.reminders.enabled &&
+          !isValidBareEmail(currentRecipient)
         if (
           !inv ||
           inv.status !== 'issued' ||
@@ -2039,6 +2052,9 @@ export class Store {
               msg,
               nowIso,
             )
+          } else if (invalidRecipientOnly) {
+            // Slice A S1: Clearing/editing a client email on a non-ambiguous retry deletes the pending row so fixing the email can still send.
+            this.q('DELETE FROM wb_invoice_reminders WHERE id=? AND status=?', row.id, 'pending')
           } else {
             this.q(
               `UPDATE wb_invoice_reminders

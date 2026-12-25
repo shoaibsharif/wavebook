@@ -39,11 +39,6 @@ async function startMockResendServer() {
     const chunks = []
     req.on('data', (chunk) => chunks.push(chunk))
     req.on('end', () => {
-      if (req.method !== 'POST' || req.url !== '/emails') {
-        res.writeHead(404, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ name: 'not_found', message: 'Not found' }))
-        return
-      }
       const raw = Buffer.concat(chunks).toString('utf8')
       let body = {}
       try {
@@ -58,6 +53,11 @@ async function startMockResendServer() {
         idempotencyKey: req.headers['idempotency-key'] || '',
         body,
       })
+      if (req.method !== 'POST' || req.url !== '/emails') {
+        res.writeHead(404, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ name: 'not_found', message: 'Not found' }))
+        return
+      }
       const response = queue.length > 0 ? queue.shift() : { status: nextStatus, payload: nextPayload }
       res.writeHead(response.status, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(response.payload))
