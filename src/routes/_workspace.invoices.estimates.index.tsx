@@ -1,5 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { isIsoDay } from '../lib/date-ranges'
+import { BillingSwitch } from '../ui/BillingSwitch'
 import { EstimatesPage, type EstimateFilterStatus, type EstimateSearch } from '../ui/EstimatesPage'
 
 const statuses: Record<EstimateFilterStatus, string> = {
@@ -39,6 +40,7 @@ function Page() {
     <EstimatesPage
       statuses={statuses}
       search={search}
+      switcher={<BillingSwitch clientId={search.clientId} />}
       change={(patch) =>
         void navigate({
           search: (prev) => ({ ...prev, ...patch }),

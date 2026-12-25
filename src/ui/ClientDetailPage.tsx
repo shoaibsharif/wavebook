@@ -174,6 +174,14 @@ export function ClientDetailPage({ clientId }: { clientId: string }) {
     () => state.invoices.filter((i) => i.clientId === clientId).reverse(),
     [state.invoices, clientId],
   )
+  const estimateCount = useMemo(
+    () => state.estimates.filter((e) => e.clientId === clientId).length,
+    [state.estimates, clientId],
+  )
+  const recurringCount = useMemo(
+    () => state.recurringSchedules.filter((s) => s.clientId === clientId).length,
+    [state.recurringSchedules, clientId],
+  )
   const summary = useMemo(() => (client ? summarizeClient(client, state) : null), [client, state])
   const budgets = useMemo(() => projectBudgetMap(state), [state])
 
@@ -341,11 +349,19 @@ export function ClientDetailPage({ clientId }: { clientId: string }) {
       <section className="panel">
         <div className="row between wrap time-heading">
           <h2>Invoices</h2>
-          {clientInvoices.length > 0 && (
-            <Link className="text-link" to="/invoices" search={{ clientId: client.id }}>
-              View all invoices
+          <div className="row wrap actions">
+            <Link className="text-link" to="/invoices/estimates" search={{ clientId: client.id }}>
+              Estimates{estimateCount > 0 ? ` (${estimateCount})` : ''}
             </Link>
-          )}
+            <Link className="text-link" to="/invoices/recurring" search={{ clientId: client.id }}>
+              Recurring{recurringCount > 0 ? ` (${recurringCount})` : ''}
+            </Link>
+            {clientInvoices.length > 0 && (
+              <Link className="text-link" to="/invoices" search={{ clientId: client.id }}>
+                View all invoices
+              </Link>
+            )}
+          </div>
         </div>
         {!clientInvoices.length ? (
           <p className="time-empty small">No invoices for this client yet.</p>

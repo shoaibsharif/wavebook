@@ -1,5 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { isIsoDay } from '../lib/date-ranges'
+import { BillingSwitch } from '../ui/BillingSwitch'
 import { InvoicesPage, type InvoiceSearch } from '../ui/InvoicesPage'
 
 const statuses = {
@@ -40,6 +41,7 @@ function Page() {
     <InvoicesPage
       statuses={statuses}
       search={search}
+      switcher={<BillingSwitch clientId={search.clientId} />}
       change={(patch) =>
         void navigate({
           search: (prev) => ({ ...prev, ...patch }),

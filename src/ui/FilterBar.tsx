@@ -133,7 +133,11 @@ function RangeFilter({ today, weekStart, range, onRange }: RangeProps) {
   )
 }
 
-type FilterBarProps = RangeProps & {
+type FilterBarProps = {
+  today: string
+  weekStart: number
+  range?: DateRange
+  onRange?: (range: DateRange) => void
   query: string
   placeholder: string
   onQuery: (query: string) => void
@@ -144,6 +148,10 @@ type FilterBarProps = RangeProps & {
 }
 
 export function FilterBar({
+  today,
+  weekStart,
+  range,
+  onRange,
   query,
   placeholder,
   onQuery,
@@ -151,9 +159,8 @@ export function FilterBar({
   activeFilters = 0,
   onClear,
   actions,
-  ...dates
 }: FilterBarProps) {
-  const count = activeFilters + Number(!!query) + Number(!!(dates.range.start || dates.range.end))
+  const count = activeFilters + Number(!!query) + Number(!!(range?.start || range?.end))
   return (
     <div className="filter-bar">
       <div className="row wrap filter-controls">
@@ -172,7 +179,9 @@ export function FilterBar({
             </Button>
           )}
         </div>
-        <RangeFilter {...dates} />
+        {range && onRange && (
+          <RangeFilter today={today} weekStart={weekStart} range={range} onRange={onRange} />
+        )}
         {filters}
         {actions}
       </div>
