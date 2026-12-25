@@ -850,7 +850,8 @@ const methodOptions: Record<PaymentMethod | '', string> = {
 }
 
 function parsePaymentAmountError(raw: string, invoice: Invoice) {
-  const cleaned = raw.trim().replaceAll(',', '')
+  const trimmed = raw.trim()
+  const cleaned = /^\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?$/.test(trimmed) ? trimmed.replaceAll(',', '') : trimmed
   if (!cleaned || !/^(?:\d+|\d*\.\d{1,2})$/.test(cleaned)) {
     return { cents: NaN, message: 'Enter a valid amount with up to two decimal places.' }
   }

@@ -235,6 +235,7 @@ export async function tools(request: Request, store: Store, write: boolean) {
       const latestPaymentNote = [...invoice.payments].reverse().find((p) => p.note.trim().length > 0)?.note
       return result({
         ...invoice,
+        balanceDueCents: invoice.status === 'issued' ? invoice.balanceDueCents : 0,
         ...(latestPaymentNote ? { paymentNote: latestPaymentNote } : {}),
         displayStatus: invoiceDisplayStatus(invoice, today),
         design: withoutLogo(design),
