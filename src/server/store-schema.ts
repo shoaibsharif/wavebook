@@ -34,7 +34,7 @@ export function sanitizeMultiline(value: string) {
 
 const unique = (xs: string[]) => new Set(xs).size === xs.length
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,100}$/, 'must be a valid id')
-const requestIdSchema = z.string().regex(/^[A-Za-z0-9_.:-]{1,200}$/, 'must be a valid request id')
+export const requestIdSchema = z.string().regex(/^[A-Za-z0-9_.:-]{1,200}$/, 'must be a valid request id')
 const date = z.iso.date()
 const recurringDate = date.refine(
   (d) => d >= '2000-01-01' && d <= '2100-12-31',

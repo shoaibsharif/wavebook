@@ -11,22 +11,24 @@ import {
   estimateDisplayStatus,
   invoiceDisplayStatus,
   invoicePaymentSummary,
+  isLineTaxable,
   resolveInvoiceDesign,
 } from '../lib/invoice'
-import type {
-  BillingProfile,
-  Command,
-  Estimate,
-  Expense,
-  ExpensePricingInput,
-  Invoice,
-  InvoiceDesign,
-  TimeEntry,
+import {
+  MCP_CONSENT_VERSION,
+  type BillingProfile,
+  type Command,
+  type Estimate,
+  type Expense,
+  type ExpensePricingInput,
+  type Invoice,
+  type InvoiceDesign,
+  type TimeEntry,
 } from '../lib/types'
 import { InputError, type Store } from './store'
 import { designSchema } from './store-schema'
 
-export const MCP_CONSENT_VERSION = 2
+export { MCP_CONSENT_VERSION } from '../lib/types'
 
 const id = z.string().min(1)
 const includeArchived = z.boolean().optional()
@@ -99,6 +101,16 @@ const customization = designSchema
 const reportKindSchema = z.enum(
   REPORT_CATALOG.map((r) => r.id) as [BusinessReportKind, ...BusinessReportKind[]],
 )
+const invoiceStatusFilterSchema = z.enum([
+  'all',
+  'draft',
+  'issued',
+  'sent',
+  'partial',
+  'overdue',
+  'outstanding',
+  'paid',
+])
 
 function invoiceFields(changes: z.infer<typeof customization>, defaults: InvoiceDesign) {
   const { business, details, currency, showHours, lineItems, discount, tax, ...fields } = changes
@@ -131,6 +143,14 @@ function timeStatus(entry: TimeEntry) {
 
 function inRange(date: string, from?: string, to?: string) {
   return (!from || date >= from) && (!to || date <= to)
+}
+
+function serializeExpense(expense: Expense, invoiceStatusMap: Map<string, { status: Invoice['status'] }>) {
+  return {
+    ...expense,
+    status: expenseStatus(expense),
+    displayStatus: expenseDisplayStatus(expense, invoiceStatusMap),
+  }
 }
 
 function draftSummary(invoice: Invoice, today: string, includeExpenses: boolean) {
@@ -201,12 +221,22 @@ function resolveEstimateDesign(estimate: Estimate) {
 const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] })
 const failure = (error: string) => ({ ...result({ error }), isError: true })
 
-export async function tools(
-  request: Request,
-  store: Store,
-  write: boolean,
-  consentVersion = MCP_CONSENT_VERSION,
-) {
+type WriteCommand = Extract<
+  Command,
+  {
+    op:
+      | 'logTime'
+      | 'updateTime'
+      | 'draftInvoice'
+      | 'editDraft'
+      | 'logExpense'
+      | 'updateExpense'
+      | 'removeExpense'
+      | 'draftEstimate'
+  }
+>
+
+export async function tools(request: Request, store: Store, write: boolean, consentVersion = 1) {
   const server = new McpServer({ name: 'wavebook', version: '2.0.0' })
   const today = store.currentDate()
   const v2 = consentVersion >= MCP_CONSENT_VERSION
@@ -280,9 +310,7 @@ export async function tools(
       description: 'List invoice summaries by client and display status.',
       inputSchema: {
         clientId: id.optional(),
-        status: z
-          .enum(['all', 'draft', 'issued', 'sent', 'partial', 'overdue', 'outstanding', 'paid'])
-          .optional(),
+        status: invoiceStatusFilterSchema.optional(),
       },
     },
     ({ clientId, status = 'all' }) =>
@@ -309,13 +337,22 @@ export async function tools(
       const design = resolveInvoiceDesign(invoice)
       const latestPaymentNote = [...invoice.payments].reverse().find((p) => p.note.trim().length > 0)?.note
       const { expenseIds, ...rest } = invoice
+      const sanitizedDesign = v2
+        ? withoutLogo(design)
+        : withoutLogo({
+            ...design,
+            lineItems: design.lineItems.map((item) => {
+              const { kind: _kind, expenseId: _expenseId, ...clean } = item
+              return isLineTaxable(item) ? clean : { ...clean, taxable: false }
+            }),
+          })
       return result({
         ...rest,
         ...(v2 ? { expenseIds } : {}),
         balanceDueCents: invoice.status === 'issued' ? invoice.balanceDueCents : 0,
         ...(latestPaymentNote ? { paymentNote: latestPaymentNote } : {}),
         displayStatus: invoiceDisplayStatus(invoice, today),
-        design: withoutLogo(design),
+        design: sanitizedDesign,
         totals: computeInvoiceTotals(design.lineItems, design.discount, design.tax),
       })
     },
@@ -323,7 +360,12 @@ export async function tools(
   server.registerTool(
     'get_billing_profile',
     { description: 'Get saved billing defaults and logo availability.', inputSchema: {} },
-    () => result(withoutLogo(store.read().billing)),
+    () => {
+      const profile = withoutLogo(store.read().billing)
+      if (v2) return result(profile)
+      const { defaultMileageUnit: _u, defaultMileageRateMills: _r, ...v1Profile } = profile
+      return result(v1Profile)
+    },
   )
 
   if (v2) {
@@ -353,6 +395,7 @@ export async function tools(
       ({ from, to, month, clientId, category, status = 'all', currency, q, limit = 100, offset = 0 }) => {
         const state = store.read()
         const lookup = expenseLookup(state)
+        const invoiceStatusMap = new Map(state.invoices.map((i) => [i.id, { status: i.status }]))
         const catKey = category ? normalizeCategory(category).toLowerCase() : ''
         const query = q?.trim().toLowerCase() ?? ''
         const matched = state.expenses.filter((e) => {
@@ -401,7 +444,7 @@ export async function tools(
           if (st === 'unbilled') bucket.unbilledCents += e.amountCents
           if (st === 'billed') bucket.billedCents += e.amountCents
         }
-        const page = matched.slice(offset, offset + limit)
+        const page = matched.slice(offset, offset + limit).map((e) => serializeExpense(e, invoiceStatusMap))
         const truncated = offset + page.length < matched.length
         return result({
           expenses: page,
@@ -421,11 +464,7 @@ export async function tools(
         const expense = state.expenses.find((e) => e.id === id)
         if (!expense) return failure('Expense not found.')
         const invoiceStatusMap = new Map(state.invoices.map((i) => [i.id, { status: i.status }]))
-        return result({
-          ...expense,
-          status: expenseStatus(expense),
-          displayStatus: expenseDisplayStatus(expense, invoiceStatusMap),
-        })
+        return result(serializeExpense(expense, invoiceStatusMap))
       },
     )
 
@@ -475,9 +514,11 @@ export async function tools(
         if (!estimate) return failure('Estimate not found.')
         const design = resolveEstimateDesign(estimate)
         return result({
-          ...estimate,
-          displayStatus: estimateDisplayStatus(estimate, today),
-          validUntil: design.dueDate,
+          ...estimateSummary(estimate, today),
+          showHours: estimate.showHours,
+          business: estimate.business,
+          details: estimate.details,
+          ...(estimate.responseNote ? { responseNote: estimate.responseNote } : {}),
           design: withoutLogo(design),
           totals: computeInvoiceTotals(design.lineItems, design.discount, design.tax),
         })
@@ -501,7 +542,7 @@ export async function tools(
             .string()
             .regex(/^[A-Z]{3}$/)
             .optional(),
-          status: z.string().max(40).optional(),
+          status: invoiceStatusFilterSchema.optional(),
           billingStatus: z.enum(['all', 'unbilled', 'billed', 'non-billable']).optional(),
           category: z.string().max(100).optional(),
           compare: z.enum(['prior']).optional(),
@@ -557,47 +598,57 @@ export async function tools(
     )
   }
 
-  async function save(
-    command: Extract<
-      Command,
-      {
-        op:
-          | 'logTime'
-          | 'updateTime'
-          | 'draftInvoice'
-          | 'editDraft'
-          | 'logExpense'
-          | 'updateExpense'
-          | 'removeExpense'
-          | 'draftEstimate'
-      }
-    >,
+  function formatSaved(op: WriteCommand['op'], resultId: string) {
+    const state = store.read()
+    if (op === 'logTime' || op === 'updateTime') {
+      const entry = state.entries.find((e) => e.id === resultId)
+      if (!entry) return failure('Time entry not found.')
+      const { invoiceId: _invoiceId, ...saved } = entry
+      return result(saved)
+    }
+    if (op === 'logExpense' || op === 'updateExpense') {
+      const expense = state.expenses.find((e) => e.id === resultId)
+      if (!expense) return failure('Expense not found.')
+      const invoiceStatusMap = new Map(state.invoices.map((i) => [i.id, { status: i.status }]))
+      return result(serializeExpense(expense, invoiceStatusMap))
+    }
+    if (op === 'removeExpense') {
+      return result({ id: resultId, removed: true })
+    }
+    if (op === 'draftEstimate') {
+      const estimate = state.estimates.find((e) => e.id === resultId)
+      if (!estimate) return failure('Estimate not found.')
+      return result(estimateSummary(estimate, today))
+    }
+    const invoice = state.invoices.find((i) => i.id === resultId)
+    if (!invoice) return failure('Invoice not found.')
+    return result(draftSummary(invoice, today, v2))
+  }
+
+  /**
+   * Idempotent MCP write wrapper (P3-B1 / S4):
+   * Checks `wb_receipts` against a deterministic fingerprint of the validated raw MCP tool name + arguments
+   * BEFORE resolving mutable defaults (`today`, billing settings, `existing` rows, or `entryIds` filters).
+   */
+  async function executeWrite(
+    toolName: string,
+    op: WriteCommand['op'],
+    suppliedRequestId: string | undefined,
+    rawArgs: Record<string, unknown>,
+    buildCommand: (resolvedRequestId: string) => WriteCommand | { error: string },
   ) {
     try {
-      const { id } = await store.run(command)
-      const state = store.read()
-      if (command.op === 'logTime' || command.op === 'updateTime') {
-        const entry = state.entries.find((e) => e.id === id)
-        if (!entry) return failure('Time entry not found.')
-        const { invoiceId: _invoiceId, ...saved } = entry
-        return result(saved)
+      const resolvedRequestId = suppliedRequestId ?? crypto.randomUUID()
+      let fingerprintOverride: string | undefined
+      if (suppliedRequestId !== undefined) {
+        const checked = await store.checkReceipt(suppliedRequestId, { mcpTool: toolName, args: rawArgs })
+        if (checked.resultId !== null) return formatSaved(op, checked.resultId)
+        fingerprintOverride = checked.fingerprint
       }
-      if (command.op === 'logExpense' || command.op === 'updateExpense') {
-        const expense = state.expenses.find((e) => e.id === id)
-        if (!expense) return failure('Expense not found.')
-        return result(expense)
-      }
-      if (command.op === 'removeExpense') {
-        return result({ id, removed: true })
-      }
-      if (command.op === 'draftEstimate') {
-        const estimate = state.estimates.find((e) => e.id === id)
-        if (!estimate) return failure('Estimate not found.')
-        return result(estimateSummary(estimate, today))
-      }
-      const invoice = state.invoices.find((i) => i.id === id)
-      if (!invoice) return failure('Invoice not found.')
-      return result(draftSummary(invoice, today, v2))
+      const built = buildCommand(resolvedRequestId)
+      if ('error' in built) return failure(built.error)
+      const { id: resultId } = await store.run(built, { fingerprintOverride })
+      return formatSaved(op, resultId)
     } catch (error) {
       return failure(error instanceof InputError ? error.message : 'Could not save changes.')
     }
@@ -610,18 +661,20 @@ export async function tools(
         description: 'Log time. Defaults to today, blank minutes, and billable only if a client is supplied.',
         inputSchema: z.strictObject(time),
       },
-      ({
-        requestId = crypto.randomUUID(),
-        date = today,
-        minutes = null,
-        clientId = null,
-        billable = clientId !== null,
-        ...rest
-      }) =>
-        save({
-          op: 'logTime',
-          requestId,
-          entry: { ...rest, date, clientId, billable, minutes: minutes === '' ? null : minutes },
+      ({ requestId: rid, ...rawArgs }) =>
+        executeWrite('log_time', 'logTime', rid, rawArgs, (resolvedRequestId) => {
+          const {
+            date = today,
+            minutes = null,
+            clientId = null,
+            billable = clientId !== null,
+            ...rest
+          } = rawArgs
+          return {
+            op: 'logTime',
+            requestId: resolvedRequestId,
+            entry: { ...rest, date, clientId, billable, minutes: minutes === '' ? null : minutes },
+          }
         }),
     )
     server.registerTool(
@@ -631,15 +684,19 @@ export async function tools(
           'Patch an unclaimed time entry at its current revision. Set minutes to null or an empty string to clear hours.',
         inputSchema: z.strictObject({ ...time, ...edit }),
       },
-      ({ id, expectedRevision, requestId = crypto.randomUUID(), minutes, ...entry }) =>
-        save({
-          op: 'updateTime',
-          id,
-          expectedRevision,
-          requestId,
-          entry: minutes === undefined ? entry : { ...entry, minutes: minutes === '' ? null : minutes },
+      ({ requestId: rid, ...rawArgs }) =>
+        executeWrite('update_time', 'updateTime', rid, rawArgs, (resolvedRequestId) => {
+          const { id, expectedRevision, minutes, ...entry } = rawArgs
+          return {
+            op: 'updateTime',
+            id,
+            expectedRevision,
+            requestId: resolvedRequestId,
+            entry: minutes === undefined ? entry : { ...entry, minutes: minutes === '' ? null : minutes },
+          }
         }),
     )
+
     const draftInvoiceBase = {
       clientId: id.nullable(),
       entryIds: z.array(id).min(1).optional(),
@@ -654,66 +711,69 @@ export async function tools(
       ...draftInvoiceBase,
       expenseIds: z.array(id).min(1).optional(),
     })
-    const handleDraftInvoice = ({
-      clientId,
-      entryIds,
-      expenseIds,
-      from,
-      to,
-      projectIds,
-      format,
-      explicitRateCents,
-      requestId = crypto.randomUUID(),
-      ...fields
-    }: z.infer<typeof draftInvoiceSchema>) => {
-      if (expenseIds && !v2) {
-        return failure('Reconnect this client in Settings to grant access to expenses.')
-      }
-      const filters = Boolean(from || to || projectIds)
-      if (fields.lineItems && (entryIds || filters || expenseIds || format || explicitRateCents))
-        return failure('Choose custom line items or unbilled work, not both.')
-      if (entryIds && filters) return failure('Choose entryIds or time filters, not both.')
-      const { entries, billing, clients } = store.read()
-      if (!fields.lineItems && !clientId) return failure('A client is required to invoice unbilled work.')
+    const handleDraftInvoice = ({ requestId: rid, ...rawArgs }: z.infer<typeof draftInvoiceSchema>) =>
+      executeWrite('draft_invoice', 'draftInvoice', rid, rawArgs, (resolvedRequestId) => {
+        const {
+          clientId,
+          entryIds: suppliedEntryIds,
+          expenseIds,
+          from,
+          to,
+          projectIds,
+          format,
+          explicitRateCents,
+          ...fields
+        } = rawArgs
+        if (expenseIds && !v2) {
+          return { error: 'Reconnect this client in Settings to grant access to expenses.' }
+        }
+        const filters = Boolean(from || to || projectIds)
+        if (fields.lineItems && (suppliedEntryIds || filters || expenseIds || format || explicitRateCents))
+          return { error: 'Choose custom line items or unbilled work, not both.' }
+        if (suppliedEntryIds && filters) return { error: 'Choose entryIds or time filters, not both.' }
+        if (expenseIds && !suppliedEntryIds && !filters && (format || explicitRateCents)) {
+          return { error: 'format and explicitRateCents apply only when invoicing time entries.' }
+        }
+        const { entries, billing, clients } = store.read()
+        if (!fields.lineItems && !clientId) return { error: 'A client is required to invoice unbilled work.' }
 
-      // S20 truth table:
-      // - lineItems: custom standalone draft (no time/expense claims)
-      // - expenseIds only (no entryIds, no time filters): expenses-only draft (never auto-claims time)
-      // - entryIds or time filters (with or without expenseIds): selected time (+ optional expenses)
-      // - none of lineItems/expenseIds/entryIds/time filters: claim all matching unbilled client time
-      const needsTimeLookup = !fields.lineItems && !entryIds && (!expenseIds || filters)
-      if (needsTimeLookup) {
-        // On a retry the original entries are already claimed. Replay that selection through Store.run.
-        const priorId = store.receiptResultId(requestId, 'draftInvoice')
-        entryIds = entries
-          .filter(
-            (e) =>
-              e.clientId === clientId &&
-              e.invoiceId === priorId &&
-              e.billable &&
-              e.minutes &&
-              inRange(e.date, from, to) &&
-              (!projectIds || (e.projectId && projectIds.includes(e.projectId))),
-          )
-          .map((e) => e.id)
-        if (!entryIds.length) return failure('No matching unbilled time with positive minutes.')
-      }
-      const client = clients.find((c) => c.id === clientId) ?? null
-      const defaults = buildInitialDesign({ client, billing, today: fields.issueDate || today })
-      const changes = invoiceFields(fields, defaults)
-      changes.business ??= formatSenderBlock(billing)
-      if (fields.issueDate) changes.design.dueDate ??= defaults.dueDate
-      return save({
-        op: 'draftInvoice',
-        requestId,
-        clientId,
-        entryIds,
-        expenseIds,
-        format,
-        explicitRateCents,
-        ...changes,
+        // S20 truth table:
+        // - lineItems: custom standalone draft (no time/expense claims)
+        // - expenseIds only (no entryIds, no time filters): expenses-only draft (never auto-claims time)
+        // - entryIds or time filters (with or without expenseIds): selected time (+ optional expenses)
+        // - none of lineItems/expenseIds/entryIds/time filters: claim all matching unbilled client time
+        let entryIds = suppliedEntryIds
+        const needsTimeLookup = !fields.lineItems && !entryIds && (!expenseIds || filters)
+        if (needsTimeLookup) {
+          entryIds = entries
+            .filter(
+              (e) =>
+                e.clientId === clientId &&
+                e.invoiceId === null &&
+                e.billable &&
+                e.minutes &&
+                inRange(e.date, from, to) &&
+                (!projectIds || (e.projectId && projectIds.includes(e.projectId))),
+            )
+            .map((e) => e.id)
+          if (!entryIds.length) return { error: 'No matching unbilled time with positive minutes.' }
+        }
+        const client = clients.find((c) => c.id === clientId) ?? null
+        const defaults = buildInitialDesign({ client, billing, today: fields.issueDate || today })
+        const changes = invoiceFields(fields, defaults)
+        changes.business ??= formatSenderBlock(billing)
+        if (fields.issueDate) changes.design.dueDate ??= defaults.dueDate
+        return {
+          op: 'draftInvoice',
+          requestId: resolvedRequestId,
+          clientId,
+          entryIds,
+          expenseIds,
+          format,
+          explicitRateCents,
+          ...changes,
+        }
       })
-    }
     if (v2) {
       server.registerTool(
         'draft_invoice',
@@ -741,28 +801,24 @@ export async function tools(
       ...editDraftBase,
       expenseIds: z.array(id).optional(),
     })
-    const handleEditDraft = ({
-      id,
-      expectedRevision,
-      requestId = crypto.randomUUID(),
-      expenseIds,
-      ...fields
-    }: z.infer<typeof editDraftSchema>) => {
-      if (expenseIds !== undefined && !v2) {
-        return failure('Reconnect this client in Settings to grant access to expenses.')
-      }
-      const invoice = store.read().invoices.find((i) => i.id === id)
-      if (!invoice) return failure('Invoice not found.')
-      if (invoice.status !== 'draft') return failure('Only draft invoices can be edited.')
-      return save({
-        op: 'editDraft',
-        id,
-        expectedRevision,
-        requestId,
-        ...(expenseIds !== undefined ? { expenseIds } : {}),
-        ...invoiceFields(fields, invoice.design),
+    const handleEditDraft = ({ requestId: rid, ...rawArgs }: z.infer<typeof editDraftSchema>) =>
+      executeWrite('update_invoice_draft', 'editDraft', rid, rawArgs, (resolvedRequestId) => {
+        const { id, expectedRevision, expenseIds, ...fields } = rawArgs
+        if (expenseIds !== undefined && !v2) {
+          return { error: 'Reconnect this client in Settings to grant access to expenses.' }
+        }
+        const invoice = store.read().invoices.find((i) => i.id === id)
+        if (!invoice) return { error: 'Invoice not found.' }
+        if (invoice.status !== 'draft') return { error: 'Only draft invoices can be edited.' }
+        return {
+          op: 'editDraft',
+          id,
+          expectedRevision,
+          requestId: resolvedRequestId,
+          ...(expenseIds !== undefined ? { expenseIds } : {}),
+          ...invoiceFields(fields, invoice.design),
+        }
       })
-    }
     if (v2) {
       server.registerTool(
         'update_invoice_draft',
@@ -810,47 +866,48 @@ export async function tools(
             requestId,
           }),
         },
-        ({
-          requestId = crypto.randomUUID(),
-          date = today,
-          vendor,
-          category,
-          description,
-          amountCents,
-          taxCents,
-          mileage,
-          currency,
-          clientId = null,
-          projectId = null,
-          billable = clientId !== null,
-          receiptRef,
-        }) => {
-          if (mileage !== undefined && amountCents !== undefined)
-            return failure('Provide either amountCents or mileage, not both.')
-          if (mileage !== undefined && taxCents !== undefined && taxCents !== 0)
-            return failure('Mileage expenses cannot include tax.')
-          if (mileage === undefined && amountCents === undefined)
-            return failure('Provide either amountCents or mileage.')
-          const pricing: ExpensePricingInput = mileage
-            ? { kind: 'mileage', mileage }
-            : { kind: 'amount', amountCents: amountCents!, taxCents: taxCents ?? 0 }
-          return save({
-            op: 'logExpense',
-            requestId,
-            expense: {
-              date,
+        ({ requestId: rid, ...rawArgs }) =>
+          executeWrite('log_expense', 'logExpense', rid, rawArgs, (resolvedRequestId) => {
+            const {
+              date = today,
               vendor,
               category,
               description,
+              amountCents,
+              taxCents,
+              mileage,
               currency,
-              clientId,
-              projectId,
-              billable,
+              clientId = null,
+              projectId = null,
+              billable = clientId !== null,
               receiptRef,
-              ...pricing,
-            },
-          })
-        },
+            } = rawArgs
+            if (mileage !== undefined && amountCents !== undefined)
+              return { error: 'Provide either amountCents or mileage, not both.' }
+            if (mileage !== undefined && taxCents !== undefined && taxCents !== 0)
+              return { error: 'Mileage expenses cannot include tax.' }
+            if (mileage === undefined && amountCents === undefined)
+              return { error: 'Provide either amountCents or mileage.' }
+            const pricing: ExpensePricingInput = mileage
+              ? { kind: 'mileage', mileage }
+              : { kind: 'amount', amountCents: amountCents!, taxCents: taxCents ?? 0 }
+            return {
+              op: 'logExpense',
+              requestId: resolvedRequestId,
+              expense: {
+                date,
+                vendor,
+                category,
+                description,
+                currency,
+                clientId,
+                projectId,
+                billable,
+                receiptRef,
+                ...pricing,
+              },
+            }
+          }),
       )
 
       server.registerTool(
@@ -877,43 +934,46 @@ export async function tools(
             receiptRef: z.string().max(500).optional(),
           }),
         },
-        ({
-          id,
-          expectedRevision,
-          requestId = crypto.randomUUID(),
-          amountCents,
-          taxCents,
-          mileage,
-          ...rest
-        }) => {
-          const existing: Expense | undefined = store.read().expenses.find((e) => e.id === id)
-          if (!existing) return failure('Expense not found.')
-          let pricing: ExpensePricingInput | undefined
-          if (mileage !== undefined && mileage !== null) {
-            if (amountCents !== undefined) return failure('Provide either amountCents or mileage, not both.')
-            if (taxCents !== undefined && taxCents !== 0)
-              return failure('Mileage expenses cannot include tax.')
-            pricing = { kind: 'mileage', mileage }
-          } else if (mileage === null) {
-            if (amountCents === undefined) return failure('Provide amountCents when clearing mileage.')
-            pricing = { kind: 'amount', amountCents, taxCents: taxCents ?? 0 }
-          } else if (amountCents !== undefined || taxCents !== undefined) {
-            if (existing.mileage !== null)
-              return failure('Set mileage to null and provide amountCents to convert a mileage expense.')
-            pricing = {
-              kind: 'amount',
-              amountCents: amountCents ?? existing.amountCents,
-              taxCents: taxCents ?? existing.taxCents,
+        ({ requestId: rid, ...rawArgs }) =>
+          executeWrite('update_expense', 'updateExpense', rid, rawArgs, (resolvedRequestId) => {
+            const { id, expectedRevision, amountCents, taxCents, mileage, ...rest } = rawArgs
+            const existing: Expense | undefined = store.read().expenses.find((e) => e.id === id)
+            if (!existing) return { error: 'Expense not found.' }
+            let pricing: ExpensePricingInput | undefined
+            if (mileage !== undefined && mileage !== null) {
+              if (amountCents !== undefined)
+                return { error: 'Provide either amountCents or mileage, not both.' }
+              if (taxCents !== undefined && taxCents !== 0)
+                return { error: 'Mileage expenses cannot include tax.' }
+              pricing = { kind: 'mileage', mileage }
+            } else if (mileage === null) {
+              if (existing.mileage !== null) {
+                if (amountCents === undefined) return { error: 'Provide amountCents when clearing mileage.' }
+                pricing = { kind: 'amount', amountCents, taxCents: taxCents ?? existing.taxCents }
+              } else if (amountCents !== undefined || taxCents !== undefined) {
+                pricing = {
+                  kind: 'amount',
+                  amountCents: amountCents ?? existing.amountCents,
+                  taxCents: taxCents ?? existing.taxCents,
+                }
+              }
+            } else if (amountCents !== undefined || taxCents !== undefined) {
+              if (existing.mileage !== null)
+                return { error: 'Set mileage to null and provide amountCents to convert a mileage expense.' }
+              pricing = {
+                kind: 'amount',
+                amountCents: amountCents ?? existing.amountCents,
+                taxCents: taxCents ?? existing.taxCents,
+              }
             }
-          }
-          return save({
-            op: 'updateExpense',
-            id,
-            expectedRevision,
-            requestId,
-            expense: { ...rest, ...(pricing ? { pricing } : {}) },
-          })
-        },
+            return {
+              op: 'updateExpense',
+              id,
+              expectedRevision,
+              requestId: resolvedRequestId,
+              expense: { ...rest, ...(pricing ? { pricing } : {}) },
+            }
+          }),
       )
 
       server.registerTool(
@@ -922,8 +982,13 @@ export async function tools(
           description: 'Delete an unclaimed expense at its current revision.',
           inputSchema: z.strictObject(edit),
         },
-        ({ id, expectedRevision, requestId = crypto.randomUUID() }) =>
-          save({ op: 'removeExpense', id, expectedRevision, requestId }),
+        ({ requestId: rid, ...rawArgs }) =>
+          executeWrite('remove_expense', 'removeExpense', rid, rawArgs, (resolvedRequestId) => ({
+            op: 'removeExpense',
+            id: rawArgs.id,
+            expectedRevision: rawArgs.expectedRevision,
+            requestId: resolvedRequestId,
+          })),
       )
 
       server.registerTool(
@@ -939,23 +1004,28 @@ export async function tools(
             requestId,
           }),
         },
-        ({ clientId, validUntil, dueDate, requestId = crypto.randomUUID(), ...fields }) => {
-          if (validUntil && dueDate && validUntil !== dueDate)
-            return failure('Provide validUntil without a conflicting dueDate.')
-          const resolvedDueDate = validUntil ?? dueDate
-          const { billing, clients } = store.read()
-          const client = clients.find((c) => c.id === clientId) ?? null
-          const defaults = buildInitialEstimateDesign({ client, billing, today: fields.issueDate || today })
-          const changes = invoiceFields({ ...fields, dueDate: resolvedDueDate }, defaults)
-          changes.business ??= formatSenderBlock(billing)
-          if (fields.issueDate) changes.design.dueDate ??= defaults.dueDate
-          return save({
-            op: 'draftEstimate',
-            requestId,
-            clientId,
-            ...changes,
-          })
-        },
+        ({ requestId: rid, ...rawArgs }) =>
+          executeWrite('draft_estimate', 'draftEstimate', rid, rawArgs, (resolvedRequestId) => {
+            const { clientId, validUntil, dueDate, ...fields } = rawArgs
+            if (validUntil && dueDate && validUntil !== dueDate)
+              return { error: 'Provide validUntil without a conflicting dueDate.' }
+            const resolvedDueDate = validUntil ?? dueDate
+            const { billing, clients } = store.read()
+            const client = clients.find((c) => c.id === clientId) ?? null
+            const defaults = buildInitialEstimateDesign({ client, billing, today: fields.issueDate || today })
+            const changes = invoiceFields(
+              { ...fields, ...(resolvedDueDate !== undefined ? { dueDate: resolvedDueDate } : {}) },
+              defaults,
+            )
+            changes.business ??= formatSenderBlock(billing)
+            if (fields.issueDate) changes.design.dueDate ??= defaults.dueDate
+            return {
+              op: 'draftEstimate',
+              requestId: resolvedRequestId,
+              clientId,
+              ...changes,
+            }
+          }),
       )
     }
   }

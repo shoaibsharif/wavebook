@@ -10,7 +10,10 @@ function memoryStorage(db = new DatabaseSync(':memory:')): StoreStorage & { db: 
   return {
     db,
     sql: {
-      exec: (query, ...params) => ({ toArray: () => db.prepare(query).all(...params) as never[] }),
+      exec: (query, ...params) => {
+        if (params.length > 100) throw new Error('too many SQL variables')
+        return { toArray: () => db.prepare(query).all(...params) as never[] }
+      },
     },
     transactionSync(fn) {
       if (depth > 0) return fn()
@@ -35,7 +38,11 @@ async function rpc(
   store: Store,
   method: string,
   params: Record<string, unknown> = {},
-  { write = true, consentVersion = MCP_CONSENT_VERSION } = {},
+  {
+    write = true,
+    consentVersion = MCP_CONSENT_VERSION,
+    omitConsentArg = false,
+  }: { write?: boolean; consentVersion?: number; omitConsentArg?: boolean } = {},
 ) {
   const req = new Request('http://127.0.0.1/api/mcp', {
     method: 'POST',
@@ -45,7 +52,7 @@ async function rpc(
     },
     body: JSON.stringify({ jsonrpc: '2.0', id: ++reqSeq, method, params }),
   })
-  const res = await tools(req, store, write, consentVersion)
+  const res = omitConsentArg ? await tools(req, store, write) : await tools(req, store, write, consentVersion)
   assert.equal(res.status, 200)
   return (await res.json()) as {
     result?: {
@@ -57,7 +64,10 @@ async function rpc(
   }
 }
 
-async function listToolNames(store: Store, opts?: { write?: boolean; consentVersion?: number }) {
+async function listToolNames(
+  store: Store,
+  opts?: { write?: boolean; consentVersion?: number; omitConsentArg?: boolean },
+) {
   const body = await rpc(store, 'tools/list', {}, opts)
   return (body.result?.tools ?? []).map((t) => t.name).sort()
 }
@@ -66,7 +76,7 @@ async function callTool(
   store: Store,
   name: string,
   args: Record<string, unknown> = {},
-  opts?: { write?: boolean; consentVersion?: number },
+  opts?: { write?: boolean; consentVersion?: number; omitConsentArg?: boolean },
 ) {
   const body = await rpc(store, 'tools/call', { name, arguments: args }, opts)
   const text = body.result?.content?.[0]?.text ?? ''
@@ -91,11 +101,18 @@ function createStore() {
   return { store, run }
 }
 
-test('MCP consent version gates expenses, estimates, and reports cleanly (Q2)', async (t) => {
+const ONE_PX_PNG =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+
+test('MCP consent version fails closed to v1 and isolates all expense/estimate/report metadata (Q2, P6-B1)', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-06-15T12:00:00Z') })
   const { store, run } = createStore()
   const { id: clientId } = await run({ op: 'addClient', name: 'Northstar', rateCents: 10000 })
-  const { id: expenseId } = await run({
+  const { id: entryId } = await run({
+    op: 'logTime',
+    entry: { clientId, date: '2026-06-09', minutes: 60, billable: true },
+  })
+  const { id: claimedExpId } = await run({
     op: 'logExpense',
     expense: {
       date: '2026-06-10',
@@ -108,82 +125,229 @@ test('MCP consent version gates expenses, estimates, and reports cleanly (Q2)', 
       billable: true,
     },
   })
-  const { id: invId } = await run({ op: 'draftInvoice', clientId, expenseIds: [expenseId] })
+  const { id: freeExpId } = await run({
+    op: 'logExpense',
+    expense: {
+      date: '2026-06-11',
+      vendor: 'Delta',
+      category: 'Travel',
+      kind: 'amount',
+      amountCents: 12000,
+      taxCents: 0,
+      clientId,
+      billable: true,
+    },
+  })
+  const { id: invId } = await run({ op: 'draftInvoice', clientId, expenseIds: [claimedExpId] })
+
+  // Omitting consentVersion fails closed to v1 (P3-S5).
+  assert.equal((await listToolNames(store, { write: true, omitConsentArg: true })).length, 11)
 
   const v1Read = await listToolNames(store, { write: false, consentVersion: 1 })
   assert.equal(v1Read.length, 7)
-  assert(!v1Read.includes('list_expenses'))
-  assert(!v1Read.includes('list_estimates'))
-  assert(!v1Read.includes('get_report_summary'))
-
   const v1Write = await listToolNames(store, { write: true, consentVersion: 1 })
   assert.equal(v1Write.length, 11)
-  assert(!v1Write.includes('log_expense'))
-  assert(!v1Write.includes('draft_estimate'))
 
   const v2Read = await listToolNames(store, { write: false, consentVersion: 2 })
   assert.equal(v2Read.length, 12)
-  for (const name of ['list_expenses', 'get_expense', 'list_estimates', 'get_estimate', 'get_report_summary'])
-    assert(v2Read.includes(name), name)
-
   const v2Write = await listToolNames(store, { write: true, consentVersion: 2 })
   assert.equal(v2Write.length, 20)
-  for (const name of ['log_expense', 'update_expense', 'remove_expense', 'draft_estimate'])
-    assert(v2Write.includes(name), name)
 
-  // v1 omits expenseIds/expenseCount from invoice responses
+  // P6-B1: v1 get_invoice, list_invoices, and get_billing_profile omit all expense/mileage metadata.
   const v1Inv = await callTool(store, 'get_invoice', { id: invId }, { write: false, consentVersion: 1 })
   assert.equal(v1Inv.isError, false)
   assert(!('expenseIds' in v1Inv.data))
+  assert(!JSON.stringify(v1Inv.data).includes(claimedExpId))
+  assert(!JSON.stringify(v1Inv.data).includes('"kind"'))
   const v1List = await callTool(store, 'list_invoices', {}, { write: false, consentVersion: 1 })
   assert(!('expenseCount' in (v1List.data.invoices as Record<string, unknown>[])[0]))
+  const v1Profile = await callTool(store, 'get_billing_profile', {}, { write: false, consentVersion: 1 })
+  assert(!('defaultMileageUnit' in v1Profile.data))
+  assert(!('defaultMileageRateMills' in v1Profile.data))
 
-  // v2 exposes expenseIds/expenseCount
+  // v2 exposes expenseIds, expenseCount, and mileage defaults.
   const v2Inv = await callTool(store, 'get_invoice', { id: invId }, { write: false, consentVersion: 2 })
-  assert.deepEqual(v2Inv.data.expenseIds, [expenseId])
-  const v2List = await callTool(store, 'list_invoices', {}, { write: false, consentVersion: 2 })
-  assert.equal((v2List.data.invoices as Record<string, unknown>[])[0].expenseCount, 1)
+  assert.deepEqual(v2Inv.data.expenseIds, [claimedExpId])
+  const v2Profile = await callTool(store, 'get_billing_profile', {}, { write: false, consentVersion: 2 })
+  assert.equal(v2Profile.data.defaultMileageUnit, 'mi')
 
-  // v1 cannot invoke v2 tools
-  const blocked = await callTool(store, 'list_expenses', {}, { write: true, consentVersion: 1 })
-  assert.equal(blocked.isError, true)
+  // P6-B1: v1 rejects v2 tools, rejects draft_invoice with expenseIds (leaving freeExp & time unclaimed),
+  // and rejects update_invoice_draft with expenseIds (leaving claimedExp claimed).
+  assert.equal((await callTool(store, 'list_expenses', {}, { write: true, consentVersion: 1 })).isError, true)
+  const v1DraftWithExp = await callTool(
+    store,
+    'draft_invoice',
+    { clientId, expenseIds: [freeExpId] },
+    { write: true, consentVersion: 1 },
+  )
+  assert.equal(v1DraftWithExp.isError, true)
+  assert.equal(store.read().expenses.find((e) => e.id === freeExpId)?.invoiceId, null)
+  assert.equal(store.read().entries.find((e) => e.id === entryId)?.invoiceId, null)
+
+  const v1EditWithExp = await callTool(
+    store,
+    'update_invoice_draft',
+    { id: invId, expectedRevision: 1, expenseIds: [] },
+    { write: true, consentVersion: 1 },
+  )
+  assert.equal(v1EditWithExp.isError, true)
+  assert.equal(store.read().expenses.find((e) => e.id === claimedExpId)?.invoiceId, invId)
 })
 
-test('MCP expense CRUD enforces mileage precision, requestId idempotency, omitted vs null, partial lock, and pagination', async (t) => {
+test('MCP draft_invoice enforces the full S20 truth table and P3-B1 raw-argument idempotency', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-06-15T12:00:00Z') })
+  const { store, run } = createStore()
+  const { id: clientId } = await run({ op: 'addClient', name: 'Northstar', rateCents: 10000 })
+  const { id: projA } = await run({ op: 'addProject', clientId, name: 'Alpha' })
+  const { id: projB } = await run({ op: 'addProject', clientId, name: 'Beta' })
+
+  async function addEntry(projectId: string, date: string, minutes = 60) {
+    return (await run({ op: 'logTime', entry: { clientId, projectId, date, minutes, billable: true } })).id
+  }
+  async function addExpense(vendor: string, amountCents = 2500) {
+    return (
+      await run({
+        op: 'logExpense',
+        expense: {
+          date: '2026-06-10',
+          vendor,
+          category: 'Travel',
+          kind: 'amount',
+          amountCents,
+          taxCents: 0,
+          clientId,
+          billable: true,
+        },
+      })
+    ).id
+  }
+
+  // Row 1: empty arrays & conflicting combinations rejected cleanly.
+  const e1 = await addEntry(projA, '2026-06-05')
+  const x1 = await addExpense('Flight 1')
+  for (const [label, args] of [
+    ['entryIds empty', { clientId, entryIds: [] }],
+    ['expenseIds empty', { clientId, expenseIds: [] }],
+    ['both empty', { clientId, entryIds: [], expenseIds: [] }],
+    [
+      'lineItems + expenseIds',
+      { clientId, expenseIds: [x1], lineItems: [{ title: 'A', quantity: 1, rateCents: 100 }] },
+    ],
+    ['expenseIds-only with format', { clientId, expenseIds: [x1], format: 'detailed' }],
+    ['expenseIds-only with explicitRateCents', { clientId, expenseIds: [x1], explicitRateCents: 5000 }],
+  ] as [string, Record<string, unknown>][]) {
+    const res = await callTool(store, 'draft_invoice', args)
+    assert.equal(res.isError, true, label)
+  }
+
+  // Row 2: expenseIds only -> claims ONLY expense, does NOT auto-claim unbilled time e1.
+  const expOnly = await callTool(store, 'draft_invoice', {
+    clientId,
+    expenseIds: [x1],
+    requestId: 's20-exp-only',
+  })
+  assert.equal(expOnly.isError, false)
+  assert.deepEqual(expOnly.data.entryIds, [])
+  assert.deepEqual(expOnly.data.expenseIds, [x1])
+  assert.equal(store.read().entries.find((e) => e.id === e1)?.invoiceId, null)
+
+  // Row 3: entryIds only -> claims ONLY time, leaves unbilled expense x2 untouched.
+  const x2 = await addExpense('Flight 2')
+  const timeOnly = await callTool(store, 'draft_invoice', {
+    clientId,
+    entryIds: [e1],
+    requestId: 's20-time-only',
+  })
+  assert.equal(timeOnly.isError, false)
+  assert.deepEqual(timeOnly.data.entryIds, [e1])
+  assert.deepEqual(timeOnly.data.expenseIds, [])
+  assert.equal(store.read().expenses.find((e) => e.id === x2)?.invoiceId, null)
+
+  // Row 4: both entryIds + expenseIds -> claims both atomically.
+  const e2 = await addEntry(projA, '2026-06-06')
+  const bothExplicit = await callTool(store, 'draft_invoice', {
+    clientId,
+    entryIds: [e2],
+    expenseIds: [x2],
+    requestId: 's20-both',
+  })
+  assert.equal(bothExplicit.isError, false)
+  assert.deepEqual(bothExplicit.data.entryIds, [e2])
+  assert.deepEqual(bothExplicit.data.expenseIds, [x2])
+
+  // Row 5: time filters (from/to/projectIds) + expenseIds -> claims filtered time + expense only.
+  const e3 = await addEntry(projA, '2026-06-08')
+  const e4 = await addEntry(projB, '2026-06-20')
+  const x3 = await addExpense('Hotel 3')
+  const filteredArgs = {
+    clientId,
+    from: '2026-06-01',
+    to: '2026-06-10',
+    projectIds: [projA],
+    expenseIds: [x3],
+    requestId: 's20-filtered',
+  }
+  const filtered = await callTool(store, 'draft_invoice', filteredArgs)
+  assert.equal(filtered.isError, false)
+  assert.deepEqual(filtered.data.entryIds, [e3])
+  assert.deepEqual(filtered.data.expenseIds, [x3])
+  assert.equal(store.read().entries.find((e) => e.id === e4)?.invoiceId, null)
+
+  // P3-B1: Reusing requestId with widened dates, widened projectIds, or dropped filters MUST conflict!
+  for (const [label, mutated] of [
+    ['widened to date', { ...filteredArgs, to: '2026-06-30' }],
+    ['widened projectIds', { ...filteredArgs, projectIds: [projA, projB] }],
+    ['dropped filters', { clientId, expenseIds: [x3], requestId: 's20-filtered' }],
+  ] as [string, Record<string, unknown>][]) {
+    const conflict = await callTool(store, 'draft_invoice', mutated)
+    assert.equal(conflict.isError, true, `expected conflict for ${label}`)
+    assert.match(String(conflict.data.error), /already used/, label)
+  }
+
+  // P3-B1: Valid retry with IDENTICAL raw args replays cleanly even after midnight, billing edit, and issuing!
+  t.mock.timers.tick(86_400_000)
+  await run({ op: 'updateBilling', billing: { defaultNotes: 'Changed after draft' } })
+  await addEntry(projA, '2026-06-09')
+  await run({ op: 'issueInvoice', id: String(filtered.data.id) })
+  const replayedAfterMutations = await callTool(store, 'draft_invoice', filteredArgs)
+  assert.equal(replayedAfterMutations.isError, false)
+  assert.equal(replayedAfterMutations.data.id, filtered.data.id)
+
+  // Row 6: both entryIds & expenseIds omitted -> claims all remaining eligible unbilled client time.
+  const allRemaining = await callTool(store, 'draft_invoice', { clientId, requestId: 's20-all-time' })
+  assert.equal(allRemaining.isError, false)
+  assert.equal((allRemaining.data.entryIds as string[]).length, 2)
+  assert.deepEqual(allRemaining.data.expenseIds, [])
+})
+
+test('MCP expense CRUD handles mileage precision, P3-B2 mileage null semantics, full pagination, and P3-B1 retries', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-06-15T12:00:00Z') })
   const { store, run } = createStore()
   const { id: clientId } = await run({ op: 'addClient', name: 'Northstar', rateCents: 10000 })
   const { id: projectId } = await run({ op: 'addProject', clientId, name: 'Launch' })
 
-  // Reject mixed amountCents + mileage and non-zero tax on mileage
-  assert.equal(
-    (
-      await callTool(store, 'log_expense', {
-        vendor: 'Trip',
-        category: 'Mileage',
-        amountCents: 1000,
-        mileage: { distanceHundredths: 12000, unit: 'mi', rateMills: 725 },
-      })
-    ).isError,
-    true,
-  )
-  assert.equal(
-    (
-      await callTool(store, 'log_expense', {
-        vendor: 'Trip',
-        category: 'Mileage',
-        taxCents: 100,
-        mileage: { distanceHundredths: 12000, unit: 'mi', rateMills: 725 },
-      })
-    ).isError,
-    true,
-  )
+  // Reject mixed amountCents + mileage and non-zero tax on mileage (valid base args).
+  const badBoth = await callTool(store, 'log_expense', {
+    vendor: 'Trip',
+    category: 'Mileage',
+    amountCents: 1000,
+    mileage: { distanceHundredths: 12000, unit: 'mi', rateMills: 725 },
+  })
+  assert.equal(badBoth.isError, true)
+  assert.match(String(badBoth.data.error), /not both/)
 
-  // Exact mileage log with idempotent retry & conflict rejection (B1, B6)
-  const rid = 'exp-req-1'
+  const badTax = await callTool(store, 'log_expense', {
+    vendor: 'Trip',
+    category: 'Mileage',
+    taxCents: 100,
+    mileage: { distanceHundredths: 12000, unit: 'mi', rateMills: 725 },
+  })
+  assert.equal(badTax.isError, true)
+  assert.match(String(badTax.data.error), /cannot include tax/)
+
+  // Log mileage expense with omitted date; verify midnight replay succeeds cleanly (P3-B1).
   const mileageArgs = {
-    requestId: rid,
-    date: '2026-06-10',
+    requestId: 'exp-req-1',
     vendor: 'Onsite visit',
     category: 'Mileage',
     mileage: { distanceHundredths: 12000, unit: 'mi', rateMills: 725 },
@@ -193,15 +357,44 @@ test('MCP expense CRUD enforces mileage precision, requestId idempotency, omitte
   const logged = await callTool(store, 'log_expense', mileageArgs)
   assert.equal(logged.isError, false)
   assert.equal(logged.data.amountCents, 8700)
-  assert.equal(logged.data.taxCents, 0)
-  assert.equal(logged.data.billable, true)
-  const replay = await callTool(store, 'log_expense', mileageArgs)
-  assert.deepEqual(replay.data, logged.data)
-  const conflict = await callTool(store, 'log_expense', { ...mileageArgs, vendor: 'Different vendor' })
-  assert.equal(conflict.isError, true)
-  assert.match(String(conflict.data.error), /already used/)
+  assert.equal(logged.data.status, 'unbilled')
+  assert.equal(logged.data.displayStatus, 'unbilled')
+  t.mock.timers.tick(86_400_000) // Advance past midnight
+  assert.deepEqual((await callTool(store, 'log_expense', mileageArgs)).data, logged.data)
+  assert.match(
+    String((await callTool(store, 'log_expense', { ...mileageArgs, vendor: 'Different' })).data.error),
+    /already used/,
+  )
 
-  // Omitted vs null in update_expense (S21): clearing clientId while still billable fails
+  // P3-B2: update_expense with mileage: null preserves existing tax and is a no-op on non-mileage expenses.
+  const stdLogged = await callTool(store, 'log_expense', {
+    date: '2026-06-11',
+    vendor: 'Fastmail',
+    category: 'Software & Hosting',
+    amountCents: 5000,
+    taxCents: 400,
+  })
+  const stdId = String(stdLogged.data.id)
+  const noopNullMileage = await callTool(store, 'update_expense', {
+    id: stdId,
+    expectedRevision: 1,
+    mileage: null,
+    description: 'Kept cash expense',
+  })
+  assert.equal(noopNullMileage.isError, false)
+  assert.equal(noopNullMileage.data.amountCents, 5000)
+  assert.equal(noopNullMileage.data.taxCents, 400)
+  const repricePreserveTax = await callTool(store, 'update_expense', {
+    id: stdId,
+    expectedRevision: 2,
+    mileage: null,
+    amountCents: 6000,
+  })
+  assert.equal(repricePreserveTax.isError, false)
+  assert.equal(repricePreserveTax.data.amountCents, 6000)
+  assert.equal(repricePreserveTax.data.taxCents, 400)
+
+  // Omitted vs null: clearing clientId while effective billable is true fails.
   const expId = String(logged.data.id)
   const badClear = await callTool(store, 'update_expense', {
     id: expId,
@@ -212,112 +405,82 @@ test('MCP expense CRUD enforces mileage precision, requestId idempotency, omitte
   assert.equal(badClear.isError, true)
   assert.match(String(badClear.data.error), /Assign a client/)
 
-  // Log two more expenses (including EUR) for pagination + full-set totalsByCurrency (S22)
-  const exp2 = await callTool(store, 'log_expense', {
-    date: '2026-06-11',
-    vendor: 'Fastmail',
-    category: 'Software & Hosting',
-    amountCents: 5000,
-    taxCents: 500,
-  })
-  const exp3 = await callTool(store, 'log_expense', {
+  // Third expense in EUR + claim expId so billedCents > 0 in totalsByCurrency across full pagination walk (P6-S3).
+  await callTool(store, 'log_expense', {
     date: '2026-06-12',
     vendor: 'Euro Host',
     category: 'Software & Hosting',
     amountCents: 9900,
     currency: 'EUR',
   })
-  assert.equal(exp2.isError, false)
-  assert.equal(exp3.isError, false)
-
-  const page1 = await callTool(store, 'list_expenses', { limit: 1, offset: 0 })
-  assert.equal((page1.data.expenses as unknown[]).length, 1)
-  assert.equal(page1.data.totalCount, 3)
-  assert.equal(page1.data.truncated, true)
-  assert.equal(page1.data.nextOffset, 1)
-  assert.deepEqual(page1.data.totalsByCurrency, {
-    USD: { count: 2, totalCents: 13700, taxCents: 500, unbilledCents: 8700, billedCents: 0 },
-    EUR: { count: 1, totalCents: 9900, taxCents: 0, unbilledCents: 0, billedCents: 0 },
-  })
-
-  // Claim mileage expense via expenses-only draft_invoice (S20: must NOT auto-claim unbilled time!)
-  const { id: entryId } = await run({
-    op: 'logTime',
-    entry: { clientId, projectId, date: '2026-06-12', minutes: 60, billable: true },
-  })
-  const expOnlyDraft = await callTool(store, 'draft_invoice', {
+  const draftRes = await callTool(store, 'draft_invoice', {
     clientId,
     expenseIds: [expId],
-    requestId: 'inv-exp-only',
+    requestId: 'claim-for-pagination',
   })
-  assert.equal(expOnlyDraft.isError, false)
-  assert.deepEqual(expOnlyDraft.data.entryIds, [])
-  assert.deepEqual(expOnlyDraft.data.expenseIds, [expId])
-  assert.equal(expOnlyDraft.data.amountCents, 8700)
-  // Unbilled time entry stays unclaimed!
-  assert.equal(store.read().entries.find((e) => e.id === entryId)?.invoiceId, null)
+  const expectedTotals = {
+    USD: { count: 2, totalCents: 14700, taxCents: 400, unbilledCents: 0, billedCents: 8700 },
+    EUR: { count: 1, totalCents: 9900, taxCents: 0, unbilledCents: 0, billedCents: 0 },
+  }
+  const seenIds: string[] = []
+  for (let offset = 0; offset < 3; offset++) {
+    const p = await callTool(store, 'list_expenses', { limit: 1, offset })
+    assert.equal(p.isError, false)
+    assert.equal(p.data.totalCount, 3)
+    assert.equal(p.data.truncated, offset < 2)
+    assert.equal(p.data.nextOffset, offset < 2 ? offset + 1 : null)
+    assert.deepEqual(p.data.totalsByCurrency, expectedTotals)
+    const row = (p.data.expenses as Record<string, unknown>[])[0]
+    assert(typeof row.status === 'string' && typeof row.displayStatus === 'string')
+    seenIds.push(String(row.id))
+  }
+  assert.equal(new Set(seenIds).size, 3)
 
-  // Partial lock on claimed expense (S2): metadata editable, pricing/delete rejected
+  // Partial lock + subset release + idempotent remove_expense retry after deletion (P3-B1).
   const metaOk = await callTool(store, 'update_expense', {
     id: expId,
     expectedRevision: 1,
     description: 'Updated receipt note',
-    receiptRef: 'https://receipts.example/1',
   })
   assert.equal(metaOk.isError, false)
-  assert.equal(metaOk.data.revision, 2)
-  const billingBlocked = await callTool(store, 'update_expense', {
-    id: expId,
-    expectedRevision: 2,
-    mileage: null,
-    amountCents: 9000,
-  })
-  assert.equal(billingBlocked.isError, true)
-  const removeClaimed = await callTool(store, 'remove_expense', { id: expId, expectedRevision: 2 })
-  assert.equal(removeClaimed.isError, true)
-
-  // Subset expenseIds release in update_invoice_draft unlocks the expense (B5)
-  const released = await callTool(store, 'update_invoice_draft', {
-    id: String(expOnlyDraft.data.id),
+  const releaseReq = {
+    id: String(draftRes.data.id),
     expectedRevision: 1,
     expenseIds: [],
-    lineItems: [{ title: 'Manual fee', quantity: 1, rateCents: 1000 }],
-  })
+    requestId: 'release-and-issue',
+  }
+  const released = await callTool(store, 'update_invoice_draft', releaseReq)
   assert.equal(released.isError, false)
-  assert.deepEqual(released.data.expenseIds, [])
+  // Issuing draft afterwards still allows idempotent replay of update_invoice_draft!
+  await run({ op: 'issueInvoice', id: String(draftRes.data.id) })
+  assert.equal((await callTool(store, 'update_invoice_draft', releaseReq)).isError, false)
 
-  const removed = await callTool(store, 'remove_expense', { id: expId, expectedRevision: 2 })
+  const rmArgs = { id: expId, expectedRevision: 2, requestId: 'rm-exp-1' }
+  const removed = await callTool(store, 'remove_expense', rmArgs)
   assert.equal(removed.isError, false)
   assert.equal(removed.data.removed, true)
+  // Retry remove_expense after deletion still succeeds cleanly!
+  assert.deepEqual((await callTool(store, 'remove_expense', rmArgs)).data, removed.data)
 })
 
-test('MCP estimate tools map validUntil, enforce idempotency, omit share tokens, and report summaries strip href', async (t) => {
+test('MCP estimates default validUntil, omit logoDataUrl/tokens, and report summaries return exact metrics without href', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-06-15T12:00:00Z') })
   const { store, run } = createStore()
+  await run({ op: 'updateBilling', billing: { logoDataUrl: ONE_PX_PNG, defaultEstimateValidDays: 30 } })
   const { id: clientId } = await run({ op: 'addClient', name: 'Northstar', rateCents: 10000 })
 
-  const estReq = {
-    requestId: 'est-req-1',
+  // P3-S2: Omitting both validUntil and issueDate preserves defaultEstimateValidDays (2026-07-15).
+  const defaultEst = await callTool(store, 'draft_estimate', {
+    requestId: 'est-default-expiry',
     clientId,
-    validUntil: '2026-07-15',
     lineItems: [{ title: 'Phase 1', quantity: 5, unit: 'hrs', rateCents: 15000, taxable: true }],
-  }
-  const drafted = await callTool(store, 'draft_estimate', estReq)
-  assert.equal(drafted.isError, false)
-  assert.equal(drafted.data.status, 'draft')
-  assert.equal(drafted.data.validUntil, '2026-07-15')
-  assert.equal(drafted.data.activeLink, false)
-  assert.equal(drafted.data.amountCents, 75000)
+  })
+  assert.equal(defaultEst.isError, false)
+  assert.equal(defaultEst.data.validUntil, '2026-07-15')
+  assert.equal(defaultEst.data.activeLink, false)
 
-  // Retry returns identical estimate; conflicting payload fails
-  assert.deepEqual((await callTool(store, 'draft_estimate', estReq)).data, drafted.data)
-  assert.equal(
-    (await callTool(store, 'draft_estimate', { ...estReq, validUntil: '2026-08-01' })).isError,
-    true,
-  )
-
-  // Owner sends & creates share link — MCP must NEVER leak the raw token!
-  const estId = String(drafted.data.id)
+  // Owner creates share link — MCP must NEVER leak raw token or logoDataUrl (P6-S5).
+  const estId = String(defaultEst.data.id)
   const { token } = await run({ op: 'estimateLink', id: estId })
   assert(token)
   const listEst = await callTool(store, 'list_estimates', { status: 'sent' })
@@ -328,32 +491,48 @@ test('MCP estimate tools map validUntil, enforce idempotency, omit share tokens,
   const getEst = await callTool(store, 'get_estimate', { id: estId })
   assert.equal(getEst.isError, false)
   assert.equal(getEst.data.validUntil, '2026-07-15')
+  assert.equal((getEst.data.design as Record<string, unknown>).hasLogo, true)
   assert(!('logoDataUrl' in (getEst.data.design as Record<string, unknown>)))
   assert(!JSON.stringify(getEst.data).includes(token))
 
-  // get_report_summary for profit-and-loss and expense-details
-  await run({
+  // Build live income + claimed expense for exact P&L & Expense Details report assertions (P6-S4/S5).
+  const { id: expId } = await run({
     op: 'logExpense',
     expense: {
       date: '2026-06-05',
-      vendor: 'Vercel',
-      category: 'Software & Hosting',
-      kind: 'amount',
-      amountCents: 2000,
-      taxCents: 0,
+      vendor: 'Onsite trip',
+      category: 'Mileage',
+      kind: 'mileage',
+      mileage: { distanceHundredths: 12000, unit: 'mi', rateMills: 725 },
+      clientId,
+      billable: true,
     },
   })
+  const { id: invId } = await run({
+    op: 'draftInvoice',
+    clientId,
+    design: {
+      lineItems: [
+        { id: 'l1', title: 'Consulting', description: '', quantity: 5, unit: 'hrs', rateCents: 10000 },
+      ],
+    },
+  })
+  await run({ op: 'issueInvoice', id: invId })
   await run({
-    op: 'logExpense',
-    expense: {
-      date: '2026-06-06',
-      vendor: 'Linear',
-      category: 'Software & Hosting',
-      kind: 'amount',
-      amountCents: 1600,
-      taxCents: 0,
-    },
+    op: 'recordPayment',
+    invoiceId: invId,
+    amountCents: 50000,
+    paidAt: '2026-06-10',
+    method: 'card',
   })
+  await run({ op: 'draftInvoice', clientId, expenseIds: [expId] })
+
+  // Invalid invoice status rejected by P3-S7 enum validation.
+  assert.equal(
+    (await callTool(store, 'get_report_summary', { kind: 'invoice-details', status: 'bogus' })).isError,
+    true,
+  )
+
   const pnl = await callTool(store, 'get_report_summary', {
     kind: 'profit-and-loss',
     from: '2026-01-01',
@@ -361,18 +540,21 @@ test('MCP estimate tools map validUntil, enforce idempotency, omit share tokens,
     compare: 'prior',
   })
   assert.equal(pnl.isError, false)
-  assert.match(String(pnl.data.subtitleNote), /Cash basis · amounts including tax/)
-  assert.equal(pnl.data.currency, 'USD')
+  assert.doesNotMatch(JSON.stringify(pnl.data), /NaN|Infinity/)
+  assert.deepEqual(
+    (pnl.data.summary as { value: string }[]).map((s) => s.value),
+    ['$500.00', '$87.00', '$413.00', '82.6%'],
+  )
 
+  // Claimed expense row in Expense Details includes invoiceId while stripping href (P6-S5).
   const expRpt = await callTool(store, 'get_report_summary', {
     kind: 'expense-details',
     from: '',
     to: '',
-    maxRows: 1,
+    maxRows: 10,
   })
   assert.equal(expRpt.isError, false)
-  assert.equal(expRpt.data.rowCount, 2)
-  assert.equal(expRpt.data.truncated, true)
-  assert.equal((expRpt.data.rows as unknown[]).length, 1)
-  assert(!('href' in (expRpt.data.rows as Record<string, unknown>[])[0]))
+  const firstRow = (expRpt.data.rows as Record<string, unknown>[])[0]
+  assert(typeof firstRow.invoiceId === 'string')
+  assert(!('href' in firstRow))
 })

@@ -10,7 +10,8 @@ import { options, scopes } from './options'
 import * as schema from './auth-schema'
 import initial from './auth-initial.json'
 import { Store, InputError } from './store'
-import { MCP_CONSENT_VERSION, tools } from './mcp'
+import { MCP_CONSENT_VERSION } from '../lib/types'
+import { tools } from './mcp'
 import { ownerRecovery } from './recovery'
 
 function authFor(env: Env, storage: DurableObjectStorage, setup = false) {
@@ -251,6 +252,23 @@ export class WorkspaceObject extends DurableObject<Env> {
         const body = (await req.clone().json()) as Record<string, unknown>
         if (body.jwks_uri || body.backchannel_logout_uri || body.client_id || body.software_statement)
           return fail('Unsupported registration.')
+      }
+      if (action === 'oauth2/authorize' && req.method === 'GET' && this.owner) {
+        const authUrl = new URL(req.url)
+        const authClientId = authUrl.searchParams.get('client_id')
+        if (authClientId && this.store.mcpConsentVersion(authClientId) < MCP_CONSENT_VERSION) {
+          const [existingGrant] = sql
+            .exec('SELECT 1 FROM oauth_consent WHERE client_id=? AND user_id=?', authClientId, this.owner.id)
+            .toArray()
+          if (existingGrant) {
+            const prompts = (authUrl.searchParams.get('prompt') ?? '').split(' ').filter(Boolean)
+            if (!prompts.includes('consent')) {
+              prompts.push('consent')
+              authUrl.searchParams.set('prompt', prompts.join(' '))
+              return this.auth.handler(new Request(authUrl.toString(), req))
+            }
+          }
+        }
       }
       if (action === 'oauth2/consent' && post) {
         let consentClientId: string | null = null

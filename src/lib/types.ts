@@ -20,6 +20,8 @@ export type {
 } from './invoice'
 export type { BillingMethod, TimeInvoiceFormat } from './time'
 
+export const MCP_CONSENT_VERSION = 2
+
 export type MileageDetail = {
   distanceHundredths: number
   unit: MileageUnit

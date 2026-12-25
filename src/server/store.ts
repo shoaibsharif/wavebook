@@ -77,6 +77,7 @@ import {
   parseCommand,
   publicEstimateRespondSchema,
   recurringTemplateSchema,
+  requestIdSchema,
   sanitizeMultiline,
   sanitizeSingleLine,
   stableStringify,
@@ -1118,10 +1119,28 @@ export class Store {
     return { processed, failed, hasMore: !!remaining, createdInvoiceIds }
   }
 
-  async run(command: Command): Promise<Outcome> {
+  async checkReceipt(
+    requestId: string,
+    fingerprintInput: unknown,
+  ): Promise<{ fingerprint: string; resultId: string | null }> {
+    const validId = parse(requestIdSchema, requestId, 'requestId')
+    const fingerprint = await sha256(stableStringify(fingerprintInput))
+    const receipt = this.one<{ fingerprint: string; result_id: string }>(
+      `SELECT fingerprint, result_id FROM wb_receipts WHERE request_id = ?`,
+      validId,
+    )
+    if (receipt) {
+      if (receipt.fingerprint !== fingerprint)
+        throw new InputError('Request ID was already used for a different request')
+      return { fingerprint, resultId: receipt.result_id }
+    }
+    return { fingerprint, resultId: null }
+  }
+
+  async run(command: Command, options?: { fingerprintOverride?: string }): Promise<Outcome> {
     const { requestId, action } = parseCommand(command)
     const minted = action.op === 'invoiceLink' || action.op === 'estimateLink' ? await mintToken() : undefined
-    const fingerprint = await sha256(stableStringify(action))
+    const fingerprint = options?.fingerprintOverride ?? (await sha256(stableStringify(action)))
     return this.storage.transactionSync(() => {
       const receipt = this.one<{ op: string; fingerprint: string; result_id: string }>(
         `SELECT op, fingerprint, result_id FROM wb_receipts WHERE request_id = ?`,

@@ -13,7 +13,7 @@ import { Input } from '@ui-sdk/react/input'
 import { Textarea } from '@ui-sdk/react/textarea'
 import { Link } from '@tanstack/react-router'
 import { useEffect, useState, type ReactNode } from 'react'
-import type { Client, Run } from '../lib/types'
+import { MCP_CONSENT_VERSION, type Client, type Run } from '../lib/types'
 import { api, Brand, Checkbox, CopyLink, RateField, useTask } from './shared'
 export type Status = { owner?: string; setup: boolean; today: string; timezone: string }
 type Redirect = { url?: string }
@@ -59,7 +59,8 @@ export function Account({ status, connect }: { status: Status; connect: boolean 
           <div className="small wrap">{params.get('redirect_uri')}</div>
           {permissions.includes('work:write') && (
             <label className="choice">
-              <Checkbox checked={write} onChange={setWrite} /> Allow adding and editing work
+              <Checkbox checked={write} onChange={setWrite} /> Allow logging and editing time entries,
+              logging, editing, and deleting expenses, and drafting invoices and estimates
             </label>
           )}
           {permissions.includes('offline_access') && (
@@ -432,7 +433,8 @@ export function Settings({ status, children }: { status: Status; children: React
               <strong>{app.name || 'MCP client'}</strong>
               <p className="small">
                 {app.scopes.includes('work:write') ? 'Read and write' : 'Read only'}
-                {(app.consentVersion ?? 1) < 2 && ' · Reconnect to enable expenses, estimates, and reports'}
+                {(app.consentVersion ?? 1) < MCP_CONSENT_VERSION &&
+                  ' · Disconnect and reconnect to enable expenses, estimates, and reports'}
               </p>
             </div>
             <Button
