@@ -10,6 +10,7 @@ export const client: Client = {
   rateCents: 6000,
   paymentTermsDays: 7,
   archived: false,
+  activePortalLink: false,
 }
 export const project: Project = {
   id: 'p',

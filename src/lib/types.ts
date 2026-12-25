@@ -4,8 +4,10 @@ import type {
   InvoiceLineItem,
   InvoicePayment,
   MileageUnit,
+  PaymentLinkMode,
   PaymentMethod,
   PublicInvoicePayment,
+  ReminderSettings,
 } from './invoice'
 import type { BillingMethod, TimeInvoiceFormat } from './time'
 export type {
@@ -15,8 +17,10 @@ export type {
   InvoiceLineItem,
   InvoicePayment,
   MileageUnit,
+  PaymentLinkMode,
   PaymentMethod,
   PublicInvoicePayment,
+  ReminderSettings,
 } from './invoice'
 export type { BillingMethod, TimeInvoiceFormat } from './time'
 
@@ -61,6 +65,7 @@ export type Client = {
   currency: string
   paymentTermsDays: number | null
   archived: boolean
+  activePortalLink: boolean
 }
 export type Project = {
   id: string
@@ -109,6 +114,9 @@ export type Invoice = {
   sentAt?: string
   paidAt?: string
   activeLink: boolean
+  paymentLinkMode: PaymentLinkMode
+  paymentUrl: string
+  remindersPaused: boolean
   currency: string
   showHours: boolean
   business: string
@@ -142,6 +150,81 @@ export type PublicInvoice = Pick<
   today: string
   payments: PublicInvoicePayment[]
   design: Omit<InvoiceDesign, 'lineItems'> & { lineItems: PublicLineItem[] }
+  paymentUrl?: string
+}
+
+export type ConsumedReminderStep = {
+  dueDate: string
+  step: number
+  status: 'sent' | 'unknown'
+}
+
+export type EmailDeliveryStatus = 'pending' | 'sent' | 'failed' | 'unknown'
+export type EmailDeliveryKind = 'manual_send' | 'overdue_reminder'
+
+export type EmailDelivery = {
+  id: string
+  documentKind: 'invoice' | 'estimate'
+  documentId: string
+  kind: EmailDeliveryKind
+  recipient: string
+  subject: string
+  status: EmailDeliveryStatus
+  errorMessage?: string
+  reminderStep?: number
+  createdAt: string
+  sentAt?: string
+}
+
+export type EmailHealth = {
+  configError?: { message: string; at: string }
+  quotaDeferUntil?: string
+}
+
+export type WorkspaceCapabilities = {
+  emailConfigured: boolean
+  envEmailFrom: string
+  emailHealth: EmailHealth
+}
+
+export type PortalCurrencySummary = {
+  currency: string
+  openBalanceCents: number
+  overdueCount: number
+  openInvoiceCount: number
+  paidInvoiceCount: number
+}
+
+export type PublicPortalInvoice = Omit<PublicInvoice, 'today'> & {
+  logoIndex?: number
+}
+
+export type PublicPortalEstimate = Omit<PublicEstimate, 'today'> & {
+  ref: string
+  logoIndex?: number
+}
+
+export type PublicClientPortal = {
+  business: {
+    name: string
+    details: string
+    headerStyle: InvoiceDesign['headerStyle']
+    logoIndex?: number
+  }
+  client: {
+    name: string
+    currency: string
+  }
+  today: string
+  logos: string[]
+  summary: {
+    openEstimateCount: number
+    invoicesTruncated: boolean
+    estimatesTruncated: boolean
+    currencies: PortalCurrencySummary[]
+  }
+  estimates: PublicPortalEstimate[]
+  invoices: PublicPortalInvoice[]
 }
 
 export type EstimateStatus = 'draft' | 'sent' | 'accepted' | 'changes_requested' | 'declined'
@@ -244,12 +327,15 @@ export type Workspace = {
   invoices: Invoice[]
   estimates: Estimate[]
   recurringSchedules: RecurringSchedule[]
+  emailDeliveries: EmailDelivery[]
   billing: BillingProfile
+  capabilities: WorkspaceCapabilities
   revision: number
 }
 
 type New<T, K extends keyof T> = Pick<T, K> & Partial<Omit<T, K | 'id'>>
 type Edit<T extends { id: string }> = Pick<T, 'id'> & Partial<Omit<T, 'id'>>
+type ClientInput = Omit<Client, 'activePortalLink'>
 type TimeInput = Partial<TimeAssignment> & Pick<TimeEntry, 'date' | 'minutes'>
 type ExpenseBaseInput = {
   date: string
@@ -264,17 +350,29 @@ type ExpenseBaseInput = {
 }
 export type ExpenseInput = ExpenseBaseInput & ExpensePricingInput
 export type ExpenseUpdateInput = Partial<ExpenseBaseInput> & { pricing?: ExpensePricingInput }
-type InvoiceFields = Partial<Pick<Invoice, 'client' | 'currency' | 'showHours' | 'business' | 'details'>> & {
+type InvoiceFields = Partial<
+  Pick<
+    Invoice,
+    'client' | 'currency' | 'showHours' | 'business' | 'details' | 'paymentLinkMode' | 'paymentUrl'
+  >
+> & {
   design?: Partial<InvoiceDesign>
 }
+type EstimateFields = Partial<Pick<Invoice, 'client' | 'currency' | 'showHours' | 'business' | 'details'>> & {
+  design?: Partial<InvoiceDesign>
+}
+export type BillingUpdate = Partial<Omit<BillingProfile, 'reminders'>> & {
+  reminders?: Partial<Omit<ReminderSettings, 'activeFrom'>>
+}
 export type Action =
-  | ({ op: 'addClient' } & New<Client, 'name'>)
-  | ({ op: 'editClient' } & Edit<Client>)
+  | ({ op: 'addClient' } & New<ClientInput, 'name'>)
+  | ({ op: 'editClient' } & Edit<ClientInput>)
+  | { op: 'clientPortalLink' | 'clientPortalRevoke'; id: string }
   | ({ op: 'addProject' } & New<Project, 'name' | 'clientId'>)
   | ({ op: 'editProject' } & Edit<Project>)
   | ({ op: 'addService' } & New<Service, 'name'>)
   | ({ op: 'editService' } & Edit<Service>)
-  | { op: 'updateBilling'; billing: Partial<BillingProfile> }
+  | { op: 'updateBilling'; billing: BillingUpdate }
   | { op: 'logTime'; entry: TimeInput }
   | { op: 'updateTime'; id: string; expectedRevision: number; entry: Partial<TimeInput> }
   | { op: 'setTimeMinutes'; id: string; expectedRevision: number; minutes: number | null }
@@ -298,8 +396,8 @@ export type Action =
   | RecurringChange
 
 export type EstimateChange =
-  | ({ op: 'draftEstimate'; clientId: string | null } & InvoiceFields)
-  | ({ op: 'editEstimate'; id: string; expectedRevision: number } & InvoiceFields)
+  | ({ op: 'draftEstimate'; clientId: string | null } & EstimateFields)
+  | ({ op: 'editEstimate'; id: string; expectedRevision: number } & EstimateFields)
   | {
       op: 'sendEstimate' | 'reopenEstimate' | 'convertEstimateToInvoice' | 'deleteEstimate'
       id: string
@@ -364,6 +462,8 @@ export type InvoiceChange =
       note?: string
     }
   | { op: 'deletePayment'; id: string; invoiceId?: string }
+  | { op: 'setInvoicePaymentLink'; id: string; paymentLinkMode: PaymentLinkMode; paymentUrl: string }
+  | { op: 'setInvoiceRemindersPaused'; id: string; paused: boolean }
   | { op: 'markSent' | 'invoiceLink' | 'invoiceRevoke' | 'duplicateInvoice'; id: string }
 
 export type Outcome = { id: string; token?: string }

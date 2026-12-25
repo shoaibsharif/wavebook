@@ -1,10 +1,17 @@
 import { z } from 'zod'
 import {
+  hasForbiddenHeaderChars,
+  isValidBareEmail,
+  MAX_EMAIL_BODY_LENGTH,
+  MAX_EMAIL_SUBJECT_LENGTH,
+  normalizeEmailBody,
+} from '../lib/email'
+import {
   MAX_EXPENSE_AMOUNT_CENTS,
   MAX_MILEAGE_DISTANCE_HUNDREDTHS,
   MAX_MILEAGE_RATE_MILLS,
 } from '../lib/expense'
-import { DEFAULT_BILLING, isValidLogoDataUrl } from '../lib/invoice'
+import { DEFAULT_BILLING, DEFAULT_REMINDERS, isValidLogoDataUrl, parsePaymentUrl } from '../lib/invoice'
 import type { Action } from '../lib/types'
 
 export const MAX_INVOICE_LINE_ITEMS = 500
@@ -131,6 +138,61 @@ const billingV5 = legacyBilling.extend({
   estimatePrefix: z.string().trim().max(50),
   defaultEstimateValidDays: terms,
 })
+const paymentLinkMode = z.enum(['inherit', 'none', 'custom'])
+const paymentUrlOptional = z.string().transform((value, ctx) => {
+  const normalized = parsePaymentUrl(value)
+  if (normalized === null) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'must be a valid https:// URL without credentials or control characters (max 2048 chars)',
+    })
+    return z.NEVER
+  }
+  return normalized
+})
+const bareEmailOptional = z.string().transform((value, ctx) => {
+  const trimmed = value.trim()
+  if (!trimmed) return ''
+  if (!isValidBareEmail(trimmed) || !z.email().safeParse(trimmed).success) {
+    ctx.addIssue({ code: 'custom', message: 'must be a valid email address without control characters' })
+    return z.NEVER
+  }
+  return trimmed
+})
+const bareEmailRequired = z.string().transform((value, ctx) => {
+  const trimmed = value.trim()
+  if (!trimmed || !isValidBareEmail(trimmed) || !z.email().safeParse(trimmed).success) {
+    ctx.addIssue({ code: 'custom', message: 'must be a valid email address without control characters' })
+    return z.NEVER
+  }
+  return trimmed
+})
+const reminderDays = z
+  .array(z.int().min(1).max(90))
+  .min(1, 'at least one reminder day is required')
+  .max(3, 'at most 3 reminder steps are allowed')
+  .refine(
+    (days) => days.every((d, i) => i === 0 || d > days[i - 1]),
+    'reminder days must be strictly increasing integers between 1 and 90',
+  )
+const reminderSendHour = z.int().min(0).max(23)
+const reminderUpdateSchema = z.strictObject({
+  enabled: z.boolean().optional(),
+  daysAfterDue: reminderDays.optional(),
+  sendHourLocal: reminderSendHour.optional(),
+})
+const reminderStoredSchema = z.strictObject({
+  enabled: z.boolean(),
+  activeFrom: z.union([date, z.literal('')]),
+  daysAfterDue: reminderDays,
+  sendHourLocal: reminderSendHour,
+})
+const consumedReminderStep = z.strictObject({
+  dueDate: date,
+  step: z.int().min(1).max(90),
+  status: z.enum(['sent', 'unknown']),
+})
+
 const mileageUnit = z.enum(['mi', 'km'])
 const mileageDistanceHundredths = z.int().min(1).max(MAX_MILEAGE_DISTANCE_HUNDREDTHS)
 const mileageRateMills = z.int().min(1).max(MAX_MILEAGE_RATE_MILLS)
@@ -139,10 +201,24 @@ const mileageDetail = z.strictObject({
   unit: mileageUnit,
   rateMills: mileageRateMills,
 })
-const billing = billingV5.extend({
+const billingV6 = billingV5.extend({
   defaultMileageUnit: mileageUnit,
   defaultMileageRateMills: mileageRateMills.nullable(),
 })
+const billing = billingV6.extend({
+  defaultPaymentUrl: paymentUrlOptional,
+  emailFrom: bareEmailOptional,
+  emailReplyTo: bareEmailOptional,
+  reminders: reminderStoredSchema,
+})
+const billingUpdate = billingV6
+  .extend({
+    defaultPaymentUrl: paymentUrlOptional,
+    emailFrom: bareEmailOptional,
+    emailReplyTo: bareEmailOptional,
+    reminders: reminderUpdateSchema,
+  })
+  .partial()
 
 const lineItem = z.strictObject({
   id,
@@ -250,6 +326,8 @@ const estimateInputLine = estimateLineItem
 const recurringInputLine = estimateInputLine
 const invoiceInput = {
   ...invoiceFields.partial().shape,
+  paymentLinkMode: paymentLinkMode.optional(),
+  paymentUrl: paymentUrlOptional.optional(),
   design: storedDesignSchema
     .extend({ lineItems: z.array(inputLine) })
     .partial()
@@ -380,15 +458,83 @@ export const publicEstimateRespondSchema = z
     }
   })
 
+export const portalEstimateRespondSchema = z
+  .strictObject({
+    ref: z.string().regex(/^[0-9a-f]{24}$/, 'must be a valid estimate reference'),
+    revision,
+    action: z.enum(['accept', 'request_changes', 'decline']),
+    signerName: z.string().max(200).optional(),
+    note: z.string().max(2000).optional(),
+  })
+  .transform((input) => ({
+    ...input,
+    signerName: sanitizeSingleLine(input.signerName ?? ''),
+    note: sanitizeMultiline(input.note ?? ''),
+  }))
+  .superRefine((input, ctx) => {
+    if (input.action === 'accept' && (!input.signerName || !/[\p{L}\p{N}]/u.test(input.signerName))) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['signerName'],
+        message: 'Please enter your name to accept this estimate.',
+      })
+    }
+    if (input.action === 'request_changes' && !input.note) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['note'],
+        message: 'Please describe the changes you are requesting.',
+      })
+    }
+  })
+
+export const manualEmailSendSchema = z.strictObject({
+  requestId: requestIdSchema,
+  documentKind: z.enum(['invoice', 'estimate']),
+  documentId: id,
+  to: bareEmailRequired,
+  subject: z.string().transform((value, ctx) => {
+    if (hasForbiddenHeaderChars(value)) {
+      ctx.addIssue({ code: 'custom', message: 'subject contains disallowed control characters' })
+      return z.NEVER
+    }
+    const trimmed = value.trim()
+    if (!trimmed || trimmed.length > MAX_EMAIL_SUBJECT_LENGTH) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `subject must be between 1 and ${MAX_EMAIL_SUBJECT_LENGTH} characters`,
+      })
+      return z.NEVER
+    }
+    return trimmed
+  }),
+  text: z.string().transform((value, ctx) => {
+    if (value.includes('\0')) {
+      ctx.addIssue({ code: 'custom', message: 'message contains disallowed null byte' })
+      return z.NEVER
+    }
+    const clean = normalizeEmailBody(value)
+    if (!clean || clean.length > MAX_EMAIL_BODY_LENGTH) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `message must be between 1 and ${MAX_EMAIL_BODY_LENGTH} characters`,
+      })
+      return z.NEVER
+    }
+    return clean
+  }),
+})
+
 const expectedRevision = revision
 const actionSchema = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('addClient'), ...client.partial().shape, name }),
   z.strictObject({ op: z.literal('editClient'), id, ...client.partial().shape }),
+  z.strictObject({ op: z.enum(['clientPortalLink', 'clientPortalRevoke']), id }),
   z.strictObject({ op: z.literal('addProject'), ...project.partial().shape, clientId: id, name }),
   z.strictObject({ op: z.literal('editProject'), id, ...project.partial().shape }),
   z.strictObject({ op: z.literal('addService'), ...service.partial().shape, name }),
   z.strictObject({ op: z.literal('editService'), id, ...service.partial().shape }),
-  z.strictObject({ op: z.literal('updateBilling'), billing: billing.partial() }),
+  z.strictObject({ op: z.literal('updateBilling'), billing: billingUpdate }),
   z.strictObject({ op: z.literal('logTime'), entry: entry.partial().extend({ date, minutes }) }),
   z.strictObject({ op: z.literal('updateTime'), id, expectedRevision, entry: entry.partial() }),
   z.strictObject({ op: z.literal('setTimeMinutes'), id, expectedRevision, minutes }),
@@ -430,6 +576,13 @@ const actionSchema = z.discriminatedUnion('op', [
     note: text.optional(),
   }),
   z.strictObject({ op: z.literal('deletePayment'), id, invoiceId: id.optional() }),
+  z.strictObject({
+    op: z.literal('setInvoicePaymentLink'),
+    id,
+    paymentLinkMode,
+    paymentUrl: paymentUrlOptional,
+  }),
+  z.strictObject({ op: z.literal('setInvoiceRemindersPaused'), id, paused: z.boolean() }),
   z.strictObject({ op: z.enum(['markSent', 'invoiceLink', 'invoiceRevoke', 'duplicateInvoice']), id }),
   z.strictObject({ op: z.literal('draftEstimate'), clientId: id.nullable(), ...estimateInput }),
   z.strictObject({ op: z.literal('editEstimate'), id, expectedRevision, ...estimateInput }),
@@ -473,7 +626,7 @@ const actionSchema = z.discriminatedUnion('op', [
 ])
 
 export const BACKUP_FORMAT = 'wavebook.backup'
-export const BACKUP_VERSION = 6
+export const BACKUP_VERSION = 7
 const backupExpense = z.strictObject({
   id,
   revision,
@@ -557,6 +710,33 @@ export const backupSchema = z.strictObject({
   expenses: z.array(backupExpense),
   timer,
   billing,
+  invoices: z.array(
+    backupInvoiceBase.extend({
+      paymentLinkMode,
+      paymentUrl: paymentUrlOptional,
+      remindersPaused: z.boolean(),
+      consumedReminders: z.array(consumedReminderStep),
+      expenseIds: z.array(id),
+      payments: z.array(invoicePayment),
+    }),
+  ),
+  estimates: z.array(backupEstimate),
+  recurringSchedules: z.array(backupRecurringSchedule),
+  recurringRuns: z.array(backupRecurringRun),
+})
+const backupV6Schema = z.strictObject({
+  format: z.literal(BACKUP_FORMAT),
+  version: z.literal(6),
+  revision: integer,
+  invoiceSeq: integer,
+  estimateSeq: integer,
+  clients: z.array(client.extend({ id })),
+  projects: z.array(project.extend({ id })),
+  services: z.array(service.extend({ id })),
+  entries: z.array(entry.extend({ id, revision, invoiceId: id.nullable() })),
+  expenses: z.array(backupExpense),
+  timer,
+  billing: billingV6,
   invoices: z.array(backupInvoiceBase.extend({ expenseIds: z.array(id), payments: z.array(invoicePayment) })),
   estimates: z.array(backupEstimate),
   recurringSchedules: z.array(backupRecurringSchedule),
@@ -612,11 +792,13 @@ const backupV3Schema = z.strictObject({
 })
 export const backupInputSchema = z.discriminatedUnion('version', [
   backupSchema,
+  backupV6Schema,
   backupV5Schema,
   backupV4Schema,
   backupV3Schema,
 ])
 export type Backup = z.infer<typeof backupSchema>
+type BackupV6 = z.infer<typeof backupV6Schema>
 type BackupV5 = z.infer<typeof backupV5Schema>
 type BackupV4 = z.infer<typeof backupV4Schema>
 type BackupV3 = z.infer<typeof backupV3Schema>
@@ -665,7 +847,7 @@ function upgradeV4ToV5(raw: BackupV4): BackupV5 {
   }
 }
 
-function upgradeV5ToV6(raw: BackupV5): Backup {
+function upgradeV5ToV6(raw: BackupV5): BackupV6 {
   return {
     ...raw,
     version: 6,
@@ -679,11 +861,33 @@ function upgradeV5ToV6(raw: BackupV5): Backup {
   }
 }
 
+function upgradeV6ToV7(raw: BackupV6): Backup {
+  return {
+    ...raw,
+    version: 7,
+    billing: {
+      ...raw.billing,
+      defaultPaymentUrl: DEFAULT_BILLING.defaultPaymentUrl,
+      emailFrom: DEFAULT_BILLING.emailFrom,
+      emailReplyTo: DEFAULT_BILLING.emailReplyTo,
+      reminders: { ...DEFAULT_REMINDERS, daysAfterDue: [...DEFAULT_REMINDERS.daysAfterDue] },
+    },
+    invoices: raw.invoices.map((inv) => ({
+      ...inv,
+      paymentLinkMode: 'inherit',
+      paymentUrl: '',
+      remindersPaused: false,
+      consumedReminders: [],
+    })),
+  }
+}
+
 export function parseBackup(value: unknown): Backup {
   const raw = parse(backupInputSchema, value, 'backup')
-  if (raw.version === 3) return upgradeV5ToV6(upgradeV4ToV5(upgradeV3ToV4(raw)))
-  if (raw.version === 4) return upgradeV5ToV6(upgradeV4ToV5(raw))
-  if (raw.version === 5) return upgradeV5ToV6(raw)
+  if (raw.version === 3) return upgradeV6ToV7(upgradeV5ToV6(upgradeV4ToV5(upgradeV3ToV4(raw))))
+  if (raw.version === 4) return upgradeV6ToV7(upgradeV5ToV6(upgradeV4ToV5(raw)))
+  if (raw.version === 5) return upgradeV6ToV7(upgradeV5ToV6(raw))
+  if (raw.version === 6) return upgradeV6ToV7(raw)
   return raw
 }
 export function parse<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
@@ -908,6 +1112,62 @@ export const MIGRATIONS: string[][] = [
       consent_version INTEGER NOT NULL CHECK (consent_version >= 1),
       consented_at TEXT NOT NULL
     )`,
+  ],
+  [
+    `CREATE TABLE wb_client_links (
+      id TEXT PRIMARY KEY,
+      client_id TEXT NOT NULL REFERENCES wb_clients(id) ON DELETE CASCADE,
+      digest TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL,
+      revoked_at TEXT
+    )`,
+    `CREATE UNIQUE INDEX wb_client_active_link ON wb_client_links (client_id) WHERE revoked_at IS NULL`,
+    `ALTER TABLE wb_invoices ADD COLUMN payment_link_mode TEXT NOT NULL DEFAULT 'inherit' CHECK (payment_link_mode IN ('inherit','none','custom'))`,
+    `ALTER TABLE wb_invoices ADD COLUMN payment_url TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE wb_invoices ADD COLUMN reminders_paused INTEGER NOT NULL DEFAULT 0 CHECK (reminders_paused IN (0, 1))`,
+    `CREATE TABLE wb_email_deliveries (
+      id TEXT PRIMARY KEY,
+      request_id TEXT UNIQUE,
+      document_kind TEXT NOT NULL CHECK (document_kind IN ('invoice','estimate')),
+      document_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('manual_send','overdue_reminder')),
+      recipient TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pending','sent','failed','unknown')),
+      payload_sha256 TEXT NOT NULL DEFAULT '',
+      claim_id TEXT,
+      first_attempt_at TEXT,
+      claimed_at TEXT,
+      provider_id TEXT NOT NULL DEFAULT '',
+      error_message TEXT NOT NULL DEFAULT '',
+      reminder_step INTEGER CHECK (reminder_step IS NULL OR reminder_step BETWEEN 1 AND 90),
+      created_at TEXT NOT NULL,
+      sent_at TEXT
+    )`,
+    `CREATE INDEX wb_email_deliveries_doc ON wb_email_deliveries (document_kind, document_id, created_at DESC)`,
+    `CREATE INDEX wb_email_deliveries_daily ON wb_email_deliveries (kind, status, created_at)`,
+    `CREATE TABLE wb_invoice_reminders (
+      id TEXT PRIMARY KEY,
+      invoice_id TEXT NOT NULL REFERENCES wb_invoices(id) ON DELETE CASCADE,
+      due_date TEXT NOT NULL,
+      reminder_step INTEGER NOT NULL CHECK (reminder_step BETWEEN 1 AND 90),
+      status TEXT NOT NULL CHECK (status IN ('pending','sent','failed','unknown','cancelled')),
+      attempt_count INTEGER NOT NULL DEFAULT 1 CHECK (attempt_count >= 0),
+      had_ambiguous_attempt INTEGER NOT NULL DEFAULT 0 CHECK (had_ambiguous_attempt IN (0, 1)),
+      recipient TEXT NOT NULL DEFAULT '',
+      expected_balance_cents INTEGER NOT NULL DEFAULT 0 CHECK (expected_balance_cents >= 0),
+      idempotency_key TEXT NOT NULL DEFAULT '',
+      payload_json TEXT NOT NULL DEFAULT '',
+      claim_id TEXT,
+      first_attempt_at TEXT NOT NULL,
+      claimed_at TEXT NOT NULL,
+      next_attempt_at TEXT,
+      sent_at TEXT,
+      provider_id TEXT NOT NULL DEFAULT '',
+      last_error TEXT NOT NULL DEFAULT '',
+      UNIQUE (invoice_id, due_date, reminder_step)
+    )`,
+    `CREATE INDEX wb_invoice_reminders_pending ON wb_invoice_reminders (status, next_attempt_at)`,
   ],
 ]
 /** Deterministic JSON with sorted keys, used as the request fingerprint. */

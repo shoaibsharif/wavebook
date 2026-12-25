@@ -32,6 +32,9 @@ function makeInvoice(id: string, patch: Partial<Invoice> = {}): Invoice {
     number: 'INV-' + id,
     issuedAt: today + 'T00:00:00Z',
     activeLink: false,
+    paymentLinkMode: 'inherit',
+    paymentUrl: '',
+    remindersPaused: false,
     currency: client.currency,
     showHours: true,
     business: '',
@@ -57,7 +60,9 @@ const base: Workspace = {
   invoices: [],
   estimates: [],
   recurringSchedules: [],
+  emailDeliveries: [],
   billing,
+  capabilities: { emailConfigured: false, envEmailFrom: '', emailHealth: {} },
   revision: 1,
 }
 

@@ -17,6 +17,98 @@ export function localToday(timeZone: string, now: Date | number | string = Date.
   return new Intl.DateTimeFormat('sv-SE', { timeZone }).format(now instanceof Date ? now : new Date(now))
 }
 
+export type LocalDateTimeParts = {
+  date: string
+  year: number
+  month: number
+  day: number
+  hour: number
+  minute: number
+  second: number
+}
+
+export function localDateTimeParts(epochMs: number, timeZone: string): LocalDateTimeParts {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(new Date(epochMs))
+  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0)
+  const year = get('year')
+  const month = get('month')
+  const day = get('day')
+  const hour = get('hour')
+  const minute = get('minute')
+  const second = get('second')
+  return {
+    date: `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    second,
+  }
+}
+
+function wallClockUtcMs(epochMs: number, timeZone: string): number {
+  const p = localDateTimeParts(epochMs, timeZone)
+  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second)
+}
+
+/**
+ * Resolves the UTC epoch ms for local `hour:00:00` on civil date `isoDate` in IANA `timeZone`.
+ * - Normal day: exact UTC instant of `isoDate HH:00:00`.
+ * - DST spring-forward nonexistent hour: first valid instant immediately after the gap.
+ * - DST fall-back repeated hour: first (earlier UTC) occurrence.
+ */
+export function zonedLocalHourToUtcMs(isoDate: string, hour: number, timeZone: string): number {
+  if (!isIsoDay(isoDate) || !Number.isInteger(hour) || hour < 0 || hour > 23) {
+    throw new Error(`Invalid civil date or hour: ${isoDate} ${hour}`)
+  }
+  const year = Number(isoDate.slice(0, 4))
+  const month = Number(isoDate.slice(5, 7))
+  const day = Number(isoDate.slice(8, 10))
+  const targetWall = Date.UTC(year, month - 1, day, hour, 0, 0)
+  const STEP = 15 * 60_000
+  const start = targetWall - 15 * 3_600_000
+  const end = targetWall + 15 * 3_600_000
+
+  let lo = start
+  let hi: number | null = null
+  for (let probe = start; probe <= end; probe += STEP) {
+    if (wallClockUtcMs(probe, timeZone) >= targetWall) {
+      hi = probe
+      lo = probe - STEP
+      break
+    }
+  }
+  if (hi === null) {
+    throw new Error(`Could not resolve local hour ${hour} on ${isoDate} in ${timeZone}`)
+  }
+  let upper: number = hi
+  // Binary search down to 1-second precision to land on the exact first instant >= targetWall.
+  while (upper - lo > 1_000) {
+    const mid: number = Math.floor((lo + upper) / 2_000) * 1_000
+    if (mid <= lo) break
+    if (wallClockUtcMs(mid, timeZone) >= targetWall) upper = mid
+    else lo = mid
+  }
+  while (upper > lo && wallClockUtcMs(upper - 1_000, timeZone) >= targetWall) {
+    upper -= 1_000
+  }
+  return upper
+}
+
+export function localDayStartUtcMs(isoDate: string, timeZone: string): number {
+  return zonedLocalHourToUtcMs(isoDate, 0, timeZone)
+}
+
 export function isIsoDay(value: string) {
   return (
     /^\d{4}-\d{2}-\d{2}$/.test(value) &&

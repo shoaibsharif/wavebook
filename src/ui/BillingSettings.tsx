@@ -121,7 +121,7 @@ export function BillingSettings() {
   function field(
     key: Exclude<
       keyof typeof values,
-      'weekStart' | 'headerStyle' | 'defaultFont' | 'defaultTemplate' | 'defaultMileageUnit'
+      'weekStart' | 'headerStyle' | 'defaultFont' | 'defaultTemplate' | 'defaultMileageUnit' | 'reminders'
     >,
   ) {
     return {
@@ -143,7 +143,15 @@ export function BillingSettings() {
     }
   }
   async function save() {
-    const { hourlyRate, terms, estimateValidDays, taxRate, mileageRate, ...rest } = values
+    const {
+      hourlyRate,
+      terms,
+      estimateValidDays,
+      taxRate,
+      mileageRate,
+      reminders: _reminders,
+      ...rest
+    } = values
     let defaultMileageRateMills: number | null = null
     if (mileageRate.trim()) {
       defaultMileageRateMills = parseMileageRateMills(mileageRate)
@@ -151,17 +159,19 @@ export function BillingSettings() {
         throw Error('Enter a positive mileage rate with up to 3 decimal places, or leave it blank.')
       }
     }
-    const billing: BillingProfile = {
-      ...rest,
-      businessName: values.businessName.trim(),
-      defaultCurrency: values.defaultCurrency.toUpperCase(),
-      defaultHourlyRateCents: Math.round(Number(hourlyRate) * 100),
-      defaultPaymentTermsDays: Number(terms),
-      defaultEstimateValidDays: Number(estimateValidDays),
-      defaultTaxRate: Number(taxRate),
-      defaultMileageRateMills,
-    }
-    await run({ op: 'updateBilling', billing })
+    await run({
+      op: 'updateBilling',
+      billing: {
+        ...rest,
+        businessName: values.businessName.trim(),
+        defaultCurrency: values.defaultCurrency.toUpperCase(),
+        defaultHourlyRateCents: Math.round(Number(hourlyRate) * 100),
+        defaultPaymentTermsDays: Number(terms),
+        defaultEstimateValidDays: Number(estimateValidDays),
+        defaultTaxRate: Number(taxRate),
+        defaultMileageRateMills,
+      },
+    })
     setDraft(undefined)
     setLogoError('')
     setSaved(true)

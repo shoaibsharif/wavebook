@@ -86,7 +86,7 @@ test('upgrades populated v1 with foreign keys enabled, retaining claims, snapsho
   `)
   const store = new Store(storage)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
-  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 5)
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 6)
   const state = store.read()
   assert.equal(state.revision, 17)
   assert.equal(state.services.length, 0)
@@ -260,7 +260,7 @@ test('upgrades v2 paid invoices (including $0 paid, draft stray fields, and NULL
   )
   const store = new Store(storage)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
-  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 5)
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 6)
   const state = store.read()
   const [paidInv, openInv, zeroPaidInv, draftInv] = state.invoices
   assert.equal(paidInv.paidAt, '2026-01-20')
@@ -397,7 +397,7 @@ test('upgrades populated v3 schema cleanly to v4 preserving payments, budgets, l
 
   const store = new Store(storage)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
-  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 5)
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 6)
 
   const state = store.read()
   assert.equal(state.revision, 22)
@@ -867,7 +867,7 @@ test('backup v5 restores all records and settings once, rejects bad references, 
 
   const backup = store.backup()
   assert.equal(backup.format, 'wavebook.backup')
-  assert.equal(backup.version, 6)
+  assert.equal(backup.version, 7)
   assert.equal(backup.estimates.length, 2)
   assert.equal(backup.recurringSchedules.length, 1)
   assert.equal(backup.recurringRuns.length, 1)
@@ -1137,7 +1137,7 @@ test('payment dates default locally, replay idempotently, handle edge cases, $0 
     version: 3 as const,
     revision: 12,
     invoiceSeq: 4,
-    clients: store.read().clients,
+    clients: store.read().clients.map(({ activePortalLink: _a, ...c }) => c),
     projects: store.read().projects.map(({ budgetType: _bt, budgetValue: _bv, ...p }) => p),
     services: store.read().services,
     entries: [],
@@ -1147,6 +1147,10 @@ test('payment dates default locally, replay idempotently, handle edge cases, $0 
       defaultEstimateValidDays: _ev,
       defaultMileageUnit: _mu,
       defaultMileageRateMills: _mr,
+      defaultPaymentUrl: _pu,
+      emailFrom: _ef,
+      emailReplyTo: _er,
+      reminders: _rem,
       ...legacy
     }) => legacy)(store.read().billing),
     invoices: [
@@ -1740,7 +1744,7 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
 
   // Backup round-trip + v4 -> v6 upgrade + estimateSeq clamping on restore (S8).
   const snap = store.backup()
-  assert.equal(snap.version, 6)
+  assert.equal(snap.version, 7)
   assert.equal(snap.estimateSeq, 6)
   const restoredSnap = new Store(memoryStorage())
   restoredSnap.restore({ ...snap, estimateSeq: 1 })
@@ -2025,7 +2029,7 @@ test('upgrades populated literal v4 schema cleanly to v5 and enforces SQLite exp
 
   const store = new Store(storage)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
-  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 5)
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 6)
 
   const state = store.read()
   assert.equal(state.revision, 31)
@@ -2480,7 +2484,7 @@ test('expenses support mileage rateMills, category normalization, partial locks,
 
   // Backup v6 round-trip and isolated rejection mutation tests (B7, P1-N1).
   const b6 = store.backup()
-  assert.equal(b6.version, 6)
+  assert.equal(b6.version, 7)
   assert.equal(b6.expenses.length, 104)
   const expMutations: [string, RegExp, (b: Backup) => void][] = [
     [
@@ -2607,6 +2611,10 @@ test('expenses support mileage rateMills, category normalization, partial locks,
     clientId,
     client: 'Office',
     status: 'draft',
+    paymentLinkMode: 'inherit',
+    paymentUrl: '',
+    remindersPaused: false,
+    consumedReminders: [],
     currency: 'USD',
     showHours: true,
     business: '',
@@ -2895,7 +2903,7 @@ test('expenses support mileage rateMills, category normalization, partial locks,
   const restoredV5 = new Store(memoryStorage())
   restoredV5.restore(frozenV5)
   const v5State = restoredV5.read()
-  assert.equal(restoredV5.backup().version, 6)
+  assert.equal(restoredV5.backup().version, 7)
   assert.deepEqual(v5State.expenses, [])
   assert.equal(v5State.billing.defaultMileageUnit, 'mi')
   assert.equal(v5State.billing.defaultMileageRateMills, null)

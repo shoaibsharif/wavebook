@@ -1,0 +1,222 @@
+import { money } from './invoice'
+import type { BillingProfile, Estimate, Invoice } from './types'
+
+export const MAX_MAILTO_LENGTH = 1800
+export const MAX_EMAIL_SUBJECT_LENGTH = 200
+export const MAX_EMAIL_BODY_LENGTH = 10_000
+
+const FORBIDDEN_HEADER_RE = /[\p{Cc}\u2028\u2029]/u
+const BARE_EMAIL_FORBIDDEN_RE = /[\p{Cc}\s\u2028\u2029,;<>?&]/u
+const BARE_EMAIL_SHAPE_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+export function hasForbiddenHeaderChars(value: string): boolean {
+  return FORBIDDEN_HEADER_RE.test(value)
+}
+
+export function isValidBareEmail(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 320) return false
+  if (BARE_EMAIL_FORBIDDEN_RE.test(trimmed)) return false
+  return BARE_EMAIL_SHAPE_RE.test(trimmed)
+}
+
+export function sanitizeEmailHeaderText(raw: string, maxLen = MAX_EMAIL_SUBJECT_LENGTH): string {
+  return raw
+    .replace(/[\p{Cc}\u2028\u2029]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen)
+}
+
+export function sanitizeDisplayName(raw: string): string {
+  return raw
+    .replace(/[\p{Cc}\u2028\u2029"<>\\,;]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80)
+}
+
+export function formatFromHeader(displayName: string, bareEmail: string): string {
+  const email = bareEmail.trim()
+  if (!isValidBareEmail(email)) throw new Error('Invalid sender email address')
+  const name = sanitizeDisplayName(displayName)
+  const header = name ? `${name} <${email}>` : email
+  if (hasForbiddenHeaderChars(header)) throw new Error('Invalid sender header')
+  return header
+}
+
+export function normalizeEmailBody(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u2028\u2029]/g, '\n')
+    .replace(/\p{Cc}/gu, (ch) => (ch === '\n' || ch === '\t' ? ch : ''))
+    .trim()
+}
+
+export function buildMailtoHref({ to, subject, body }: { to: string; subject: string; body: string }): {
+  href: string
+  tooLong: boolean
+} {
+  const cleanTo = to.trim()
+  const recipient = cleanTo && isValidBareEmail(cleanTo) ? cleanTo : ''
+  const cleanSubject = sanitizeEmailHeaderText(subject)
+  const cleanBody = normalizeEmailBody(body).replaceAll('\n', '\r\n')
+  const params: string[] = []
+  if (cleanSubject) params.push('subject=' + encodeURIComponent(cleanSubject))
+  if (cleanBody) params.push('body=' + encodeURIComponent(cleanBody))
+  const query = params.length ? '?' + params.join('&') : ''
+  const href = `mailto:${recipient}${query}`
+  return { href, tooLong: href.length > MAX_MAILTO_LENGTH }
+}
+
+function senderLabel(
+  billing: Pick<BillingProfile, 'businessName' | 'businessDetails'>,
+  docBusiness?: string,
+) {
+  const fromProfile = billing.businessName.trim()
+  if (fromProfile) return sanitizeEmailHeaderText(fromProfile, 80)
+  const firstLine = (docBusiness || billing.businessDetails || '').trim().split(/\r?\n/, 1)[0] ?? ''
+  return sanitizeEmailHeaderText(firstLine, 80)
+}
+
+function formatIsoDate(iso: string): string {
+  if (!iso) return ''
+  try {
+    return new Date(iso.slice(0, 10)).toLocaleDateString('en-US', { dateStyle: 'medium', timeZone: 'UTC' })
+  } catch {
+    return iso
+  }
+}
+
+export function buildInvoiceEmailDraft({
+  invoice,
+  billing,
+  shareUrl,
+  paymentUrl,
+}: {
+  invoice: Pick<
+    Invoice,
+    | 'number'
+    | 'client'
+    | 'currency'
+    | 'amountCents'
+    | 'paidTotalCents'
+    | 'balanceDueCents'
+    | 'design'
+    | 'business'
+  >
+  billing: Pick<BillingProfile, 'businessName' | 'businessDetails'>
+  shareUrl?: string
+  paymentUrl?: string
+}): { subject: string; body: string } {
+  const num = sanitizeEmailHeaderText(invoice.number || invoice.design.customNumber || 'Invoice', 60)
+  const sender = senderLabel(billing, invoice.business)
+  const subject = sanitizeEmailHeaderText(sender ? `Invoice ${num} from ${sender}` : `Invoice ${num}`)
+  const balance = money(invoice.balanceDueCents, invoice.currency)
+  const total = money(invoice.amountCents, invoice.currency)
+  const due = invoice.design.dueDate ? formatIsoDate(invoice.design.dueDate) : ''
+  const lines: string[] = []
+  lines.push(invoice.client ? `Hi ${sanitizeEmailHeaderText(invoice.client, 120)},` : 'Hello,')
+  lines.push('')
+  if (shareUrl) {
+    lines.push(`View invoice ${num}: ${shareUrl}`)
+    lines.push('')
+  }
+  if (invoice.paidTotalCents > 0 && invoice.balanceDueCents > 0) {
+    lines.push(
+      `Invoice ${num} has a remaining balance of ${balance} (total ${total})${due ? `, due ${due}` : ''}.`,
+    )
+  } else if (invoice.balanceDueCents === 0) {
+    lines.push(`Invoice ${num} (${total}) is paid in full.`)
+  } else {
+    lines.push(`Invoice ${num} for ${balance}${due ? ` is due on ${due}` : ' is ready'}.`)
+  }
+  if (paymentUrl && invoice.balanceDueCents > 0) {
+    lines.push(`Pay online: ${paymentUrl}`)
+  }
+  lines.push('')
+  lines.push('Thank you,')
+  if (sender) lines.push(sender)
+  return { subject, body: lines.join('\n') }
+}
+
+export function buildEstimateEmailDraft({
+  estimate,
+  billing,
+  shareUrl,
+}: {
+  estimate: Pick<Estimate, 'number' | 'client' | 'currency' | 'amountCents' | 'design' | 'business'>
+  billing: Pick<BillingProfile, 'businessName' | 'businessDetails'>
+  shareUrl?: string
+}): { subject: string; body: string } {
+  const num = sanitizeEmailHeaderText(estimate.number || estimate.design.customNumber || 'Estimate', 60)
+  const sender = senderLabel(billing, estimate.business)
+  const subject = sanitizeEmailHeaderText(sender ? `Estimate ${num} from ${sender}` : `Estimate ${num}`)
+  const total = money(estimate.amountCents, estimate.currency)
+  const validUntil = estimate.design.dueDate ? formatIsoDate(estimate.design.dueDate) : ''
+  const lines: string[] = []
+  lines.push(estimate.client ? `Hi ${sanitizeEmailHeaderText(estimate.client, 120)},` : 'Hello,')
+  lines.push('')
+  if (shareUrl) {
+    lines.push(`Review and respond to estimate ${num}: ${shareUrl}`)
+    lines.push('')
+  }
+  lines.push(
+    `Estimate ${num} for ${total} is ready for your review${validUntil ? ` (valid until ${validUntil})` : ''}.`,
+  )
+  lines.push('')
+  lines.push('Please let me know if you have any questions.')
+  if (sender) {
+    lines.push('')
+    lines.push(sender)
+  }
+  return { subject, body: lines.join('\n') }
+}
+
+export function buildOverdueReminderEmail({
+  invoice,
+  billing,
+  balanceDueCents,
+  daysOverdue,
+  paymentUrl,
+}: {
+  invoice: Pick<Invoice, 'number' | 'client' | 'currency' | 'details' | 'design' | 'business'>
+  billing: Pick<BillingProfile, 'businessName' | 'businessDetails'>
+  balanceDueCents: number
+  daysOverdue: number
+  paymentUrl?: string
+}): { subject: string; text: string } {
+  const num = sanitizeEmailHeaderText(invoice.number || 'Invoice', 60)
+  const sender = senderLabel(billing, invoice.business)
+  const subject = sanitizeEmailHeaderText(
+    sender ? `Friendly reminder: Invoice ${num} from ${sender}` : `Friendly reminder: Invoice ${num}`,
+  )
+  if (hasForbiddenHeaderChars(subject)) {
+    throw new Error('Reminder subject contains invalid characters')
+  }
+  const amount = money(balanceDueCents, invoice.currency)
+  const due = formatIsoDate(invoice.design.dueDate)
+  const dayWord = daysOverdue === 1 ? '1 day' : `${daysOverdue} days`
+  const lines: string[] = []
+  lines.push(invoice.client ? `Hi ${sanitizeEmailHeaderText(invoice.client, 120)},` : 'Hello,')
+  lines.push('')
+  lines.push(
+    `This is a gentle reminder that invoice ${num} has an open balance of ${amount} and was due on ${due} (${dayWord} past due).`,
+  )
+  if (paymentUrl) {
+    lines.push('')
+    lines.push(`Pay online: ${paymentUrl}`)
+  }
+  const cleanDetails = normalizeEmailBody(invoice.details)
+  if (cleanDetails) {
+    lines.push('')
+    lines.push('Payment instructions:')
+    lines.push(cleanDetails.slice(0, 2000))
+  }
+  lines.push('')
+  lines.push('If you have already sent payment, please disregard this note.')
+  lines.push('')
+  lines.push('Thank you,')
+  if (sender) lines.push(sender)
+  return { subject, text: normalizeEmailBody(lines.join('\n')) }
+}

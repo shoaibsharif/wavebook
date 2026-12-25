@@ -248,7 +248,12 @@ export async function tools(request: Request, store: Store, write: boolean, cons
       inputSchema: { includeArchived },
     },
     ({ includeArchived }) =>
-      result({ clients: store.read().clients.filter((c) => includeArchived || !c.archived) }),
+      result({
+        clients: store
+          .read()
+          .clients.filter((c) => includeArchived || !c.archived)
+          .map(({ activePortalLink: _activePortalLink, ...client }) => client),
+      }),
   )
   server.registerTool(
     'list_projects',
@@ -336,7 +341,13 @@ export async function tools(request: Request, store: Store, write: boolean, cons
       if (!invoice) return failure('Invoice not found.')
       const design = resolveInvoiceDesign(invoice)
       const latestPaymentNote = [...invoice.payments].reverse().find((p) => p.note.trim().length > 0)?.note
-      const { expenseIds, ...rest } = invoice
+      const {
+        expenseIds,
+        paymentLinkMode: _paymentLinkMode,
+        paymentUrl: _paymentUrl,
+        remindersPaused: _remindersPaused,
+        ...rest
+      } = invoice
       const sanitizedDesign = v2
         ? withoutLogo(design)
         : withoutLogo({
@@ -361,7 +372,13 @@ export async function tools(request: Request, store: Store, write: boolean, cons
     'get_billing_profile',
     { description: 'Get saved billing defaults and logo availability.', inputSchema: {} },
     () => {
-      const profile = withoutLogo(store.read().billing)
+      const {
+        defaultPaymentUrl: _defaultPaymentUrl,
+        emailFrom: _emailFrom,
+        emailReplyTo: _emailReplyTo,
+        reminders: _reminders,
+        ...profile
+      } = withoutLogo(store.read().billing)
       if (v2) return result(profile)
       const { defaultMileageUnit: _u, defaultMileageRateMills: _r, ...v1Profile } = profile
       return result(v1Profile)

@@ -88,6 +88,71 @@ export function invoicePaymentSummary(
 }
 
 export type MileageUnit = 'mi' | 'km'
+export type PaymentLinkMode = 'inherit' | 'none' | 'custom'
+
+export type ReminderSettings = {
+  enabled: boolean
+  activeFrom: string
+  daysAfterDue: number[]
+  sendHourLocal: number
+}
+
+export const DEFAULT_REMINDERS: Readonly<ReminderSettings> = {
+  enabled: false,
+  activeFrom: '',
+  daysAfterDue: [3, 14, 30],
+  sendHourLocal: 9,
+}
+
+const PAYMENT_URL_FORBIDDEN_RE = /[\p{Cc}\s\u2028\u2029]/u
+export const MAX_PAYMENT_URL_LENGTH = 2048
+
+/**
+ * Parses and normalizes an optional payment URL.
+ * Empty string is valid (unset). Non-empty values must start with literal `https://`,
+ * contain no control/whitespace chars or credentials, and stay <= 2048 chars after normalization.
+ */
+export function parsePaymentUrl(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (trimmed.length > MAX_PAYMENT_URL_LENGTH) return null
+  if (PAYMENT_URL_FORBIDDEN_RE.test(trimmed)) return null
+  if (!trimmed.startsWith('https://')) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:') return null
+    if (!parsed.hostname || parsed.username !== '' || parsed.password !== '') return null
+    if (parsed.href.length > MAX_PAYMENT_URL_LENGTH) return null
+    return parsed.href
+  } catch {
+    return null
+  }
+}
+
+export function safePaymentUrl(raw: string | undefined): string | null {
+  if (!raw) return null
+  const normalized = parsePaymentUrl(raw)
+  return normalized ? normalized : null
+}
+
+export function paymentUrlHost(url: string): string {
+  try {
+    return new URL(url).hostname
+  } catch {
+    return ''
+  }
+}
+
+export function resolveInvoicePaymentUrl(
+  invoice: Pick<Invoice, 'status' | 'paymentLinkMode' | 'paymentUrl' | 'amountCents' | 'payments'>,
+  billing: Pick<BillingProfile, 'defaultPaymentUrl'>,
+): string | undefined {
+  if (invoice.status !== 'issued') return undefined
+  if (invoicePaymentSummary(invoice).balanceDueCents <= 0) return undefined
+  if (invoice.paymentLinkMode === 'none') return undefined
+  const raw = invoice.paymentLinkMode === 'custom' ? invoice.paymentUrl : billing.defaultPaymentUrl
+  return safePaymentUrl(raw) ?? undefined
+}
 
 export type InvoiceLineItem = {
   id: string
@@ -133,6 +198,10 @@ export type BillingProfile = {
   defaultTaxLabel: string
   defaultTaxRate: number
   defaultTaxNumber: string
+  defaultPaymentUrl: string
+  emailFrom: string
+  emailReplyTo: string
+  reminders: ReminderSettings
 }
 
 export const DEFAULT_BILLING: Readonly<BillingProfile> = {
@@ -158,6 +227,10 @@ export const DEFAULT_BILLING: Readonly<BillingProfile> = {
   defaultTaxLabel: 'Tax',
   defaultTaxRate: 0,
   defaultTaxNumber: '',
+  defaultPaymentUrl: '',
+  emailFrom: '',
+  emailReplyTo: '',
+  reminders: { ...DEFAULT_REMINDERS, daysAfterDue: [...DEFAULT_REMINDERS.daysAfterDue] },
 }
 
 export type InvoiceDesign = {

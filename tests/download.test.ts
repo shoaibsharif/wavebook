@@ -101,6 +101,9 @@ test('internal invoice prints client-facing fields and labels with no branding, 
     expenseIds: [],
     payments: [],
     activeLink: true,
+    paymentLinkMode: 'inherit',
+    paymentUrl: '',
+    remindersPaused: false,
   }
   const { text, pages } = await render(invoice)
   assert.equal(pages, 1)
@@ -216,6 +219,9 @@ test('partially paid invoice PDF shows Amount Paid, Balance Due, and payment his
     entryIds: [],
     expenseIds: [],
     activeLink: true,
+    paymentLinkMode: 'inherit',
+    paymentUrl: '',
+    remindersPaused: false,
     paidTotalCents: 5000,
     balanceDueCents: 10000,
     payments: [
@@ -326,6 +332,8 @@ test('landscape business PDF repeats headers and plain footers across long rows 
       invoices: [],
       estimates: [],
       recurringSchedules: [],
+      emailDeliveries: [],
+      capabilities: { emailConfigured: false, envEmailFrom: '', emailHealth: {} },
       revision: 1,
       billing: { ...billing, businessName: 'Northwind' },
       expenses: [],
@@ -440,6 +448,9 @@ test('bulkInvoicesZip creates valid ZIP, reports partial failures, and downloads
     expenseIds: [],
     payments: [],
     activeLink: false,
+    paymentLinkMode: 'inherit',
+    paymentUrl: '',
+    remindersPaused: false,
   }
   const inv2: Invoice = { ...inv1, id: 'inv-2', number: 'INV-0002' }
   const inv3: Invoice = { ...inv1, id: 'inv-3', number: 'INV-0003' }
@@ -562,6 +573,9 @@ test('Profit & Loss PDF renders 4-col and 5-col comparison modes with subtitleNo
     entryIds: [],
     expenseIds: [],
     activeLink: false,
+    paymentLinkMode: 'inherit',
+    paymentUrl: '',
+    remindersPaused: false,
     paidTotalCents: 100000,
     balanceDueCents: 0,
     amountCents: 100000,
@@ -599,6 +613,8 @@ test('Profit & Loss PDF renders 4-col and 5-col comparison modes with subtitleNo
     invoices: [paidInv, prevInv],
     estimates: [],
     recurringSchedules: [],
+    emailDeliveries: [],
+    capabilities: { emailConfigured: false, envEmailFrom: '', emailHealth: {} },
     revision: 1,
     billing: { ...billing, businessName: 'Northwind' },
     expenses: [
@@ -722,6 +738,8 @@ test('Expense Details PDF wraps and caps long descriptions, repeats headers, and
       invoices: [],
       estimates: [],
       recurringSchedules: [],
+      emailDeliveries: [],
+      capabilities: { emailConfigured: false, envEmailFrom: '', emailHealth: {} },
       revision: 1,
       billing: { ...billing, businessName: 'Northwind' },
     },
@@ -775,6 +793,8 @@ test('Expense Details PDF handles long unspaced CJK with fullwidth forms and kee
       invoices: [],
       estimates: [],
       recurringSchedules: [],
+      emailDeliveries: [],
+      capabilities: { emailConfigured: false, envEmailFrom: '', emailHealth: {} },
       revision: 1,
       billing: { ...billing, businessName: 'Northwind' },
     },

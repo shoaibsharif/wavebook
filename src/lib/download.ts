@@ -5,7 +5,6 @@ import { drawBusinessReport } from './documents/analytics'
 import { loadFonts, type FontBytes } from './documents/fonts'
 import { drawEstimate, drawInvoice, type DrawOptions } from './documents/invoice'
 import type { DocumentEstimate, DocumentInvoice } from './documents/layout'
-import type { Invoice } from './types'
 import { createZip, safePdfFilename, type ZipEntry } from './zip'
 
 export async function invoicePdf(
@@ -36,33 +35,33 @@ export async function estimatePdf(
   return doc.save()
 }
 
-export type BulkZipResult = {
+export type BulkZipResult<T extends DocumentInvoice = DocumentInvoice> = {
   zip: Uint8Array | null
   succeeded: number
-  failed: { invoice: Invoice; label: string; error: string }[]
+  failed: { invoice: T; label: string; error: string }[]
   cancelled: boolean
 }
 
-export async function bulkInvoicesZip(
-  invoices: Invoice[],
+export async function bulkInvoicesZip<T extends DocumentInvoice>(
+  invoices: T[],
   today: string,
   options?: {
     signal?: AbortSignal
     onProgress?: (completed: number, total: number) => void
     renderPdf?: (
-      invoice: Invoice,
+      invoice: T,
       today: string,
       drawOpts: DrawOptions & { fonts: FontBytes },
     ) => Promise<Uint8Array>
   },
-): Promise<BulkZipResult> {
+): Promise<BulkZipResult<T>> {
   const total = invoices.length
   if (!total) return { zip: null, succeeded: 0, failed: [], cancelled: false }
   const fonts = await loadFonts()
   const logoBytesCache = new Map<string, Uint8Array>()
   const usedNames = new Set<string>()
   const entries: ZipEntry[] = []
-  const failed: BulkZipResult['failed'] = []
+  const failed: BulkZipResult<T>['failed'] = []
   const render = options?.renderPdf ?? invoicePdf
 
   for (let i = 0; i < total; i++) {

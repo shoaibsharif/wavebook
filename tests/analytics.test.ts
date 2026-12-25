@@ -28,7 +28,9 @@ const base: Workspace = {
   invoices: [],
   estimates: [],
   recurringSchedules: [],
+  emailDeliveries: [],
   billing: { ...billing, businessName: 'Studio' },
+  capabilities: { emailConfigured: false, envEmailFrom: '', emailHealth: {} },
   revision: 1,
 }
 function invoice(id: string, patch: Partial<Invoice> = {}): Invoice {
@@ -47,6 +49,9 @@ function invoice(id: string, patch: Partial<Invoice> = {}): Invoice {
     design: d,
     showHours: true,
     activeLink: false,
+    paymentLinkMode: 'inherit',
+    paymentUrl: '',
+    remindersPaused: false,
     entryIds: [],
     expenseIds: [],
     business: '',
