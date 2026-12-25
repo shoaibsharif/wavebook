@@ -171,7 +171,7 @@ export type ReminderFinalizeInput =
 export type ManualSendClaimResult =
   | { state: 'claimed'; deliveryId: string; claimId: string }
   | { state: 'replay_sent'; delivery: EmailDelivery }
-  | { state: 'conflict'; status: 409; error: string; delivery?: EmailDelivery }
+  | { state: 'conflict'; status: 409 | 429; error: string; delivery?: EmailDelivery }
 
 export const MAX_PORTAL_INVOICES = 200
 export const MAX_PORTAL_ESTIMATES = 50
@@ -1605,9 +1605,11 @@ export class Store {
     subject: string
     payloadSha256: string
     nowMs?: number
+    maxPerDay?: number
   }): ManualSendClaimResult {
     const nowMs = params.nowMs ?? Date.now()
     const nowIso = new Date(nowMs).toISOString()
+    const maxPerDay = params.maxPerDay ?? MANUAL_DAILY_EMAIL_LIMIT
     return this.storage.transactionSync(() => {
       const existing = this.one<{
         id: string
@@ -1685,6 +1687,14 @@ export class Store {
           existing.id,
         )
         return { state: 'claimed', deliveryId: existing.id, claimId }
+      }
+
+      if (this.countManualEmailsToday(nowMs) >= maxPerDay) {
+        return {
+          state: 'conflict',
+          status: 429,
+          error: `Daily email limit of ${maxPerDay} reached. Try again tomorrow.`,
+        }
       }
 
       const deliveryId = newId()
@@ -2218,9 +2228,10 @@ export class Store {
         } else {
           this.q(
             `UPDATE wb_invoice_reminders
-             SET attempt_count=?, had_ambiguous_attempt=1, claim_id=NULL, next_attempt_at=NULL, last_error=?
+             SET attempt_count=?, had_ambiguous_attempt=1, claim_id=NULL, next_attempt_at=?, last_error=?
              WHERE id=? AND claim_id=? AND status='pending'`,
             Math.max(1, claim.attemptCount - 1),
+            nowIso,
             outcome.error,
             claim.id,
             claim.claimId,

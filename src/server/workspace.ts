@@ -13,6 +13,8 @@ import { Store, InputError } from './store'
 import { MCP_CONSENT_VERSION } from '../lib/types'
 import { tools } from './mcp'
 import { ownerRecovery } from './recovery'
+import { resendTransport, resolveEmailSender, resolveResendBaseUrl, sendManualEmail } from './email'
+import { runDueReminders } from './reminders'
 
 function authFor(env: Env, storage: DurableObjectStorage, setup = false) {
   const config = options(env.WAVEBOOK_ORIGIN)
@@ -56,6 +58,8 @@ const authRoutes = new Set([
   'oauth2/public-client',
 ])
 const MAX_SAFE_ALARM_MS = Date.UTC(2150, 0, 1)
+const ALARM_FLOOR_MS = 60_000
+const MAX_ALARM_BACKOFF_MS = 3_600_000
 const rearmOps = new Set([
   'createRecurring',
   'updateRecurring',
@@ -63,6 +67,14 @@ const rearmOps = new Set([
   'runRecurringNow',
   'deleteRecurring',
   'editClient',
+  'updateBilling',
+  'issueInvoice',
+  'editDraft',
+  'discardInvoice',
+  'markSent',
+  'recordPayment',
+  'deletePayment',
+  'setInvoiceRemindersPaused',
 ])
 
 export class WorkspaceObject extends DurableObject<Env> {
@@ -70,6 +82,10 @@ export class WorkspaceObject extends DurableObject<Env> {
   private auth: ReturnType<typeof authFor>
   private timeZone: string
   private estimateRespondHits = new Map<string, { count: number; resetAt: number }>()
+  private manualSendWindow = { count: 0, resetAt: 0 }
+  private alarmRunning = false
+  private alarmRunCount = 0
+  private lastAlarmRunAt = 0
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -85,25 +101,34 @@ export class WorkspaceObject extends DurableObject<Env> {
     this.timeZone = env.WAVEBOOK_TIMEZONE || 'UTC'
     this.store = new Store(storage, this.timeZone)
     this.auth = authFor(env, storage)
-    // Re-arm active alarms if the deployed workspace timezone changed.
-    try {
-      const savedTz = this.store.alarmTimeZone()
-      if (savedTz !== this.timeZone && this.store.nextWakeAt(Date.now()) !== null) {
-        void this.ctx.blockConcurrencyWhile(async () => {
-          try {
-            await this.rearm()
-          } catch (err) {
-            console.error('Workspace alarm init failed', err instanceof Error ? err.message : err)
-          }
-        })
+    // Reconcile DO alarm on startup so timezone changes or newly added RESEND_API_KEY arm without waiting for a write.
+    void this.ctx.blockConcurrencyWhile(async () => {
+      try {
+        const nowMs = Date.now()
+        const emailReady = this.emailSender().ready
+        const wakeAt = this.store.nextWakeAt(nowMs, { emailReady })
+        const current = await this.ctx.storage.getAlarm()
+        const savedTz = this.store.alarmTimeZone()
+        const desired = wakeAt !== null ? Math.min(Math.max(wakeAt, nowMs + 1_000), MAX_SAFE_ALARM_MS) : null
+        const needsUpdate =
+          savedTz !== this.timeZone ||
+          (desired === null && current !== null) ||
+          (desired !== null && (current === null || Math.abs(current - desired) > 1_000))
+        if (needsUpdate) {
+          await this.rearm()
+        }
+      } catch (err) {
+        console.error('Workspace alarm init failed', err instanceof Error ? err.message : err)
       }
-    } catch (err) {
-      console.error('Workspace alarm check failed', err instanceof Error ? err.message : err)
-    }
+    })
   }
 
   private get owner() {
     return this.ctx.storage.sql.exec('SELECT id FROM user LIMIT 1').toArray()[0]
+  }
+
+  private emailSender() {
+    return resolveEmailSender(this.store.billingProfile(), this.env)
   }
 
   private allowEstimateRespond(digest: string): boolean {
@@ -123,16 +148,42 @@ export class WorkspaceObject extends DurableObject<Env> {
     return true
   }
 
+  private allowManualSendBurst(): boolean {
+    const now = Date.now()
+    if (this.manualSendWindow.resetAt <= now) {
+      this.manualSendWindow = { count: 1, resetAt: now + 60_000 }
+      return true
+    }
+    if (this.manualSendWindow.count >= 20) return false
+    this.manualSendWindow.count++
+    return true
+  }
+
   /** Single call site managing the Durable Object's alarm across all scheduled job sources. */
-  private async rearm(options?: { zeroWorkGuard?: boolean; skipGetAlarm?: boolean }) {
+  private async rearm(options?: {
+    fromAlarm?: boolean
+    zeroWorkGuard?: boolean
+    skipGetAlarm?: boolean
+    immediateForTest?: boolean
+  }) {
     const nowMs = Date.now()
-    const wakeAt = this.store.nextWakeAt(nowMs)
+    if (options?.immediateForTest) {
+      await this.ctx.storage.setAlarm(nowMs)
+      return
+    }
+    const emailReady = this.emailSender().ready
+    const wakeAt = this.store.nextWakeAt(nowMs, { emailReady })
     if (options?.skipGetAlarm) {
       if (wakeAt === null) {
         await this.ctx.storage.deleteAlarm()
         return
       }
-      const floor = options.zeroWorkGuard && wakeAt <= nowMs ? nowMs + 60_000 : nowMs + 1_000
+      const backoff = this.store.alarmBackoff()
+      let floor =
+        options.fromAlarm || (options.zeroWorkGuard && wakeAt <= nowMs)
+          ? nowMs + ALARM_FLOOR_MS
+          : nowMs + 1_000
+      if (backoff.nextAllowedAtMs > floor) floor = backoff.nextAllowedAtMs
       const desiredMs = Math.min(Math.max(wakeAt, floor), MAX_SAFE_ALARM_MS)
       if (this.store.alarmTimeZone() !== this.timeZone) {
         this.store.setAlarmTimeZone(this.timeZone)
@@ -145,7 +196,12 @@ export class WorkspaceObject extends DurableObject<Env> {
       if (current !== null) await this.ctx.storage.deleteAlarm()
       return
     }
-    const floor = options?.zeroWorkGuard && wakeAt <= nowMs ? nowMs + 60_000 : nowMs + 1_000
+    const backoff = this.store.alarmBackoff()
+    let floor =
+      options?.fromAlarm || (options?.zeroWorkGuard && wakeAt <= nowMs)
+        ? nowMs + ALARM_FLOOR_MS
+        : nowMs + 1_000
+    if (backoff.nextAllowedAtMs > floor) floor = backoff.nextAllowedAtMs
     const desiredMs = Math.min(Math.max(wakeAt, floor), MAX_SAFE_ALARM_MS)
     if (current === null || Math.abs(current - desiredMs) > 1_000) {
       await this.ctx.storage.setAlarm(desiredMs)
@@ -158,10 +214,13 @@ export class WorkspaceObject extends DurableObject<Env> {
   private async repairAlarmIfNeeded() {
     try {
       const nowMs = Date.now()
-      const wakeAt = this.store.nextWakeAt(nowMs)
+      const emailReady = this.emailSender().ready
+      const wakeAt = this.store.nextWakeAt(nowMs, { emailReady })
       if (wakeAt === null) return
       const current = await this.ctx.storage.getAlarm()
-      const target = Math.min(Math.max(wakeAt, nowMs + 1_000), MAX_SAFE_ALARM_MS)
+      const backoff = this.store.alarmBackoff()
+      const floor = Math.max(nowMs + 1_000, backoff.nextAllowedAtMs)
+      const target = Math.min(Math.max(wakeAt, floor), MAX_SAFE_ALARM_MS)
       if (current === null || current > target + 1_000) {
         await this.rearm()
       }
@@ -171,8 +230,58 @@ export class WorkspaceObject extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
-    const result = this.store.runDueJobs(Date.now())
-    await this.rearm({ zeroWorkGuard: result.processed === 0 && !result.hasMore })
+    if (this.alarmRunning) return
+    this.alarmRunning = true
+    let hadError = false
+    let processed = 0
+    let hasMore = false
+    try {
+      try {
+        const recurring = this.store.runDueJobs(Date.now())
+        processed += recurring.processed
+        hasMore = hasMore || recurring.hasMore
+      } catch (err) {
+        hadError = true
+        console.error('Recurring alarm failed', err instanceof Error ? err.message : err)
+      }
+
+      try {
+        const sender = this.emailSender()
+        if (sender.ready) {
+          const baseUrl = resolveResendBaseUrl(this.env)
+          const transport = resendTransport({ apiKey: sender.apiKey, baseUrl })
+          const reminders = await runDueReminders(
+            this.store,
+            transport,
+            { fromEmail: sender.fromEmail, replyTo: sender.replyTo || undefined },
+            Date.now(),
+          )
+          processed += reminders.processed
+          hasMore = hasMore || reminders.hasMore
+        }
+      } catch (err) {
+        hadError = true
+        console.error('Reminder alarm failed', err instanceof Error ? err.message : err)
+      }
+
+      const prevBackoff = this.store.alarmBackoff()
+      if (hadError) {
+        const streak = prevBackoff.streak + 1
+        const delayMs = Math.min(MAX_ALARM_BACKOFF_MS, ALARM_FLOOR_MS * 2 ** (streak - 1))
+        this.store.setAlarmBackoff({ streak, nextAllowedAtMs: Date.now() + delayMs })
+      } else if (prevBackoff.streak > 0 || prevBackoff.nextAllowedAtMs > 0) {
+        this.store.setAlarmBackoff({ streak: 0, nextAllowedAtMs: 0 })
+      }
+    } finally {
+      this.lastAlarmRunAt = Date.now()
+      this.alarmRunCount++
+      this.alarmRunning = false
+      try {
+        await this.rearm({ fromAlarm: true, zeroWorkGuard: processed === 0 && !hasMore })
+      } catch (err) {
+        console.error('Workspace alarm rearm failed', err instanceof Error ? err.message : err)
+      }
+    }
   }
 
   async fetch(req: Request): Promise<Response> {
@@ -322,6 +431,27 @@ export class WorkspaceObject extends DurableObject<Env> {
       }
       return fail('Not found.', 404)
     }
+    if (path.startsWith('/api/portal/')) {
+      const rest = path.slice('/api/portal/'.length)
+      if (req.method === 'GET' && !rest.includes('/')) {
+        const portal = await this.store.publicClientPortal(rest)
+        return portal ? Response.json(portal) : fail('This client portal is no longer available.', 404)
+      }
+      if (post && rest.endsWith('/respond')) {
+        if (req.headers.get('origin') !== origin || !isJsonContentType(req))
+          return fail('Invalid origin or content type.', 403)
+        const token = rest.slice(0, -'/respond'.length)
+        if (token.includes('/')) return fail('This client portal is no longer available.', 404)
+        const result = await this.store.respondClientPortalEstimate(token, await req.json(), (digest) =>
+          this.allowEstimateRespond(digest),
+        )
+        if (result.status === 200) return Response.json(result.portal)
+        if (result.status === 409)
+          return Response.json({ error: result.error, portal: result.portal }, { status: 409 })
+        return fail(result.error, result.status)
+      }
+      return fail('Not found.', 404)
+    }
     if (path === '/api/status' && req.method === 'GET') {
       const session = await this.auth.api.getSession({ headers: req.headers })
       return Response.json({
@@ -361,7 +491,13 @@ export class WorkspaceObject extends DurableObject<Env> {
       if (path === '/api/revision') return Response.json(this.store.revision)
       if (path === '/api/workspace') {
         await this.repairAlarmIfNeeded()
-        return Response.json(this.store.read())
+        const sender = this.emailSender()
+        return Response.json(
+          this.store.read({
+            emailConfigured: sender.emailConfigured,
+            envEmailFrom: sender.envEmailFrom,
+          }),
+        )
       }
       if (path === '/api/connections')
         return Response.json(
@@ -378,6 +514,14 @@ export class WorkspaceObject extends DurableObject<Env> {
         return Response.json(this.store.backup(), {
           headers: { 'Content-Disposition': 'attachment; filename="backup-wavebook.json"' },
         })
+      if (path === '/api/test/alarm-state' && this.env.WORKSPACE_ID.startsWith('test-')) {
+        return Response.json({
+          runCount: this.alarmRunCount,
+          lastRunAt: this.lastAlarmRunAt,
+          running: this.alarmRunning,
+          nextAlarm: await this.ctx.storage.getAlarm(),
+        })
+      }
     }
     if (post) {
       if (path === '/api/run') {
@@ -387,6 +531,29 @@ export class WorkspaceObject extends DurableObject<Env> {
           await this.rearm({ skipGetAlarm: true })
         }
         return Response.json(outcome)
+      }
+      if (path === '/api/send-email') {
+        if (!this.allowManualSendBurst()) {
+          return fail('Too many email requests. Please wait a minute before sending more.', 429)
+        }
+        const sender = this.emailSender()
+        let baseUrl: string
+        try {
+          baseUrl = resolveResendBaseUrl(this.env)
+        } catch (err) {
+          return fail(err instanceof Error ? err.message : 'Invalid email transport configuration.', 500)
+        }
+        const transport = resendTransport({ apiKey: sender.apiKey, baseUrl })
+        const result = await sendManualEmail({
+          store: this.store,
+          transport,
+          sender,
+          rawBody: await req.json(),
+        })
+        if (result.status === 200) {
+          await this.rearm({ skipGetAlarm: true })
+        }
+        return Response.json(result.body, { status: result.status })
       }
       if (path === '/api/restore') {
         this.store.restore(await req.json())
@@ -398,6 +565,11 @@ export class WorkspaceObject extends DurableObject<Env> {
         sql.exec('DELETE FROM oauth_client WHERE client_id=?', id)
         this.store.clearMcpConsent(id)
         return Response.json({ ok: true })
+      }
+      if (path === '/api/test/alarm' && this.env.WORKSPACE_ID.startsWith('test-')) {
+        const runCountBefore = this.alarmRunCount
+        await this.rearm({ immediateForTest: true })
+        return Response.json({ ok: true, scheduledAt: Date.now(), runCountBefore })
       }
     }
     return fail('Not found.', 404)

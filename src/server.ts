@@ -16,29 +16,40 @@ export interface Env {
   WAVEBOOK_SETUP_KEY?: string
   WAVEBOOK_RECOVERY?: string
   WAVEBOOK_TIMEZONE?: string
+  RESEND_API_KEY?: string
+  WAVEBOOK_EMAIL_FROM?: string
+  WAVEBOOK_RESEND_URL?: string
 }
 
 const PUBLIC_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/
 const MAX_PUBLIC_RESPOND_BYTES = 8_192
-const ipHits = new Map<string, { count: number; resetAt: number }>()
+const publicReadIpHits = new Map<string, { count: number; resetAt: number }>()
+const publicWriteIpHits = new Map<string, { count: number; resetAt: number }>()
 
-function allowPublicIp(request: Request): boolean {
+function allowPublicIpBucket(
+  bucket: Map<string, { count: number; resetAt: number }>,
+  limit: number,
+  request: Request,
+): boolean {
   const now = Date.now()
-  if (ipHits.size > 500) {
-    for (const [key, entry] of ipHits) {
-      if (entry.resetAt <= now) ipHits.delete(key)
+  if (bucket.size > 500) {
+    for (const [key, entry] of bucket) {
+      if (entry.resetAt <= now) bucket.delete(key)
     }
   }
   const key = request.headers.get('cf-connecting-ip') || 'local'
-  const entry = ipHits.get(key)
+  const entry = bucket.get(key)
   if (!entry || entry.resetAt <= now) {
-    ipHits.set(key, { count: 1, resetAt: now + 60_000 })
+    bucket.set(key, { count: 1, resetAt: now + 60_000 })
     return true
   }
-  if (entry.count >= 30) return false
+  if (entry.count >= limit) return false
   entry.count++
   return true
 }
+
+const allowPublicReadIp = (request: Request) => allowPublicIpBucket(publicReadIpHits, 120, request)
+const allowPublicWriteIp = (request: Request) => allowPublicIpBucket(publicWriteIpHits, 30, request)
 
 function isJsonMediaType(header: string | null) {
   return !!header && header.split(';', 1)[0].trim().toLowerCase() === 'application/json'
@@ -48,8 +59,10 @@ function isPublicSharePath(pathname: string) {
   return (
     pathname.startsWith('/e/') ||
     pathname.startsWith('/i/') ||
+    pathname.startsWith('/c/') ||
     pathname.startsWith('/api/shared-estimate/') ||
-    pathname.startsWith('/api/shared-invoice/')
+    pathname.startsWith('/api/shared-invoice/') ||
+    pathname.startsWith('/api/portal/')
   )
 }
 
@@ -97,6 +110,56 @@ async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uin
   return out
 }
 
+async function guardPublicRespond(
+  request: Request,
+  url: URL,
+  token: string,
+  notFoundMessage: string,
+): Promise<{ ok: true; request: Request } | { ok: false; response: Response }> {
+  if (!PUBLIC_TOKEN_RE.test(token)) {
+    return {
+      ok: false,
+      response: applyHeaders(Response.json({ error: notFoundMessage }, { status: 404 }), url.pathname),
+    }
+  }
+  if (request.headers.get('origin') !== url.origin || !isJsonMediaType(request.headers.get('content-type'))) {
+    return {
+      ok: false,
+      response: applyHeaders(
+        Response.json({ error: 'Invalid origin or content type.' }, { status: 403 }),
+        url.pathname,
+      ),
+    }
+  }
+  if (!allowPublicWriteIp(request)) {
+    return {
+      ok: false,
+      response: applyHeaders(
+        Response.json({ error: 'Too many requests. Please wait a moment and try again.' }, { status: 429 }),
+        url.pathname,
+      ),
+    }
+  }
+  const bytes = await readBoundedBytes(request, MAX_PUBLIC_RESPOND_BYTES)
+  if (bytes === null) {
+    return {
+      ok: false,
+      response: applyHeaders(
+        Response.json({ error: 'Request payload is too large.' }, { status: 413 }),
+        url.pathname,
+      ),
+    }
+  }
+  return {
+    ok: true,
+    request: new Request(request.url, {
+      method: 'POST',
+      headers: request.headers,
+      body: new Uint8Array(bytes),
+    }),
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env) {
     const url = new URL(request.url)
@@ -129,9 +192,23 @@ export default {
       }
     }
 
-    // Worker-side pre-DO guards for public estimate endpoints (token format, size, IP limit).
+    // Worker-side pre-DO guards for public share endpoints (token format, size, IP limit).
     let forwarded = request
-    if (url.pathname.startsWith('/api/shared-estimate/')) {
+    if (url.pathname.startsWith('/api/shared-invoice/') && request.method === 'GET') {
+      const token = url.pathname.slice('/api/shared-invoice/'.length)
+      if (!PUBLIC_TOKEN_RE.test(token)) {
+        return applyHeaders(
+          Response.json({ error: 'This invoice is no longer available.' }, { status: 404 }),
+          url.pathname,
+        )
+      }
+      if (!allowPublicReadIp(request)) {
+        return applyHeaders(
+          Response.json({ error: 'Too many requests. Please wait a moment and try again.' }, { status: 429 }),
+          url.pathname,
+        )
+      }
+    } else if (url.pathname.startsWith('/api/shared-estimate/')) {
       const rest = url.pathname.slice('/api/shared-estimate/'.length)
       if (request.method === 'GET') {
         if (!PUBLIC_TOKEN_RE.test(rest)) {
@@ -140,24 +217,7 @@ export default {
             url.pathname,
           )
         }
-      } else if (request.method === 'POST' && rest.endsWith('/respond')) {
-        const token = rest.slice(0, -'/respond'.length)
-        if (!PUBLIC_TOKEN_RE.test(token)) {
-          return applyHeaders(
-            Response.json({ error: 'This estimate is no longer available.' }, { status: 404 }),
-            url.pathname,
-          )
-        }
-        if (
-          request.headers.get('origin') !== url.origin ||
-          !isJsonMediaType(request.headers.get('content-type'))
-        ) {
-          return applyHeaders(
-            Response.json({ error: 'Invalid origin or content type.' }, { status: 403 }),
-            url.pathname,
-          )
-        }
-        if (!allowPublicIp(request)) {
+        if (!allowPublicReadIp(request)) {
           return applyHeaders(
             Response.json(
               { error: 'Too many requests. Please wait a moment and try again.' },
@@ -166,18 +226,40 @@ export default {
             url.pathname,
           )
         }
-        const bytes = await readBoundedBytes(request, MAX_PUBLIC_RESPOND_BYTES)
-        if (bytes === null) {
+      } else if (request.method === 'POST' && rest.endsWith('/respond')) {
+        const token = rest.slice(0, -'/respond'.length)
+        const guarded = await guardPublicRespond(request, url, token, 'This estimate is no longer available.')
+        if (!guarded.ok) return guarded.response
+        forwarded = guarded.request
+      }
+    } else if (url.pathname.startsWith('/api/portal/')) {
+      const rest = url.pathname.slice('/api/portal/'.length)
+      if (request.method === 'GET') {
+        if (!PUBLIC_TOKEN_RE.test(rest)) {
           return applyHeaders(
-            Response.json({ error: 'Request payload is too large.' }, { status: 413 }),
+            Response.json({ error: 'This client portal is no longer available.' }, { status: 404 }),
             url.pathname,
           )
         }
-        forwarded = new Request(request.url, {
-          method: 'POST',
-          headers: request.headers,
-          body: new Uint8Array(bytes),
-        })
+        if (!allowPublicReadIp(request)) {
+          return applyHeaders(
+            Response.json(
+              { error: 'Too many requests. Please wait a moment and try again.' },
+              { status: 429 },
+            ),
+            url.pathname,
+          )
+        }
+      } else if (request.method === 'POST' && rest.endsWith('/respond')) {
+        const token = rest.slice(0, -'/respond'.length)
+        const guarded = await guardPublicRespond(
+          request,
+          url,
+          token,
+          'This client portal is no longer available.',
+        )
+        if (!guarded.ok) return guarded.response
+        forwarded = guarded.request
       }
     }
 
