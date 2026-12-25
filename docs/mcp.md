@@ -18,19 +18,19 @@ The `work:read` scope covers the entire workspace, including time notes, client 
 
 Only the owner can issue invoices, mark them paid, create public links, or delete time entries in the WaveBook UI.
 
-| Tool                   | Access | Arguments and result                                                                                                                                                |
-| ---------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_clients`         | Read   | Returns `clients` with contact details, rates, currencies, and payment terms.                                                                                       |
-| `list_projects`        | Read   | Returns `projects` with billing methods, rates, and optional budgets. Filter by `clientId`.                                                                         |
-| `list_services`        | Read   | Returns `services` with rates and billable defaults.                                                                                                                |
-| `list_time`            | Read   | Returns `entries`, `totalMinutes`, and `unbilledMinutes` for the selected dates, client, and status.                                                                |
-| `list_invoices`        | Read   | Returns `invoices` with dates, amounts, paid/balance totals, payment count, status, link availability, and entry counts. Filter by `clientId` and display `status`. |
-| `get_invoice`          | Read   | Pass `id` for the invoice, resolved design, totals, payments ledger, paid/balance totals, display status, and claimed `entryIds`.                                   |
-| `get_billing_profile`  | Read   | Returns the saved billing defaults. The profile and invoice design expose `hasLogo` and omit the image data.                                                        |
-| `log_time`             | Write  | Creates an entry and returns its ID, revision, and saved fields.                                                                                                    |
-| `update_time`          | Write  | Updates an unclaimed entry and returns its new revision and saved fields.                                                                                           |
-| `draft_invoice`        | Write  | Creates a draft from time entries or custom lines. Returns a summary with the revision, amount, due date, and claimed entry IDs.                                    |
-| `update_invoice_draft` | Write  | Updates a draft and returns its new summary. Issued invoices are locked.                                                                                            |
+| Tool                   | Access | Arguments and result                                                                                                                                                                           |
+| ---------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_clients`         | Read   | Returns `clients` with contact details, rates, currencies, and payment terms.                                                                                                                  |
+| `list_projects`        | Read   | Returns `projects` with billing methods, rates, and optional budgets (`budgetValue` is minutes for `hours`, cents for `amount`, `0` for `none`). Filter by `clientId`.                         |
+| `list_services`        | Read   | Returns `services` with rates and billable defaults.                                                                                                                                           |
+| `list_time`            | Read   | Returns `entries`, `totalMinutes`, and `unbilledMinutes` for the selected dates, client, and status.                                                                                           |
+| `list_invoices`        | Read   | Returns `invoices` with dates, amounts, `paidTotalCents`, `balanceDueCents` (`0` for drafts), `paymentCount`, status, link availability, and entry counts. Filter by `clientId` and `status`.  |
+| `get_invoice`          | Read   | Pass `id` for the invoice, resolved design, totals, payments ledger, paid/balance totals, derived `paymentNote` (latest non-empty note, when present), display status, and claimed `entryIds`. |
+| `get_billing_profile`  | Read   | Returns the saved billing defaults. The profile and invoice design expose `hasLogo` and omit the image data.                                                                                   |
+| `log_time`             | Write  | Creates an entry and returns its ID, revision, and saved fields.                                                                                                                               |
+| `update_time`          | Write  | Updates an unclaimed entry and returns its new revision and saved fields.                                                                                                                      |
+| `draft_invoice`        | Write  | Creates a draft from time entries or custom lines. Returns a summary with the revision, amount, due date, and claimed entry IDs.                                                               |
+| `update_invoice_draft` | Write  | Updates a draft and returns its new summary. Issued invoices are locked.                                                                                                                       |
 
 The client, project, and service lists hide archived records by default. Set `includeArchived` to `true` to include them.
 
@@ -99,7 +99,7 @@ Rates and fixed discounts use cents. Percentage discounts and tax rates use perc
 
 WaveBook fills in the sender, recipient, payment terms, and design from the billing profile and client. Both draft tools accept overrides for `business`, `billTo`, `details`, `notes`, `footer`, `title`, `subtitle`, `customNumber`, `poNumber`, `issueDate`, `dueDate`, `currency`, `showHours`, `showUnit`, `template`, `font`, `accent`, `headerStyle`, `discount`, and `tax`. Sending `lineItems` on an update replaces the entire list and preserves existing time claims.
 
-Use `get_invoice` to review totals and payments. To filter `list_invoices` by display status, use `all`, `draft`, `issued`, `sent`, `partial`, `overdue`, or `paid`.
+Use `get_invoice` to review totals and payments. To filter `list_invoices`, use `all`, `draft`, `issued`, `sent`, `partial` (includes overdue partial invoices), `overdue`, `outstanding`, or `paid`. Draft summaries report `balanceDueCents: 0`.
 
 ## Verify a local connection
 

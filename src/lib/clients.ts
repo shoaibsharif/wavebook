@@ -87,10 +87,11 @@ export function projectBudgetProgress(
       used += entryBillableCents(entry.minutes, rateCents)
     }
   }
-  const percent = Math.round((used / limit) * 100)
-  const barPercent = Math.min(100, Math.max(0, percent))
+  const rawPercent = Math.round((used / limit) * 100)
   const over = used > limit
-  const near = !over && percent >= 80
+  const percent = !over && used < limit ? Math.min(99, rawPercent) : rawPercent
+  const barPercent = Math.min(100, Math.max(0, percent))
+  const near = !over && used * 5 >= limit * 4
   const currency = client?.currency ?? state.billing.defaultCurrency
   const usedLabel = project.budgetType === 'hours' ? formatHMM(used) || '0:00' : money(used, currency)
   const limitLabel = project.budgetType === 'hours' ? formatHMM(limit) : money(limit, currency)
@@ -106,6 +107,18 @@ export function projectBudgetProgress(
     limitLabel,
     summary: `${usedLabel} / ${limitLabel} (${percent}%)`,
   }
+}
+
+export function projectBudgetMap(state: Workspace): Map<string, ProjectBudgetProgress> {
+  const result = new Map<string, ProjectBudgetProgress>()
+  const budgeted = state.projects.filter((p) => p.budgetType !== 'none' && p.budgetValue > 0)
+  if (!budgeted.length) return result
+  const lookups = makeLookups(state)
+  for (const project of budgeted) {
+    const progress = projectBudgetProgress(project, state, lookups)
+    if (progress) result.set(project.id, progress)
+  }
+  return result
 }
 
 export function summarizeClients(state: Workspace): Map<string, ClientSummary> {

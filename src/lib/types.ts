@@ -154,6 +154,7 @@ export type InvoiceChange =
   | {
       op: 'recordPayment'
       invoiceId: string
+      expectedRevision?: number
       amountCents?: number
       paidAt?: string
       method?: PaymentMethod | ''

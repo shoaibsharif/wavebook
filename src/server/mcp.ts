@@ -5,6 +5,7 @@ import {
   buildInitialDesign,
   computeInvoiceTotals,
   invoiceDisplayStatus,
+  invoicePaymentSummary,
   resolveInvoiceDesign,
 } from '../lib/invoice'
 import type { BillingProfile, Command, Invoice, InvoiceDesign, TimeEntry } from '../lib/types'
@@ -121,7 +122,7 @@ function invoiceSummary(invoice: Invoice, today: string) {
     issueDate,
     paidAt: invoice.paidAt ?? null,
     paidTotalCents: invoice.paidTotalCents,
-    balanceDueCents: invoice.balanceDueCents,
+    balanceDueCents: invoice.status === 'issued' ? invoice.balanceDueCents : 0,
     paymentCount: invoice.payments.length,
     sentAt: invoice.sentAt ?? null,
     activeLink: invoice.activeLink,
@@ -147,7 +148,8 @@ export async function tools(request: Request, store: Store, write: boolean) {
   server.registerTool(
     'list_projects',
     {
-      description: 'List projects and rates, optionally for one client.',
+      description:
+        'List projects, rates, and optional budgets (budgetValue is in minutes when budgetType is "hours", cents when "amount", and 0 when "none"), optionally for one client.',
       inputSchema: { clientId: id.optional(), includeArchived },
     },
     ({ clientId, includeArchived }) =>
@@ -203,7 +205,9 @@ export async function tools(request: Request, store: Store, write: boolean) {
       description: 'List invoice summaries by client and display status.',
       inputSchema: {
         clientId: id.optional(),
-        status: z.enum(['all', 'draft', 'issued', 'sent', 'partial', 'overdue', 'paid']).optional(),
+        status: z
+          .enum(['all', 'draft', 'issued', 'sent', 'partial', 'overdue', 'outstanding', 'paid'])
+          .optional(),
       },
     },
     ({ clientId, status = 'all' }) =>
@@ -211,8 +215,14 @@ export async function tools(request: Request, store: Store, write: boolean) {
         invoices: store
           .read()
           .invoices.filter((i) => !clientId || i.clientId === clientId)
-          .map((i) => invoiceSummary(i, today))
-          .filter((i) => status === 'all' || i.displayStatus === status),
+          .filter((i) => {
+            if (status === 'all') return true
+            const paymentState = invoicePaymentSummary(i).state
+            if (status === 'partial') return paymentState === 'partial'
+            if (status === 'outstanding') return i.status === 'issued' && paymentState !== 'paid'
+            return invoiceDisplayStatus(i, today) === status
+          })
+          .map((i) => invoiceSummary(i, today)),
       }),
   )
   server.registerTool(
@@ -222,8 +232,10 @@ export async function tools(request: Request, store: Store, write: boolean) {
       const invoice = store.read().invoices.find((i) => i.id === id)
       if (!invoice) return failure('Invoice not found.')
       const design = resolveInvoiceDesign(invoice)
+      const latestPaymentNote = [...invoice.payments].reverse().find((p) => p.note.trim().length > 0)?.note
       return result({
         ...invoice,
+        ...(latestPaymentNote ? { paymentNote: latestPaymentNote } : {}),
         displayStatus: invoiceDisplayStatus(invoice, today),
         design: withoutLogo(design),
         totals: computeInvoiceTotals(design.lineItems, design.discount, design.tax),

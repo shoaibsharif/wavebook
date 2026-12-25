@@ -200,6 +200,7 @@ const actionSchema = z.discriminatedUnion('op', [
   z.strictObject({
     op: z.literal('recordPayment'),
     invoiceId: id,
+    expectedRevision: revision.optional(),
     amountCents: integer.optional(),
     paidAt: date.optional(),
     method: paymentMethod.optional(),
@@ -256,13 +257,12 @@ const backupV3Schema = z.strictObject({
 })
 export const backupInputSchema = z.discriminatedUnion('version', [backupSchema, backupV3Schema])
 export type Backup = z.infer<typeof backupSchema>
+type BackupV3 = z.infer<typeof backupV3Schema>
 
-export function parseBackup(value: unknown): Backup {
-  const raw = parse(backupInputSchema, value, 'backup')
-  if (raw.version === BACKUP_VERSION) return raw
+function upgradeV3ToV4(raw: BackupV3): Backup {
   return {
     ...raw,
-    version: BACKUP_VERSION,
+    version: 4,
     projects: raw.projects.map((p) => ({ ...p, budgetType: 'none', budgetValue: 0 })),
     invoices: raw.invoices.map(({ paidAt, paymentNote, ...inv }, index) => {
       if (inv.status === 'draft' && (paidAt || paymentNote))
@@ -285,6 +285,11 @@ export function parseBackup(value: unknown): Backup {
       }
     }),
   }
+}
+
+export function parseBackup(value: unknown): Backup {
+  const raw = parse(backupInputSchema, value, 'backup')
+  return raw.version === 3 ? upgradeV3ToV4(raw) : raw
 }
 export function parse<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
   const r = schema.safeParse(value)
@@ -391,17 +396,17 @@ export const MIGRATIONS: string[][] = [
       invoice_id TEXT NOT NULL REFERENCES wb_invoices(id) ON DELETE CASCADE,
       amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
       paid_at TEXT NOT NULL,
-      method TEXT NOT NULL DEFAULT '' CHECK (method IN ('','bank_transfer','card','check','cash','other')),
+      method TEXT NOT NULL DEFAULT '',
       note TEXT NOT NULL DEFAULT '')`,
     `CREATE INDEX wb_invoice_payments_invoice ON wb_invoice_payments (invoice_id, paid_at)`,
     `INSERT INTO wb_invoice_payments (id, invoice_id, amount_cents, paid_at, method, note)
-      SELECT 'pm_' || rowid || '_' || substr(id, 1, 80), id, amount_cents, substr(paid_at, 1, 10), '', payment_note
+      SELECT 'pm_' || rowid || '_' || substr(id, 1, 80), id, amount_cents, substr(paid_at, 1, 10), '', COALESCE(payment_note, '')
       FROM wb_invoices
       WHERE status = 'issued' AND paid_at IS NOT NULL AND paid_at <> ''
       ORDER BY rowid`,
     `ALTER TABLE wb_invoices DROP COLUMN paid_at`,
     `ALTER TABLE wb_invoices DROP COLUMN payment_note`,
-    `ALTER TABLE wb_projects ADD COLUMN budget_type TEXT NOT NULL DEFAULT 'none' CHECK (budget_type IN ('none','hours','amount'))`,
+    `ALTER TABLE wb_projects ADD COLUMN budget_type TEXT NOT NULL DEFAULT 'none'`,
     `ALTER TABLE wb_projects ADD COLUMN budget_value INTEGER NOT NULL DEFAULT 0 CHECK (budget_value >= 0)`,
   ],
 ]

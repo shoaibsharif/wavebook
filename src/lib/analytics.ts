@@ -158,8 +158,15 @@ function invoiceDetails(invoices: Invoice[], money: Money, today: string, status
   for (const invoice of invoices) {
     const display = invoiceDisplayStatus(invoice, today)
     const summary = invoicePaymentSummary(invoice)
-    const unpaid = invoice.status === 'issued' && summary.balanceDueCents > 0
-    if (status === 'outstanding' ? !unpaid : status !== 'all' && status !== display) continue
+    const unpaid = invoice.status === 'issued' && summary.state !== 'paid'
+    if (
+      status === 'outstanding'
+        ? !unpaid
+        : status === 'partial'
+          ? summary.state !== 'partial'
+          : status !== 'all' && status !== display
+    )
+      continue
     const d = invoice.design
     const totals = computeInvoiceTotals(d.lineItems, d.discount, d.tax)
     subtotal += totals.subtotalCents

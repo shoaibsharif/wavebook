@@ -86,7 +86,9 @@ function unclaimed(entry: TimeEntry) {
   if (entry.invoiceId) throw new InputError(`Entry is billed by invoice ${entry.invoiceId}`)
 }
 
-function checkProjectBudget(project: Pick<Project, 'budgetType' | 'budgetValue'>) {
+function checkProjectBudget(project: Pick<Project, 'billingMethod' | 'budgetType' | 'budgetValue'>) {
+  if (project.billingMethod === 'flat_rate' && project.budgetType === 'amount')
+    throw new InputError('Amount budgets are not supported on flat-rate projects')
   if (project.budgetType === 'none') {
     if (project.budgetValue !== 0)
       throw new InputError('Budget value must be zero when no budget is configured')
@@ -499,6 +501,14 @@ export class Store {
                 ...a,
               }
             : { ...current!, ...a }
+        if (
+          current &&
+          a.budgetType !== undefined &&
+          a.budgetType !== 'none' &&
+          a.budgetType !== current.budgetType &&
+          a.budgetValue === undefined
+        )
+          throw new InputError('Provide a budget value when changing the budget type')
         if (p.budgetType === 'none' && a.budgetValue === undefined) p.budgetValue = 0
         checkProjectBudget(p)
         required(this.clients(p.clientId)[0], 'Client')
@@ -768,6 +778,7 @@ export class Store {
     if (invoice.status !== 'issued') throw new InputError('An issued invoice is required')
     switch (a.op) {
       case 'recordPayment': {
+        checkRevision(invoice, a.expectedRevision)
         const summary = invoicePaymentSummary(invoice)
         if (summary.state === 'paid') throw new InputError('Invoice is already paid in full')
         const amountCents = a.amountCents ?? summary.balanceDueCents
