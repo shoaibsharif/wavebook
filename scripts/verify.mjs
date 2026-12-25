@@ -32,12 +32,18 @@ const envDir = mkdtempSync(join(tmpdir(), 'wavebook-verify-'))
 const login = { email: 'fixture@example.org', password: 'Temporary-test-password-43' }
 async function startMockResendServer() {
   const requests = []
+  const queue = []
   let nextStatus = 200
   let nextPayload = { id: 're_mock_default' }
   const httpServer = createHttpServer((req, res) => {
     const chunks = []
     req.on('data', (chunk) => chunks.push(chunk))
     req.on('end', () => {
+      if (req.method !== 'POST' || req.url !== '/emails') {
+        res.writeHead(404, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ name: 'not_found', message: 'Not found' }))
+        return
+      }
       const raw = Buffer.concat(chunks).toString('utf8')
       let body = {}
       try {
@@ -52,8 +58,9 @@ async function startMockResendServer() {
         idempotencyKey: req.headers['idempotency-key'] || '',
         body,
       })
-      res.writeHead(nextStatus, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify(nextPayload))
+      const response = queue.length > 0 ? queue.shift() : { status: nextStatus, payload: nextPayload }
+      res.writeHead(response.status, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(response.payload))
     })
   })
   httpServer.listen(0, '127.0.0.1')
@@ -66,24 +73,28 @@ async function startMockResendServer() {
       nextStatus = status
       nextPayload = payload
     },
+    enqueueResponse(status, payload) {
+      queue.push({ status, payload })
+    },
     close: () => new Promise((resolve) => httpServer.close(resolve)),
   }
 }
 
 async function fixture(fn, extraEnv = {}) {
   const prevEnv = {}
-  for (const key of ['RESEND_API_KEY', 'WAVEBOOK_EMAIL_FROM', 'WAVEBOOK_RESEND_URL']) {
-    prevEnv[key] = process.env[key]
-    if (extraEnv[key] === undefined) delete process.env[key]
-    else process.env[key] = extraEnv[key]
-  }
-  process.env.WAVEBOOK_TEST = randomUUID()
-  const server = await createServer({
-    envDir,
-    logLevel: 'error',
-    server: { host: '127.0.0.1', port, strictPort: true },
-  })
+  let server = null
   try {
+    for (const key of ['RESEND_API_KEY', 'WAVEBOOK_EMAIL_FROM', 'WAVEBOOK_RESEND_URL']) {
+      prevEnv[key] = process.env[key]
+      if (extraEnv[key] === undefined) delete process.env[key]
+      else process.env[key] = extraEnv[key]
+    }
+    process.env.WAVEBOOK_TEST = randomUUID()
+    server = await createServer({
+      envDir,
+      logLevel: 'error',
+      server: { host: '127.0.0.1', port, strictPort: true },
+    })
     await server.listen()
     const status = await (await fetch(origin + '/api/status')).json()
     assert(status.test && status.setup, 'Refusing to write to an existing workspace')
@@ -136,7 +147,7 @@ async function fixture(fn, extraEnv = {}) {
     await api('auth/sign-in/email', login)
     return await fn(api)
   } finally {
-    await server.close()
+    if (server) await server.close()
     for (const [key, val] of Object.entries(prevEnv)) {
       if (val === undefined) delete process.env[key]
       else process.env[key] = val

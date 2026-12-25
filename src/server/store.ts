@@ -963,6 +963,17 @@ export class Store {
     })
   }
 
+  /** Test-only helper (gated to test-* workspaces in WorkspaceObject) to pull pending reminder retry timers to now. */
+  fastForwardPendingRemindersForTest(nowMs = Date.now()): void {
+    const nowIso = new Date(nowMs).toISOString()
+    this.q(
+      `UPDATE wb_invoice_reminders
+       SET next_attempt_at=?
+       WHERE status='pending' AND next_attempt_at IS NOT NULL`,
+      nowIso,
+    )
+  }
+
   read(runtimeCapabilities?: { emailConfigured: boolean; envEmailFrom: string }): Workspace {
     const claims = new Map<string, string[]>()
     for (const { invoice, entry } of this.q<{ invoice: string; entry: string }>(

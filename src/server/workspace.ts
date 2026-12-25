@@ -528,6 +528,9 @@ export class WorkspaceObject extends DurableObject<Env> {
           return fail('Too many email requests. Please wait a minute before sending more.', 429)
         }
         const sender = this.emailSender()
+        if (!sender.emailConfigured) {
+          return fail('Direct email sending is not configured.', 503)
+        }
         let baseUrl: string
         try {
           baseUrl = resolveResendBaseUrl(this.env)
@@ -559,6 +562,16 @@ export class WorkspaceObject extends DurableObject<Env> {
         return Response.json({ ok: true })
       }
       if (path === '/api/test/alarm' && this.env.WORKSPACE_ID.startsWith('test-')) {
+        let fastForwardPending = false
+        try {
+          const parsed = (await req.json()) as { fastForwardPending?: unknown } | null
+          fastForwardPending = parsed?.fastForwardPending === true
+        } catch {
+          // Empty body defaults to fastForwardPending = false.
+        }
+        if (fastForwardPending) {
+          this.store.fastForwardPendingRemindersForTest(Date.now())
+        }
         const runCountBefore = this.alarmRunCount
         await this.rearm({ immediateForTest: true })
         return Response.json({ ok: true, scheduledAt: Date.now(), runCountBefore })

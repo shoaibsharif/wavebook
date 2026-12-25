@@ -399,19 +399,55 @@ export async function verifyInvoice(api, origin) {
   assert.equal((await shared(origin, liveInvToken)).paymentUrl, 'https://buy.stripe.com/domain_default')
 
   const { token: portalToken } = await run({ op: 'clientPortalLink', id: clientId })
+  function assertPortalRedacted(data, secrets) {
+    const serialized = JSON.stringify(data)
+    assert.doesNotMatch(
+      serialized,
+      /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+      'portal payload leaked a UUID',
+    )
+    for (const secret of secrets) {
+      assert(!serialized.includes(secret), `portal payload leaked ${secret}`)
+    }
+  }
+  const portalSecrets = [
+    clientId,
+    id,
+    liveInvId,
+    liveEstId,
+    estimateId,
+    duplicateId,
+    expInvId,
+    portalToken,
+    token,
+    estToken,
+    liveInvToken,
+    liveEstToken,
+    'private deposit reference',
+    'private final reference',
+  ]
+
   const portal = await sharedPortal(origin, portalToken)
   assert.equal(portal.client.name, 'Studio')
   assert.equal(portal.summary.openEstimateCount, 1)
+  // P5-S4: Client portal contains ONLY Studio's 2 issued invoices — excludes drafts (duplicateId, expInvId) and other clients' invoices.
+  assert.equal(portal.invoices.length, 2)
+  assert(portal.invoices.every((i) => i.client === 'Studio' && i.status === 'issued'))
+  const otherClientIssued = before.invoices.filter((i) => i.status === 'issued' && i.clientId !== clientId)
+  assert(otherClientIssued.length > 0, 'expected prior issued invoices from another client in fixture')
+  for (const other of otherClientIssued) {
+    assert(
+      !portal.invoices.some((i) => i.number === other.number),
+      `portal leaked other client invoice ${other.number}`,
+    )
+  }
   assert(
     portal.invoices.some(
       (i) => i.number === expectedLiveInv && i.paymentUrl === 'https://buy.stripe.com/domain_default',
     ),
   )
   assert(portal.invoices.some((i) => i.number === expectedFirstInv && i.paymentUrl === undefined))
-  assert(!JSON.stringify(portal).includes(clientId))
-  assert(!JSON.stringify(portal).includes(liveInvId))
-  assert(!JSON.stringify(portal).includes(portalToken))
-  assert(!JSON.stringify(portal).includes('private deposit reference'))
+  assertPortalRedacted(portal, portalSecrets)
 
   // Portal respond abuse guards & stale 409 -> 200 accept.
   const portalRespondUrl = origin + '/api/portal/' + portalToken + '/respond'
@@ -471,6 +507,7 @@ export async function verifyInvoice(api, origin) {
   assertSecurityHeaders(portalStale)
   const portalStaleData = await portalStale.json()
   assert(portalStaleData.portal)
+  assertPortalRedacted(portalStaleData.portal, portalSecrets)
 
   const portalAccept = await fetch(portalRespondUrl, {
     method: 'POST',
@@ -486,6 +523,7 @@ export async function verifyInvoice(api, origin) {
   assertSecurityHeaders(portalAccept)
   const portalAccepted = await portalAccept.json()
   assert.equal(portalAccepted.summary.openEstimateCount, 0)
+  assertPortalRedacted(portalAccepted, portalSecrets)
   console.log('clientPortalLink, payment URL modes, /api/portal/:token headers/redaction/guards/respond ok')
 
   // Recurring schedule create, activate, early run, and backup v7 round-trip.
@@ -518,6 +556,9 @@ export async function verifyInvoice(api, origin) {
   assert(runRow, 'expected recurringRuns row in backup')
   assert.equal(runRow.runDate, '2099-05-01')
   assert.equal(runRow.invoiceId, recurringInvId)
+  // P5-S1: Flip reminders.enabled=true on the exported backup so verifyRestore genuinely proves restore forces true -> false.
+  backup.billing.reminders.enabled = true
+  backup.billing.reminders.activeFrom = '2026-01-01'
   return {
     backup,
     clientId,

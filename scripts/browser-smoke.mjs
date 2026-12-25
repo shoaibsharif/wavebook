@@ -1357,9 +1357,23 @@ try {
     .getByRole('link', { name: 'View' })
     .click()
   await expect(page.getByRole('heading', { name: 'Invoice TIME-0043' })).toBeVisible()
+  // P5-S3: Direct POST /api/send-email rejects with 503 when RESEND_API_KEY is absent (zero-config mode).
+  const zeroConfigSendRes = await page.request.post(origin + '/api/send-email', {
+    headers: { origin, 'Content-Type': 'application/json' },
+    data: {
+      requestId: 'zero-cfg-probe',
+      documentKind: 'invoice',
+      documentId: 'missing',
+      to: 'billing@example.org',
+      subject: 'Probe',
+      text: 'Should be rejected in zero-config mode',
+    },
+  })
+  assert.equal(zeroConfigSendRes.status(), 503)
+
   await button('Send invoice').click()
-  await expect(dialog.getByRole('button', { name: 'Send email', exact: true })).toHaveCount(0)
   await assertModalFits(page, 'Send invoice')
+  await expect(dialog.getByRole('button', { name: 'Send email', exact: true })).toHaveCount(0)
   const mailtoAnchor = dialog.getByRole('link', { name: 'Open in email app', exact: true })
   const initialMailtoHref = await mailtoAnchor.getAttribute('href')
   assert(
@@ -1371,8 +1385,14 @@ try {
   // Prevent external mailto handler launch in headless Chromium while testing click state.
   await mailtoAnchor.evaluate((a) => a.addEventListener('click', (e) => e.preventDefault(), { once: true }))
   await mailtoAnchor.click()
-  // Clicking mailto: must NEVER auto-mark sent; it shows explicit confirmation first.
+  // Clicking mailto: must NEVER auto-mark sent; verify server state still has no sentAt before clicking Mark as sent!
   await expect(dialog.getByText('Did you send it?')).toBeVisible()
+  const wsBeforeMarkSent = await (await page.request.get(origin + '/api/workspace')).json()
+  assert.equal(
+    wsBeforeMarkSent.invoices.find((i) => i.number === 'TIME-0043')?.sentAt,
+    undefined,
+    'clicking mailto: must not auto-mark TIME-0043 sent',
+  )
   await dialog.getByRole('button', { name: 'Mark as sent', exact: true }).click()
   await expect(dialog.getByText('Marked as sent.')).toBeVisible()
   // Create /i/ link inside Send modal and verify it inserts into the message body & mailto href.
@@ -1399,8 +1419,17 @@ try {
   await expect(payVisitor.locator('.public-pay-action')).toContainText('$2,121.70')
   await anonPay.close()
 
-  // Revoke TIME-0043's individual /i/:token link to verify revoking /i/ does NOT hide it from /c/:token.
+  // Revoke TIME-0043's individual /i/:token link and verify the old /i/:token returns 404/unavailable,
+  // while TIME-0043 remains visible on /c/:token.
   await confirm('Revoke link')
+  await expect(button('Create share link')).toBeVisible()
+  const timeInvToken = new URL(timeInvShareUrl).pathname.split('/').at(-1)
+  assert.equal((await fetch(origin + '/api/shared-invoice/' + timeInvToken)).status, 404)
+  const anonRevoked = await browser.newContext()
+  const revokedVisitor = await anonRevoked.newPage()
+  await revokedVisitor.goto(timeInvShareUrl)
+  await expect(revokedVisitor.getByRole('alert')).toHaveText('This invoice is no longer available.')
+  await anonRevoked.close()
 
   // 3. Create an open sent estimate EST-0002 so the client portal exercises inline estimate review + stale 409 + accept.
   await page.goto(origin + '/invoices/estimates')
@@ -1448,15 +1477,15 @@ try {
   const openSection = portalPage.locator('section.panel').filter({ hasText: 'Open invoices' })
   const timePortalRow = openSection.locator('.portal-row').filter({ hasText: 'TIME-0043' })
   await expect(timePortalRow).toBeVisible()
-  await expect(timePortalRow.getByRole('link', { name: 'Pay invoice' })).toHaveAttribute(
+  await expect(timePortalRow.getByRole('link', { name: 'Pay invoice TIME-0043' })).toHaveAttribute(
     'href',
     'https://buy.stripe.com/test_smoke_pay',
   )
   const paidSection = portalPage.locator('section.panel').filter({ hasText: 'Paid invoices' })
   await expect(paidSection).toContainText('INV-0042')
-  await expect(paidSection.getByRole('link', { name: 'Pay invoice' })).toHaveCount(0)
+  await expect(paidSection.getByRole('link', { name: /Pay invoice/ })).toHaveCount(0)
 
-  // Client-side bulk ZIP download from /c/:token contains both issued invoices and passes unzip -t.
+  // Client-side bulk ZIP download from /c/:token contains ALL 3 issued invoices (INV-0042, TIME-0043, and auto-issued recurring invoice) and passes unzip -t.
   const portalZipEvent = portalPage.waitForEvent('download')
   await portalPage.getByRole('button', { name: 'Download all PDFs (.zip)' }).click()
   const portalZip = await portalZipEvent
@@ -1465,22 +1494,34 @@ try {
   const portalZipList = execFileSync('unzip', ['-l', portalZipPath], { encoding: 'utf8' })
   assert.match(portalZipList, /INV-0042-.*\.pdf/)
   assert.match(portalZipList, /TIME-0043-.*\.pdf/)
+  assert.equal((portalZipList.match(/\.pdf\b/g) ?? []).length, 3, 'expected all 3 issued PDFs in portal ZIP')
 
-  // Inline estimate review + stale 409 conflict + accept in /c/:token.
+  // Inline estimate review + stale 409 conflict (surviving tab refocus!) + accept in /c/:token.
   await portalPage
     .locator('.portal-row')
     .filter({ hasText: 'EST-0002' })
-    .getByRole('button', { name: 'Review & respond' })
+    .getByRole('button', { name: 'Review and respond to estimate EST-0002' })
     .click()
   await assertModalFits(portalPage, 'Portal estimate review')
   await portalPage.getByRole('dialog').getByRole('button', { name: 'Accept estimate', exact: true }).click()
   await portalPage.getByRole('dialog').getByLabel('Your name').fill('Sam Portal')
 
-  // Owner updates EST-0002 price before client clicks Confirm acceptance -> triggers 409 + fresh portal!
+  // Owner updates EST-0002 price before client clicks Confirm acceptance -> wait for save, refocus portal tab, and verify 409 still triggers!
   await page.goto(portalEstEditUrl)
   await button('Edit estimate').click()
   await field('Line 1 rate').fill('450')
   await button('Save changes').click()
+  await expect(button('Edit estimate')).toBeVisible()
+
+  // P5-S2: Simulate tab refocus while Accept form is open; background portal refetch must NOT silently swap reviewedRevision!
+  const refocusFetch = portalPage.waitForResponse(
+    (res) => res.url().includes('/api/portal/' + portalToken) && res.request().method() === 'GET',
+  )
+  await portalPage.evaluate(() => {
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new Event('focus'))
+  })
+  await refocusFetch
 
   await portalPage
     .getByRole('dialog')
@@ -1511,6 +1552,7 @@ try {
   // Owner revokes portal link -> anonymous visitor immediately gets 404 unavailable message!
   await page.goto(clientDetailUrl)
   await confirm('Revoke portal link')
+  await expect(button('Create portal link')).toBeVisible()
   await portalPage.reload()
   await expect(portalPage.getByRole('alert')).toHaveText('This client portal is no longer available.')
   await anonPortal.close()

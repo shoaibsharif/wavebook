@@ -49,7 +49,6 @@ export async function verifyResendFixture({ origin, api, login, mockResend }) {
     },
   })
   await run({ op: 'issueInvoice', id: overdueActiveId })
-  await run({ op: 'markSent', id: overdueActiveId })
 
   const { id: overduePausedId } = await run({
     op: 'draftInvoice',
@@ -63,11 +62,45 @@ export async function verifyResendFixture({ origin, api, login, mockResend }) {
     },
   })
   await run({ op: 'issueInvoice', id: overduePausedId })
-  await run({ op: 'markSent', id: overduePausedId })
   await run({ op: 'setInvoiceRemindersPaused', id: overduePausedId, paused: true })
 
-  // 1. Verify 401 config error from Resend surfaces alert banner in Settings.
-  mockResend.setNextResponse(401, { name: 'invalid_api_key', message: 'API key is invalid' })
+  // P5-S8: Historical 30-day-old overdue invoice (step 7 fell before activeFrom today -> backlog guard must skip).
+  const { id: overdueBacklogId } = await run({
+    op: 'draftInvoice',
+    clientId,
+    design: {
+      issueDate: offset(-45),
+      dueDate: offset(-30),
+      lineItems: [
+        { id: 'o3', title: 'Old Backlog', description: '', quantity: 1, unit: 'hrs', rateCents: 12000 },
+      ],
+    },
+  })
+  await run({ op: 'issueInvoice', id: overdueBacklogId })
+
+  // P5-S8: Paid overdue invoice (due 7 days ago, paid in full -> must never be reminded).
+  const { id: overduePaidId } = await run({
+    op: 'draftInvoice',
+    clientId,
+    design: {
+      issueDate: offset(-21),
+      dueDate: offset(-7),
+      lineItems: [
+        { id: 'o4', title: 'Paid Overdue', description: '', quantity: 1, unit: 'hrs', rateCents: 9000 },
+      ],
+    },
+  })
+  await run({ op: 'issueInvoice', id: overduePaidId })
+  await run({
+    op: 'recordPayment',
+    invoiceId: overduePaidId,
+    amountCents: 9000,
+    paidAt: today,
+    method: 'card',
+  })
+
+  // 1. Verify 401 config error from Resend surfaces alert banner in Settings and does NOT mark invoice sent.
+  mockResend.enqueueResponse(401, { name: 'invalid_api_key', message: 'API key is invalid' })
   const badSend = await api(
     'send-email',
     {
@@ -81,6 +114,11 @@ export async function verifyResendFixture({ origin, api, login, mockResend }) {
     502,
   )
   assert.match(badSend.error, /API key is invalid/)
+  assert.equal(
+    (await api('workspace')).invoices.find((i) => i.id === manualInvId)?.sentAt,
+    undefined,
+    '401 send failure must not set sentAt',
+  )
 
   // 2. Playwright browser verification: Settings unlocked + 401 banner + save clears banner + 320/360/390px + direct Send email!
   mockResend.setNextResponse(200, { id: 're_mock_manual_1' })
@@ -136,54 +174,118 @@ export async function verifyResendFixture({ origin, api, login, mockResend }) {
     await expect(page.locator('.delivery-row').first()).toContainText('Manual email')
     await expect(page.locator('.delivery-row').first()).toContainText('Sent')
 
-    // Verify mock Resend captured the manual email with proper Bearer auth & Idempotency-Key.
+    // Verify mock Resend captured the manual email with proper method, path, Bearer auth & Idempotency-Key.
     const manualReqs = mockResend.requests.filter((r) => r.idempotencyKey.startsWith('wb-send-'))
     assert.equal(manualReqs.length, 2) // 1st was the 401 probe, 2nd was the 200 browser send
     const sentReq = manualReqs[1]
+    assert.equal(sentReq.method, 'POST')
+    assert.equal(sentReq.url, '/emails')
     assert.equal(sentReq.auth, 'Bearer re_mock_test_key')
     assert.equal(sentReq.body.from, 'Resend Studio <billing@mock-studio.example>')
     assert.deepEqual(sentReq.body.to, ['ap@resend-client.example'])
     assert(sentReq.body.text.includes('https://buy.stripe.com/resend_fixture_pay'))
 
-    // 3. Trigger real Durable Object alarm via POST /api/test/alarm (schedules setAlarm(Date.now())).
-    async function triggerRealAlarmAndWait() {
-      const before = await api('test/alarm-state')
-      await api('test/alarm', {})
+    // P5-S10: Manual send-email replay with the same requestId produces ONLY 1 upstream Resend call!
+    const replayReqId = randomUUID()
+    const replayPayload = {
+      requestId: replayReqId,
+      documentKind: 'invoice',
+      documentId: manualInvId,
+      to: 'ap@resend-client.example',
+      subject: 'Replay test invoice',
+      text: 'Testing exact manual send idempotency replay',
+    }
+    const replayFirst = await api('send-email', replayPayload, 200)
+    assert.equal(replayFirst.ok, true)
+    const replaySecond = await api('send-email', replayPayload, 200)
+    assert.equal(replaySecond.ok, true)
+    assert.equal(replaySecond.replayed, true)
+    assert.equal(
+      mockResend.requests.filter((r) => r.idempotencyKey === `wb-send-${replayReqId}`).length,
+      1,
+      'Replayed manual send-email must not hit Resend twice',
+    )
+
+    // 3. Mark the 4 overdue test invoices sent ONLY after queueing the 500 response, then drive real DO alarms deterministically.
+    async function waitIdleAlarmState() {
+      let state = await api('test/alarm-state')
+      for (let i = 0; i < 30 && state.running; i++) {
+        await new Promise((r) => setTimeout(r, 150))
+        state = await api('test/alarm-state')
+      }
+      assert.equal(state.running, false, 'Previous alarm still running before test trigger')
+      return state
+    }
+
+    async function waitForNextAlarm(beforeRunCount) {
       for (let i = 0; i < 30; i++) {
         await new Promise((r) => setTimeout(r, 250))
         const cur = await api('test/alarm-state')
-        if (cur.runCount > before.runCount && !cur.running) return cur
+        if (cur.runCount > beforeRunCount && !cur.running) return cur
       }
       throw new Error('Timed out waiting for Durable Object alarm to complete')
     }
 
+    async function triggerRealAlarmAndWait(body = {}) {
+      const before = await waitIdleAlarmState()
+      await api('test/alarm', body)
+      return waitForNextAlarm(before.runCount)
+    }
+
+    // P5-S9: First alarm hits Resend 500 -> stays pending; second alarm retries with EXACT same Idempotency-Key & body -> 200 sent!
+    const before500 = await waitIdleAlarmState()
+    mockResend.enqueueResponse(500, { name: 'application_error', message: 'Temporary upstream outage' })
     mockResend.setNextResponse(200, { id: 're_mock_reminder_1' })
-    await triggerRealAlarmAndWait()
-    const remReqsAfter1 = mockResend.requests.filter((r) => r.idempotencyKey.startsWith('wb-rem-'))
-    assert.equal(remReqsAfter1.length, 1, 'Expected exactly 1 overdue reminder on first DO alarm run')
-    assert.equal(remReqsAfter1[0].auth, 'Bearer re_mock_test_key')
-    assert.equal(remReqsAfter1[0].idempotencyKey, `wb-rem-${overdueActiveId}-${offset(-7)}-s7`)
-    assert(remReqsAfter1[0].body.text.includes('$300.00'))
-    assert(remReqsAfter1[0].body.text.includes('https://buy.stripe.com/resend_fixture_pay'))
-    assert(!remReqsAfter1[0].body.text.includes('/i/'))
-    assert(!remReqsAfter1[0].body.text.includes('/c/'))
+    await run({ op: 'markSent', id: overdueActiveId })
+    await run({ op: 'markSent', id: overduePausedId })
+    await run({ op: 'markSent', id: overdueBacklogId })
+    await run({ op: 'markSent', id: overduePaidId })
+    await api('test/alarm', {})
+    await waitForNextAlarm(before500.runCount)
+    const remReqsAfter500 = mockResend.requests.filter((r) => r.idempotencyKey.startsWith('wb-rem-'))
+    assert.equal(remReqsAfter500.length, 1, 'Expected 1 reminder attempt on initial 500 alarm run')
+    assert.equal(remReqsAfter500[0].idempotencyKey, `wb-rem-${overdueActiveId}-${offset(-7)}-s7`)
 
-    // Trigger DO alarm a SECOND time -> idempotent: still exactly 1 reminder total, 0 for paused invoice!
-    await triggerRealAlarmAndWait()
-    const remReqsAfter2 = mockResend.requests.filter((r) => r.idempotencyKey.startsWith('wb-rem-'))
-    assert.equal(remReqsAfter2.length, 1, 'Second DO alarm must NOT duplicate overdue reminder')
+    await triggerRealAlarmAndWait({ fastForwardPending: true })
+    const remReqsAfterRetry = mockResend.requests.filter((r) => r.idempotencyKey.startsWith('wb-rem-'))
+    assert.equal(remReqsAfterRetry.length, 2, 'Expected exact retry attempt on second DO alarm run')
+    assert.equal(remReqsAfterRetry[1].method, 'POST')
+    assert.equal(remReqsAfterRetry[1].url, '/emails')
+    assert.equal(remReqsAfterRetry[1].auth, 'Bearer re_mock_test_key')
+    assert.equal(remReqsAfterRetry[1].idempotencyKey, remReqsAfter500[0].idempotencyKey)
+    assert.deepEqual(remReqsAfterRetry[1].body, remReqsAfter500[0].body)
+    assert.equal(remReqsAfterRetry[1].body.from, 'Resend Studio <billing@mock-studio.example>')
+    assert.deepEqual(remReqsAfterRetry[1].body.to, ['ap@resend-client.example'])
+    assert(remReqsAfterRetry[1].body.text.includes('$300.00'))
+    assert(remReqsAfterRetry[1].body.text.includes('https://buy.stripe.com/resend_fixture_pay'))
+    assert(!remReqsAfterRetry[1].body.text.includes('/i/'))
+    assert(!remReqsAfterRetry[1].body.text.includes('/c/'))
 
-    // Confirm delivery log appears on the active overdue invoice UI and NOT on the paused invoice.
+    // Trigger DO alarm a THIRD time -> idempotent: 0 additional sends, 0 for paused/backlog/paid invoices!
+    await triggerRealAlarmAndWait()
+    const remReqsAfter3 = mockResend.requests.filter((r) => r.idempotencyKey.startsWith('wb-rem-'))
+    assert.equal(remReqsAfter3.length, 2, 'Third DO alarm must NOT duplicate overdue reminder')
+    // Total upstream Resend requests: 401 probe (1) + browser send (1) + manual replay (1) + alarm 500 (1) + alarm 200 retry (1) = 5.
+    assert.equal(mockResend.requests.length, 5)
+    for (const req of mockResend.requests) {
+      assert.equal(req.method, 'POST')
+      assert.equal(req.url, '/emails')
+    }
+
+    // Confirm delivery log appears on the active overdue invoice UI and NOT on paused, backlog, or paid invoices.
     await page.goto(origin + '/invoices/' + overdueActiveId)
     await expect(page.locator('.delivery-row').first()).toContainText('Overdue reminder (+7d)')
     await expect(page.locator('.delivery-row').first()).toContainText('Sent')
+    for (const silentId of [overduePausedId, overdueBacklogId, overduePaidId]) {
+      await page.goto(origin + '/invoices/' + silentId)
+      await expect(page.getByText('No emails sent from WaveBook for this document yet.')).toBeVisible()
+    }
     await page.goto(origin + '/invoices/' + overduePausedId)
-    await expect(page.getByText('No emails sent from WaveBook for this document yet.')).toBeVisible()
     await expect(page.getByRole('button', { name: 'Resume reminders', exact: true })).toBeVisible()
   } finally {
     await browser.close()
   }
   console.log(
-    'Opt-in Resend fixture (401 banner, Settings unlock, manual send, real DO alarm reminder + idempotency + pause) ok',
+    'Opt-in Resend fixture (401 banner, Settings unlock, manual send + replay, real DO alarm 500->200 retry + idempotency + pause/backlog/paid guards) ok',
   )
 }
