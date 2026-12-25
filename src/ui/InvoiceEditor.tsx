@@ -2,7 +2,7 @@ import { useRef, useState, type ReactNode } from 'react'
 import { Link, useBlocker, useNavigate } from '@tanstack/react-router'
 import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
-import { ArrowLeft, Copy, LockKeyhole, Pencil, Trash2 } from 'lucide-react'
+import { ArrowLeft, BellOff, BellRing, Copy, LockKeyhole, Pencil, Send, Trash2 } from 'lucide-react'
 import { invoiceLayout } from '../lib/documents/layout'
 import {
   computeInvoiceTotals,
@@ -12,8 +12,17 @@ import {
   money,
   PAYMENT_METHODS,
   paymentMethodLabel,
+  paymentUrlHost,
+  resolveInvoicePaymentUrl,
 } from '../lib/invoice'
-import type { Invoice, InvoiceDesign, InvoiceLineItem, InvoicePayment, PaymentMethod } from '../lib/types'
+import type {
+  Invoice,
+  InvoiceDesign,
+  InvoiceLineItem,
+  InvoicePayment,
+  PaymentLinkMode,
+  PaymentMethod,
+} from '../lib/types'
 import { Modal } from './Account'
 import {
   DocumentSettingsPanel,
@@ -25,6 +34,7 @@ import {
   type ConfirmQuestion,
 } from './DocumentPaperEditor'
 import { DownloadInvoice, InvoiceSheet, StatusBadge } from './InvoiceSheet'
+import { EmailDeliveryHistory, SendDocumentModal } from './SendDocumentModal'
 import { CopyLink, useTask } from './shared'
 import { SelectField, useWorkspace } from './Workspace'
 
@@ -89,8 +99,15 @@ export function deletePrompt(invoice: Invoice): ConfirmQuestion {
   }
 }
 
+const paymentLinkModes: Record<PaymentLinkMode, string> = {
+  inherit: 'Use Settings default',
+  none: 'None (hide Pay button)',
+  custom: 'Custom https:// link',
+}
+
 function Editor({ invoice, onDone }: { invoice: Invoice; onDone?: () => void }) {
   const {
+    state,
     run,
     status: { today },
   } = useWorkspace()
@@ -157,6 +174,8 @@ function Editor({ invoice, onDone }: { invoice: Invoice; onDone?: () => void }) 
       business,
       details,
       design: d,
+      paymentLinkMode: current.paymentLinkMode,
+      paymentUrl: current.paymentLinkMode === 'custom' ? current.paymentUrl.trim() : '',
       ...(expenseIdsChanged ? { expenseIds: current.expenseIds } : {}),
     })
     setDraft(undefined)
@@ -305,6 +324,43 @@ function Editor({ invoice, onDone }: { invoice: Invoice; onDone?: () => void }) 
             saved={saved}
             currencyLocked={hasClaims}
             currencyLockReason="Currency is locked while billed time or expenses are attached."
+            extra={
+              <section className="panel inset stack">
+                <h3>Payment link</h3>
+                <SelectField<PaymentLinkMode>
+                  label="Pay invoice button"
+                  options={paymentLinkModes}
+                  value={current.paymentLinkMode}
+                  onChange={(paymentLinkMode) =>
+                    update({
+                      paymentLinkMode,
+                      paymentUrl: paymentLinkMode === 'custom' ? current.paymentUrl : '',
+                    })
+                  }
+                />
+                {current.paymentLinkMode === 'inherit' && (
+                  <p className="small">
+                    {state.billing.defaultPaymentUrl
+                      ? `Uses Settings default (${paymentUrlHost(state.billing.defaultPaymentUrl) || 'https'}).`
+                      : 'No default payment link set in Settings. The Pay invoice button stays hidden.'}
+                  </p>
+                )}
+                {current.paymentLinkMode === 'custom' && (
+                  <label>
+                    Custom payment URL
+                    <Input
+                      className="field"
+                      type="url"
+                      required
+                      maxLength={2048}
+                      placeholder="https://buy.stripe.com/..."
+                      value={current.paymentUrl}
+                      onValueChange={(paymentUrl) => update({ paymentUrl })}
+                    />
+                  </label>
+                )}
+              </section>
+            }
           />
         </fieldset>
       </form>
@@ -490,8 +546,87 @@ function ShareInvoice({ invoice }: { invoice: Invoice }) {
   )
 }
 
+function PaymentLinkCard({ invoice }: { invoice: Invoice }) {
+  const { state, run } = useWorkspace()
+  const { act, busy, error } = useTask()
+  const [mode, setMode] = useState<PaymentLinkMode>(invoice.paymentLinkMode)
+  const [url, setUrl] = useState(invoice.paymentUrl)
+  const [saved, setSaved] = useState(false)
+  const effectiveUrl = resolveInvoicePaymentUrl(
+    { ...invoice, paymentLinkMode: mode, paymentUrl: mode === 'custom' ? url : '' },
+    state.billing,
+  )
+  const dirty = mode !== invoice.paymentLinkMode || (mode === 'custom' && url.trim() !== invoice.paymentUrl)
+  return (
+    <section className="panel inset stack">
+      <h3>Payment link</h3>
+      <form
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault()
+          setSaved(false)
+          act(async () => {
+            await run({
+              op: 'setInvoicePaymentLink',
+              id: invoice.id,
+              paymentLinkMode: mode,
+              paymentUrl: mode === 'custom' ? url.trim() : '',
+            })
+            setSaved(true)
+          })
+        }}
+      >
+        <SelectField<PaymentLinkMode>
+          label="Pay invoice button"
+          options={paymentLinkModes}
+          value={mode}
+          onChange={(next) => {
+            setSaved(false)
+            setMode(next)
+            if (next !== 'custom') setUrl('')
+          }}
+        />
+        {mode === 'custom' && (
+          <label>
+            Custom payment URL
+            <Input
+              className="field"
+              type="url"
+              required
+              maxLength={2048}
+              placeholder="https://buy.stripe.com/..."
+              value={url}
+              onValueChange={(v) => {
+                setSaved(false)
+                setUrl(v)
+              }}
+            />
+          </label>
+        )}
+        <p className="small">
+          {effectiveUrl
+            ? `Unpaid view shows Pay invoice (${paymentUrlHost(effectiveUrl)}).`
+            : 'Pay invoice button is hidden for this invoice.'}
+        </p>
+        {error}
+        <div className="row actions wrap">
+          <Button type="submit" className="btn" disabled={busy || !dirty}>
+            Save payment link
+          </Button>
+          {saved && (
+            <span className="small" role="status">
+              Saved.
+            </span>
+          )}
+        </div>
+      </form>
+    </section>
+  )
+}
+
 function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
   const {
+    state,
     run,
     status: { today },
   } = useWorkspace()
@@ -499,7 +634,11 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
   const { busy, act, error } = useTask()
   const [ask, confirmation] = useConfirmation()
   const [payment, setPayment] = useState(false)
+  const [sending, setSending] = useState(false)
   const { id, revision, sentAt, entryIds, expenseIds, payments, currency } = invoice
+  const invoiceDeliveries = state.emailDeliveries.filter(
+    (d) => d.documentKind === 'invoice' && d.documentId === id,
+  )
   const summary = invoicePaymentSummary(invoice)
   const isPaid = summary.state === 'paid'
   const isPartial = summary.state === 'partial'
@@ -534,6 +673,10 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
   }
   const actions = !isPaid && (
     <>
+      <Button className="btn" disabled={busy} onClick={() => setSending(true)}>
+        <Send size={16} />
+        Send invoice
+      </Button>
       {!sentAt && (
         <Button className="btn" disabled={busy} onClick={() => act(() => run({ op: 'markSent', id }))}>
           Mark as sent
@@ -633,6 +776,53 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
             {actions && <div className="row wrap actions">{actions}</div>}
           </section>
           <ShareInvoice invoice={invoice} />
+          {!isPaid && (
+            <PaymentLinkCard
+              key={invoice.id + ':' + invoice.paymentLinkMode + ':' + invoice.paymentUrl}
+              invoice={invoice}
+            />
+          )}
+          {!isPaid && state.capabilities.emailConfigured && state.billing.reminders.enabled && (
+            <section className="panel inset stack">
+              <h3>Overdue reminders</h3>
+              <p className="small">
+                {invoice.remindersPaused
+                  ? 'Automatic overdue reminders are paused for this invoice.'
+                  : 'Automatic overdue reminders follow your Settings schedule once this invoice is sent.'}
+              </p>
+              <div>
+                <Button
+                  className="btn"
+                  disabled={busy}
+                  onClick={() =>
+                    act(() =>
+                      run({
+                        op: 'setInvoiceRemindersPaused',
+                        id,
+                        paused: !invoice.remindersPaused,
+                      }),
+                    )
+                  }
+                >
+                  {invoice.remindersPaused ? (
+                    <>
+                      <BellRing size={16} aria-hidden />
+                      Resume reminders
+                    </>
+                  ) : (
+                    <>
+                      <BellOff size={16} aria-hidden />
+                      Pause reminders
+                    </>
+                  )}
+                </Button>
+              </div>
+            </section>
+          )}
+          <EmailDeliveryHistory
+            deliveries={invoiceDeliveries}
+            showWhenEmpty={state.capabilities.emailConfigured}
+          />
           {entryIds.length > 0 && (
             <section className="panel inset stack">
               <h3>Billed time</h3>
@@ -663,6 +853,7 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
       </div>
       {confirmation}
       {payment && <RecordPaymentModal invoice={invoice} close={() => setPayment(false)} />}
+      {sending && <SendDocumentModal kind="invoice" invoice={invoice} close={() => setSending(false)} />}
     </>
   )
 }

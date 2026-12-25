@@ -1,7 +1,7 @@
 import { useRef, useState, type ReactNode } from 'react'
 import { Link, useBlocker, useNavigate } from '@tanstack/react-router'
 import { Button } from '@ui-sdk/react/button'
-import { ArrowLeft, ArrowRight, CheckCircle2, LockKeyhole, Pencil, RotateCcw, Send } from 'lucide-react'
+import { ArrowLeft, ArrowRight, CheckCircle2, LockKeyhole, Mail, Pencil, RotateCcw, Send } from 'lucide-react'
 import { estimateLayout } from '../lib/documents/layout'
 import { computeInvoiceTotals, estimateDisplayStatus, estimateExpiryNote } from '../lib/invoice'
 import type { Estimate, InvoiceDesign } from '../lib/types'
@@ -14,6 +14,7 @@ import {
   useConfirmation,
 } from './DocumentPaperEditor'
 import { DownloadEstimate, EstimateSheet, EstimateStatusBadge } from './InvoiceSheet'
+import { EmailDeliveryHistory, SendDocumentModal } from './SendDocumentModal'
 import { CopyLink, useTask } from './shared'
 import { useWorkspace } from './Workspace'
 
@@ -331,7 +332,11 @@ function EstimateDetailView({ estimate, onEdit }: { estimate: Estimate; onEdit: 
   const navigate = useNavigate()
   const { busy, act, error } = useTask()
   const [ask, confirmation] = useConfirmation()
+  const [sending, setSending] = useState(false)
   const { id, revision, status, convertedInvoiceId } = estimate
+  const estimateDeliveries = state.emailDeliveries.filter(
+    (d) => d.documentKind === 'estimate' && d.documentId === id,
+  )
   const display = estimateDisplayStatus(estimate, today)
   const converted = convertedInvoiceId !== null
   const linkedInvoice = convertedInvoiceId
@@ -401,6 +406,12 @@ function EstimateDetailView({ estimate, onEdit }: { estimate: Estimate; onEdit: 
           <Button className="btn" disabled={busy} onClick={onEdit}>
             <Pencil size={16} />
             Edit estimate
+          </Button>
+        )}
+        {!converted && status === 'sent' && (
+          <Button className="btn" disabled={busy} onClick={() => setSending(true)}>
+            <Mail size={16} />
+            Send estimate
           </Button>
         )}
         {canResend && (
@@ -521,9 +532,14 @@ function EstimateDetailView({ estimate, onEdit }: { estimate: Estimate; onEdit: 
             </div>
           </section>
           <ShareEstimate estimate={estimate} />
+          <EmailDeliveryHistory
+            deliveries={estimateDeliveries}
+            showWhenEmpty={state.capabilities.emailConfigured}
+          />
         </aside>
       </div>
       {confirmation}
+      {sending && <SendDocumentModal kind="estimate" estimate={estimate} close={() => setSending(false)} />}
     </>
   )
 }

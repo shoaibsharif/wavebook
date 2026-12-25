@@ -11,6 +11,7 @@ type WorkspaceContext = {
   status: Owner
   state: Workspace
   run: Run
+  refresh: () => Promise<void>
   editClient: (client: Client | 'new') => void
 }
 
@@ -60,6 +61,8 @@ export function WorkspaceLayout({ status, state }: { status: Owner; state: Works
     }
   }
 
+  const refresh = () => router.invalidate({ sync: true })
+
   function close() {
     setDialog(undefined)
   }
@@ -95,7 +98,7 @@ export function WorkspaceLayout({ status, state }: { status: Owner; state: Works
         </div>
       </header>
       <main className="main">
-        <Context.Provider value={{ status, state, run, editClient: setDialog }}>
+        <Context.Provider value={{ status, state, run, refresh, editClient: setDialog }}>
           <Outlet />
         </Context.Provider>
         {dialog && (

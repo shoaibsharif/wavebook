@@ -88,12 +88,41 @@ function AccentField({ value, onChange }: { value: string; onChange: (color: str
   )
 }
 
+function formatSendHour(hour: number) {
+  const suffix = hour >= 12 ? 'PM' : 'AM'
+  const h12 = hour % 12 === 0 ? 12 : hour % 12
+  return `${h12}:00 ${suffix}`
+}
+
+const sendHourOptions: Record<string, string> = Object.fromEntries(
+  Array.from({ length: 24 }, (_, h) => [String(h), formatSendHour(h)]),
+)
+
+function parseReminderDays(raw: string): number[] | null {
+  const parts = raw
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean)
+  if (parts.length < 1 || parts.length > 3) return null
+  const nums: number[] = []
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) return null
+    const n = Number(part)
+    if (!Number.isInteger(n) || n < 1 || n > 90) return null
+    nums.push(n)
+  }
+  const unique = [...new Set(nums)].sort((a, b) => a - b)
+  if (unique.length !== nums.length) return null
+  return unique
+}
+
 function billingFields({
   defaultHourlyRateCents,
   defaultTaxRate,
   defaultPaymentTermsDays,
   defaultEstimateValidDays,
   defaultMileageRateMills,
+  reminders,
   ...rest
 }: BillingProfile) {
   return {
@@ -103,17 +132,25 @@ function billingFields({
     terms: String(defaultPaymentTermsDays),
     estimateValidDays: String(defaultEstimateValidDays),
     mileageRate: defaultMileageRateMills == null ? '' : formatMileageRateDecimal(defaultMileageRateMills),
+    remindersEnabled: reminders.enabled,
+    reminderDaysText: reminders.daysAfterDue.join(', '),
+    reminderSendHour: String(reminders.sendHourLocal),
   }
 }
 
 export function BillingSettings() {
-  const { state, run } = useWorkspace()
+  const {
+    state,
+    run,
+    status: { timezone },
+  } = useWorkspace()
   const { act, busy, error } = useTask()
   const [draft, setDraft] = useState<ReturnType<typeof billingFields>>()
   const [saved, setSaved] = useState(false)
   const [logoError, setLogoError] = useState('')
   const [reading, setReading] = useState(false)
   const values = draft ?? billingFields(state.billing)
+  const { emailConfigured, envEmailFrom, emailHealth } = state.capabilities
   function change(fields: Partial<typeof values>) {
     setSaved(false)
     setDraft((current) => ({ ...(current ?? values), ...fields }))
@@ -121,7 +158,13 @@ export function BillingSettings() {
   function field(
     key: Exclude<
       keyof typeof values,
-      'weekStart' | 'headerStyle' | 'defaultFont' | 'defaultTemplate' | 'defaultMileageUnit' | 'reminders'
+      | 'weekStart'
+      | 'headerStyle'
+      | 'defaultFont'
+      | 'defaultTemplate'
+      | 'defaultMileageUnit'
+      | 'remindersEnabled'
+      | 'reminderSendHour'
     >,
   ) {
     return {
@@ -149,7 +192,9 @@ export function BillingSettings() {
       estimateValidDays,
       taxRate,
       mileageRate,
-      reminders: _reminders,
+      remindersEnabled,
+      reminderDaysText,
+      reminderSendHour,
       ...rest
     } = values
     let defaultMileageRateMills: number | null = null
@@ -157,6 +202,18 @@ export function BillingSettings() {
       defaultMileageRateMills = parseMileageRateMills(mileageRate)
       if (defaultMileageRateMills === null) {
         throw Error('Enter a positive mileage rate with up to 3 decimal places, or leave it blank.')
+      }
+    }
+    let remindersPayload: { enabled: boolean; daysAfterDue: number[]; sendHourLocal: number } | undefined
+    if (emailConfigured) {
+      const parsedDays = parseReminderDays(reminderDaysText)
+      if (!parsedDays) {
+        throw Error('Enter 1 to 3 unique reminder day offsets between 1 and 90, separated by commas.')
+      }
+      remindersPayload = {
+        enabled: remindersEnabled,
+        daysAfterDue: parsedDays,
+        sendHourLocal: Number(reminderSendHour),
       }
     }
     await run({
@@ -170,6 +227,14 @@ export function BillingSettings() {
         defaultEstimateValidDays: Number(estimateValidDays),
         defaultTaxRate: Number(taxRate),
         defaultMileageRateMills,
+        defaultPaymentUrl: values.defaultPaymentUrl.trim(),
+        ...(emailConfigured
+          ? {
+              emailFrom: values.emailFrom.trim(),
+              emailReplyTo: values.emailReplyTo.trim(),
+              reminders: remindersPayload,
+            }
+          : {}),
       },
     })
     setDraft(undefined)
@@ -353,6 +418,91 @@ export function BillingSettings() {
                 <Textarea {...field('defaultNotes')} rows={2} maxLength={10000} />
               </label>
             </div>
+          </div>
+          <div className="billing-section">
+            <h3>Online payment link</h3>
+            <label>
+              Default payment link (optional)
+              <Input
+                {...field('defaultPaymentUrl')}
+                type="url"
+                maxLength={2048}
+                placeholder="https://buy.stripe.com/..."
+              />
+            </label>
+            <p className="small mt-2">
+              Optional https:// payment link (Stripe Payment Link, Wise, PayPal.me). Renders one Pay invoice
+              button on unpaid shared invoices and client portals. Hidden when blank.
+            </p>
+          </div>
+          <div className="billing-section stack">
+            <h3>Email delivery &amp; reminders</h3>
+            {!emailConfigured ? (
+              <p className="small">
+                Direct email sending and gentle overdue reminders are off. Add an optional RESEND_API_KEY
+                secret in Cloudflare Worker settings to unlock them.
+              </p>
+            ) : (
+              <>
+                {emailHealth.configError && (
+                  <p className="warning" role="alert">
+                    Email provider error ({emailHealth.configError.at.slice(0, 16).replace('T', ' ')} UTC):{' '}
+                    {emailHealth.configError.message} Save updated email settings below to resume reminders.
+                  </p>
+                )}
+                <div className="billing-grid">
+                  <label>
+                    From email
+                    <Input
+                      {...field('emailFrom')}
+                      type="email"
+                      maxLength={254}
+                      placeholder={envEmailFrom || 'billing@yourdomain.com'}
+                    />
+                  </label>
+                  <label>
+                    Reply-to email (optional)
+                    <Input
+                      {...field('emailReplyTo')}
+                      type="email"
+                      maxLength={254}
+                      placeholder="you@yourdomain.com"
+                    />
+                  </label>
+                </div>
+                {envEmailFrom && (
+                  <p className="small">Leave From email blank to use WAVEBOOK_EMAIL_FROM ({envEmailFrom}).</p>
+                )}
+                <label className="choice">
+                  <Checkbox
+                    checked={values.remindersEnabled}
+                    onChange={(remindersEnabled) => change({ remindersEnabled })}
+                  />
+                  Send gentle overdue invoice reminders automatically
+                </label>
+                {values.remindersEnabled && (
+                  <>
+                    <div className="billing-grid">
+                      <label>
+                        Days after due date (up to 3, max 90)
+                        <Input {...field('reminderDaysText')} placeholder="7, 14, 30" maxLength={40} />
+                      </label>
+                      <SelectField
+                        label={`Send hour (${timezone})`}
+                        options={sendHourOptions}
+                        value={values.reminderSendHour}
+                        onChange={(reminderSendHour) => change({ reminderSendHour })}
+                      />
+                    </div>
+                    <p className="small">
+                      {state.billing.reminders.activeFrom
+                        ? `Active for reminder dates on or after ${state.billing.reminders.activeFrom}. Older overdue invoices are skipped.`
+                        : 'Only reminder dates falling on or after today will send so older invoices are never emailed.'}
+                    </p>
+                  </>
+                )}
+              </>
+            )}
           </div>
           <label>
             Default PDF footer

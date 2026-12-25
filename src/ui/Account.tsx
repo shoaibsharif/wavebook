@@ -249,11 +249,13 @@ export function ResetPassword() {
 export function Modal({
   initialFocus,
   title,
+  className,
   onClose,
   children,
 }: {
   initialFocus?: string
   title: string
+  className?: string
   onClose: () => void
   children: ReactNode
 }) {
@@ -264,7 +266,10 @@ export function Modal({
         if (!open) onClose()
       }}
     >
-      <DialogContent className="wb-dialog" initialFocus={initialFocus}>
+      <DialogContent
+        className={className ? `wb-dialog ${className}` : 'wb-dialog'}
+        initialFocus={initialFocus}
+      >
         <div className="row between">
           <DialogTitle>{title}</DialogTitle>
           <DialogClose aria-label="Close" className="icon">

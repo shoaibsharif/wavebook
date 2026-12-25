@@ -1,8 +1,14 @@
 import { createFileRoute, notFound, useRouter } from '@tanstack/react-router'
 import { Button } from '@ui-sdk/react/button'
-import { CircleAlert, CircleCheck, Info, Printer } from 'lucide-react'
+import { CircleAlert, CircleCheck, ExternalLink, Info, Printer } from 'lucide-react'
 import { useEffect } from 'react'
-import { invoiceDisplayStatus, invoicePaymentSummary, money } from '../lib/invoice'
+import {
+  invoiceDisplayStatus,
+  invoicePaymentSummary,
+  money,
+  paymentUrlHost,
+  safePaymentUrl,
+} from '../lib/invoice'
 import type { PublicInvoice } from '../lib/types'
 import { DownloadInvoice, InvoiceSheet } from '../ui/InvoiceSheet'
 
@@ -96,6 +102,11 @@ function PublicInvoicePage() {
 
   if (!invoice) return <Unavailable />
   const sender = invoice.design.businessName.trim() || invoice.business.trim().split(/\r?\n/, 1)[0]
+  const summary = invoicePaymentSummary(invoice)
+  const payHref = safePaymentUrl(invoice.paymentUrl)
+  const payHost = payHref ? paymentUrlHost(payHref) : ''
+  const showPayButton = !!payHref && summary.state !== 'paid' && summary.balanceDueCents > 0
+
   return (
     <>
       <header className="public-invoice-bar row wrap no-print">
@@ -110,6 +121,23 @@ function PublicInvoicePage() {
       </header>
       <main className="main public-invoice stack">
         <PaymentStatus invoice={invoice} />
+        {showPayButton && (
+          <section className="panel public-pay-action row between wrap no-print">
+            <div>
+              <div className="small">
+                {summary.state === 'partial' ? 'Remaining balance' : 'Amount due'}
+                {payHost ? ` · Opens ${payHost}` : ''}
+              </div>
+              <strong className="pay-action-amount">
+                {money(summary.balanceDueCents, invoice.currency)}
+              </strong>
+            </div>
+            <a className="btn primary" href={payHref} target="_blank" rel="noopener noreferrer">
+              Pay invoice
+              <ExternalLink size={16} aria-hidden />
+            </a>
+          </section>
+        )}
         {invoice.details.trim() && (
           <section className="panel public-pay-card no-print">
             <h2>How to pay</h2>

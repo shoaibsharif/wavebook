@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
-import { ArrowLeft, Clock3, Mail, MapPin, Plus } from 'lucide-react'
+import { ArrowLeft, Clock3, ExternalLink, Link2, Mail, MapPin, Plus } from 'lucide-react'
 import { formatClientTerms, formatCurrencyTotals, projectBudgetMap, summarizeClient } from '../lib/clients'
 import { canInvoiceExpense } from '../lib/expense'
 import { buildInitialDesign, invoiceDisplayStatus, invoiceDueNote, money } from '../lib/invoice'
@@ -10,8 +10,9 @@ import { formatHMM } from '../lib/time'
 import type { BillingMethod, Client, Project, ProjectBudgetType } from '../lib/types'
 import { Modal } from './Account'
 import { BudgetIndicator } from './BudgetIndicator'
+import { useConfirmation } from './DocumentPaperEditor'
 import { StatusBadge } from './InvoiceSheet'
-import { ArchiveButton, RateField, useArchiveFilter, useTask } from './shared'
+import { ArchiveButton, CopyLink, RateField, useArchiveFilter, useTask } from './shared'
 import { canInvoice } from './time/AllEntriesView'
 import { dateLabel, entryLookup, EntryStatus } from './time/DayView'
 import { GenerateInvoiceModal } from './time/GenerateInvoiceModal'
@@ -144,6 +145,92 @@ function ProjectEditor({ client, project, close }: { client: Client; project?: P
 }
 
 const dateStyle = { month: 'short', day: 'numeric', year: 'numeric' } as const
+
+function ClientPortalPanel({ client }: { client: Client }) {
+  const { run } = useWorkspace()
+  const { act, busy, error } = useTask()
+  const [ask, confirmation] = useConfirmation()
+  const [token, setToken] = useState<string>()
+  const { activePortalLink, id } = client
+
+  async function createOrReplace() {
+    if (
+      activePortalLink &&
+      !(await ask({
+        action: 'Replace portal link',
+        description: 'Replacing creates a new link and invalidates earlier links.',
+      }))
+    ) {
+      return
+    }
+    const result = await run({ op: 'clientPortalLink', id })
+    setToken(result.token)
+  }
+
+  async function revoke() {
+    if (
+      await ask({
+        action: 'Revoke portal link',
+        description: 'Anyone with this client portal URL will immediately lose access.',
+      })
+    ) {
+      await run({ op: 'clientPortalRevoke', id })
+      setToken(undefined)
+    }
+  }
+
+  const portalUrl = token ? location.origin + '/c/' + token : ''
+
+  return (
+    <section className="panel inset stack">
+      <div className="row between wrap">
+        <div>
+          <h2>Client portal</h2>
+          <p className="small">
+            Share one private link where {client.name} can review estimates, view open and paid invoices, and
+            download PDFs without signing in.
+          </p>
+        </div>
+        <div className="row actions wrap">
+          <Button className="btn" disabled={busy} onClick={() => act(createOrReplace)}>
+            <Link2 size={16} aria-hidden />
+            {activePortalLink ? 'Replace portal link' : 'Create portal link'}
+          </Button>
+          {activePortalLink && (
+            <Button className="btn danger" disabled={busy} onClick={() => act(revoke)}>
+              Revoke portal link
+            </Button>
+          )}
+        </div>
+      </div>
+      {activePortalLink &&
+        (portalUrl ? (
+          <div className="stack">
+            <p className="small">
+              Copy this link now. For security, WaveBook only stores a digest and cannot show this URL again.
+            </p>
+            <CopyLink key={token} url={portalUrl} />
+            <div>
+              <a className="text-link row" href={portalUrl} target="_blank" rel="noopener noreferrer">
+                Open client portal
+                <ExternalLink size={15} aria-hidden />
+              </a>
+            </div>
+          </div>
+        ) : (
+          <p className="small">
+            An active portal link exists. Replace link to generate a new URL, or revoke access.
+          </p>
+        ))}
+      <p className="small">
+        Revoking an individual invoice share link does not hide issued invoices from this portal. Revoke the
+        portal link here to remove portal access.
+      </p>
+      {error}
+      {confirmation}
+    </section>
+  )
+}
 
 export function ClientDetailPage({ clientId }: { clientId: string }) {
   const {
@@ -310,6 +397,8 @@ export function ClientDetailPage({ clientId }: { clientId: string }) {
           <dd>{formatCurrencyTotals(summary.currencies, 'collectedCents', client.currency)}</dd>
         </div>
       </dl>
+
+      <ClientPortalPanel client={client} />
 
       <section className="panel inset stack">
         <div className="row between wrap">

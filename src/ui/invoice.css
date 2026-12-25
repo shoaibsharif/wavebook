@@ -910,6 +910,150 @@ textarea.paper-field {
   font-weight: 700;
   letter-spacing: normal;
 }
+.public-pay-action {
+  padding: 16px 20px;
+  gap: 14px;
+}
+.pay-action-amount {
+  display: block;
+  margin-top: 2px;
+  font-size: 24px;
+  letter-spacing: -0.03em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.portal-brand {
+  min-width: 0;
+}
+.portal-logo {
+  max-height: 36px;
+  max-width: 160px;
+  object-fit: contain;
+}
+.main.public-portal {
+  max-width: 980px;
+  padding-top: 28px;
+  gap: 20px;
+  overflow-wrap: anywhere;
+}
+.portal-head p {
+  margin-top: 6px;
+}
+.portal-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+.portal-kpis .panel {
+  padding: 18px 20px;
+}
+.portal-kpis dt {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sub);
+}
+.portal-kpis dd {
+  margin-top: 6px;
+  font-size: clamp(20px, 2.2vw, 28px);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.portal-kpis .portal-kpi-overdue dd {
+  color: #aa3432;
+}
+.portal-kpis .small {
+  margin-top: 4px;
+}
+.portal-list {
+  display: flex;
+  flex-direction: column;
+}
+.portal-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 14px 18px;
+  padding: 16px 22px;
+  border-top: 1px solid var(--line);
+}
+.portal-row-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.portal-row-amount {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.wb-dialog.portal-doc-dialog {
+  width: min(880px, calc(100vw - 24px));
+  max-width: 100%;
+}
+.wb-dialog.send-doc-dialog {
+  width: min(600px, calc(100vw - 24px));
+  max-width: 100%;
+}
+.send-link-box {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #f8fafd;
+  gap: 10px;
+}
+.send-link-box .copy {
+  flex-wrap: wrap;
+}
+.delivery-list {
+  gap: 10px;
+}
+.delivery-row {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.delivery-row:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+.delivery-status.sent {
+  background: #e1f6eb;
+  color: #126847;
+}
+.delivery-status.pending {
+  background: #e4f1ff;
+  color: #164e8c;
+}
+.delivery-status.unknown {
+  background: #fff2cc;
+  color: #815309;
+}
+.delivery-status.failed {
+  background: #ffede9;
+  color: #aa3432;
+}
+.delivery-error {
+  color: #a62b29;
+}
+@media (max-width: 820px) {
+  .portal-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .portal-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 14px 16px;
+  }
+  .portal-row > .actions {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+}
 @media (max-width: 580px) {
   .public-invoice-bar {
     font-size: 16px;
@@ -919,8 +1063,24 @@ textarea.paper-field {
     padding-inline: 10px;
   }
   .public-pay-card,
+  .public-pay-action,
   .public-invoice-banner {
     padding: 14px 16px;
+  }
+  .portal-kpis {
+    gap: 10px;
+  }
+  .portal-kpis .panel {
+    padding: 13px 14px;
+  }
+  .wb-dialog.portal-doc-dialog,
+  .wb-dialog.send-doc-dialog {
+    width: calc(100vw - 16px);
+    padding: 14px;
+  }
+  .send-doc-dialog .btn {
+    white-space: normal;
+    text-align: center;
   }
 }
 @media print {
