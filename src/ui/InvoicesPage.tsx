@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
 import {
   AlertDialog,
@@ -9,7 +9,8 @@ import {
   createConfirm,
 } from '@ui-sdk/react/alert-dialog'
 import { Button } from '@ui-sdk/react/button'
-import { Clock3, Copy, Plus, Trash2 } from 'lucide-react'
+import { Checkbox, CheckboxIndicator } from '@ui-sdk/react/checkbox'
+import { Check, Clock3, Copy, Download, Plus, Trash2, X } from 'lucide-react'
 import {
   buildInitialDesign,
   invoiceDisplayStatus,
@@ -19,11 +20,12 @@ import {
   type InvoiceDisplayStatus,
 } from '../lib/invoice'
 import type { Invoice } from '../lib/types'
+import { sanitizeFilenameSegment } from '../lib/zip'
 import { Modal } from './Account'
 import { FilterBar } from './FilterBar'
 import { deletePrompt } from './InvoiceEditor'
 import { DownloadInvoice, StatusBadge } from './InvoiceSheet'
-import { useTask } from './shared'
+import { saveFile, useTask } from './shared'
 import { dateLabel, entryLookup } from './time/DayView'
 import { GenerateInvoiceModal } from './time/GenerateInvoiceModal'
 import { SelectField, useWorkspace } from './Workspace'
@@ -120,12 +122,16 @@ function InvoiceRow({
   invoice: i,
   today,
   busy,
+  selected,
+  onSelect,
   onDuplicate,
   onDelete,
 }: {
   invoice: Invoice
   today: string
   busy: boolean
+  selected: boolean
+  onSelect: (checked: boolean) => void
   onDuplicate: (invoice: Invoice) => void
   onDelete: (invoice: Invoice) => void
 }) {
@@ -136,13 +142,25 @@ function InvoiceRow({
   const label = i.number || i.design.customNumber || 'draft invoice'
   return (
     <tr>
-      <td>
+      <td className="col-select">
+        <Checkbox
+          className="wb-checkbox"
+          aria-label={'Select ' + label}
+          checked={selected}
+          onCheckedChange={(next) => onSelect(next === true)}
+        >
+          <CheckboxIndicator>
+            <Check size={15} />
+          </CheckboxIndicator>
+        </Checkbox>
+      </td>
+      <td className="col-invoice">
         <Link className="text-link" {...link}>
           {i.number || i.design.customNumber || 'Draft invoice'}
         </Link>
         <div>{i.client || i.design.billTo.split('\n')[0] || 'No client'}</div>
       </td>
-      <td>
+      <td className="col-dates">
         {issued ? dateLabel(issued, dateStyle) : '—'}
         <div className={'small ' + status}>
           {i.paidAt
@@ -154,16 +172,16 @@ function InvoiceRow({
               : 'No due date'}
         </div>
       </td>
-      <td>
+      <td className="col-status">
         <StatusBadge status={status} />
       </td>
-      <td>
+      <td className="col-amount">
         <strong>{money(i.amountCents, i.currency)}</strong>
         {i.paidTotalCents > 0 && i.balanceDueCents > 0 && (
           <div className="small">{money(i.balanceDueCents, i.currency)} due</div>
         )}
       </td>
-      <td>
+      <td className="col-actions">
         <div className="row actions">
           <Link className="text-link" {...link}>
             {status === 'draft' ? 'Edit draft' : 'View'}
@@ -197,10 +215,12 @@ export function InvoicesPage({
   statuses,
   search,
   change,
+  switcher,
 }: {
   statuses: Record<Status, string>
   search: InvoiceSearch
   change: (patch: InvoiceSearch) => void
+  switcher?: React.ReactNode
 }) {
   const {
     state,
@@ -209,6 +229,10 @@ export function InvoicesPage({
   } = useWorkspace()
   const navigate = useNavigate()
   const [modal, setModal] = useState<'new' | 'time'>()
+  const [selectedIds, setSelectedIds] = useState(() => new Set<string>())
+  const [zipProgress, setZipProgress] = useState<{ done: number; total: number } | null>(null)
+  const [zipWarning, setZipWarning] = useState('')
+  const zipAbort = useRef<AbortController | null>(null)
   const { act, busy, error } = useTask()
   const [ask] = useState(() => createConfirm<{ action: string; description: string }>())
   const { invoices, billing } = state
@@ -250,9 +274,60 @@ export function InvoicesPage({
     )
   })
   const visible = filtered.filter((i) => matches(i, status, today)).reverse()
-  function selectStatus(value: Status) {
-    change({ status: value === 'all' ? undefined : value })
+  // Only export invoices currently visible under active filters so hidden rows are never exported silently.
+  const selected = visible.filter((i) => selectedIds.has(i.id))
+  const allSelected = visible.length > 0 && selected.length === visible.length
+
+  function filterChange(patch: InvoiceSearch) {
+    setSelectedIds(new Set())
+    change(patch)
   }
+
+  function selectStatus(value: Status) {
+    filterChange({ status: value === 'all' ? undefined : value })
+  }
+
+  async function downloadZip(targets: Invoice[]) {
+    if (!targets.length || zipProgress) return
+    const controller = new AbortController()
+    zipAbort.current = controller
+    setZipWarning('')
+    setZipProgress({ done: 0, total: targets.length })
+    try {
+      const { bulkInvoicesZip } = await import('../lib/download')
+      const res = await bulkInvoicesZip(targets, today, {
+        signal: controller.signal,
+        onProgress: (done, total) => setZipProgress({ done, total }),
+      })
+      if (res.cancelled) return
+      if (res.zip) {
+        const filteredClient = clientId ? state.clients.find((c) => c.id === clientId)?.name : undefined
+        const slug = filteredClient ? sanitizeFilenameSegment(filteredClient) : ''
+        const archiveName = slug ? `invoices-${slug}-${today}.zip` : `invoices-${today}.zip`
+        saveFile(archiveName, res.zip, 'application/zip')
+      }
+      if (res.failed.length > 0) {
+        const names = res.failed.map((f) => f.label).join(', ')
+        setZipWarning(
+          res.succeeded > 0
+            ? `Downloaded ${res.succeeded} PDF${res.succeeded === 1 ? '' : 's'}. Skipped ${res.failed.length} that failed to render: ${names}.`
+            : `Could not generate PDFs for: ${names}.`,
+        )
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setZipWarning(err instanceof Error ? err.message : 'Could not prepare the ZIP download.')
+      }
+    } finally {
+      zipAbort.current = null
+      setZipProgress(null)
+    }
+  }
+
+  function cancelZip() {
+    zipAbort.current?.abort()
+  }
+
   return (
     <>
       <div className="page-head">
@@ -263,7 +338,7 @@ export function InvoicesPage({
               label="Currency"
               value={currency}
               options={Object.fromEntries(currencies.map((c) => [c, c]))}
-              onChange={(currency) => change({ currency })}
+              onChange={(currency) => filterChange({ currency })}
             />
           )}
           <Button className="btn" onClick={() => setModal('time')}>
@@ -274,6 +349,7 @@ export function InvoicesPage({
           </Button>
         </div>
       </div>
+      {switcher}
       <div className="invoice-kpis">
         {(['overdue', 'outstanding', 'draft', 'collected'] as const).map((key) => {
           const group = filtered.filter((i) => matches(i, key, today))
@@ -307,17 +383,28 @@ export function InvoicesPage({
       </div>
       <section className="panel invoice-list">
         {error}
+        {zipWarning && (
+          <p className="warning" role="alert" style={{ margin: '16px 26px 0' }}>
+            {zipWarning}
+          </p>
+        )}
         <FilterBar
           today={today}
           weekStart={billing.weekStart}
           range={{ start: from, end: to }}
-          onRange={({ start, end }) => change({ from: start || undefined, to: end || undefined })}
+          onRange={({ start, end }) => filterChange({ from: start || undefined, to: end || undefined })}
           placeholder="Search invoices"
           query={q}
-          onQuery={(q) => change({ q: q || undefined })}
+          onQuery={(q) => filterChange({ q: q || undefined })}
           activeFilters={Number(!!clientId) + Number(status !== 'all')}
           onClear={() =>
-            change({ from: undefined, to: undefined, q: undefined, status: undefined, clientId: undefined })
+            filterChange({
+              from: undefined,
+              to: undefined,
+              q: undefined,
+              status: undefined,
+              clientId: undefined,
+            })
           }
           filters={
             <>
@@ -329,20 +416,84 @@ export function InvoicesPage({
                   '': 'All clients',
                   ...Object.fromEntries(state.clients.map((c) => [c.id, c.name])),
                 }}
-                onChange={(v) => change({ clientId: v || undefined })}
+                onChange={(v) => filterChange({ clientId: v || undefined })}
               />
             </>
           }
+          actions={
+            <Button
+              className="btn"
+              disabled={!visible.length || !!zipProgress}
+              onClick={() => void downloadZip(visible)}
+            >
+              <Download size={17} />
+              Download ZIP
+            </Button>
+          }
         />
+        {(selected.length > 0 || zipProgress) && (
+          <div className="row between wrap action-strip" role="status">
+            {zipProgress ? (
+              <>
+                <strong>
+                  Preparing PDF {Math.min(zipProgress.done + 1, zipProgress.total)} of {zipProgress.total}…
+                </strong>
+                <Button className="btn" onClick={cancelZip}>
+                  <X size={16} />
+                  Cancel
+                </Button>
+              </>
+            ) : (
+              <>
+                <strong>
+                  {selected.length} invoice{selected.length === 1 ? '' : 's'} selected
+                </strong>
+                <div className="row actions wrap">
+                  <Button className="btn" onClick={() => setSelectedIds(new Set())}>
+                    Clear
+                  </Button>
+                  <Button className="btn primary" onClick={() => void downloadZip(selected)}>
+                    <Download size={16} />
+                    Download PDFs (.zip)
+                  </Button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
         {visible.length ? (
-          <table className="time-table invoices-table">
+          <table className="time-table invoices-table selectable">
             <thead>
               <tr>
-                <th>Invoice # / Client</th>
-                <th>Issue / Due date</th>
-                <th>Status</th>
-                <th>Amount</th>
-                <th>Actions</th>
+                <th className="col-select" scope="col">
+                  <Checkbox
+                    className="wb-checkbox"
+                    aria-label="Select all visible invoices"
+                    checked={allSelected || (selected.length > 0 ? 'indeterminate' : false)}
+                    onCheckedChange={(next) =>
+                      setSelectedIds(new Set(next === true ? visible.map((i) => i.id) : []))
+                    }
+                  >
+                    <CheckboxIndicator>
+                      <Check size={15} />
+                    </CheckboxIndicator>
+                  </Checkbox>
+                </th>
+                <th className="col-invoice" scope="col">
+                  Invoice # / Client
+                </th>
+                <th className="col-dates" scope="col">
+                  Issue / Due date
+                </th>
+                <th className="col-status" scope="col">
+                  Status
+                </th>
+                <th className="col-amount" scope="col">
+                  Amount
+                </th>
+                <th className="col-actions" scope="col">
+                  Actions
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -352,6 +503,13 @@ export function InvoicesPage({
                   invoice={i}
                   today={today}
                   busy={busy}
+                  selected={selectedIds.has(i.id)}
+                  onSelect={(checked) => {
+                    const next = new Set(selectedIds)
+                    if (checked) next.add(i.id)
+                    else next.delete(i.id)
+                    setSelectedIds(next)
+                  }}
                   onDuplicate={(inv) => act(() => duplicate(inv))}
                   onDelete={(inv) => act(() => remove(inv))}
                 />

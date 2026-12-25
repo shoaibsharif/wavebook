@@ -15,6 +15,28 @@
   gap: 16px;
   margin-bottom: 24px;
 }
+.invoice-kpis.three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.billing-switch {
+  margin: 0 auto 24px;
+}
+.billing-switch a {
+  flex: 1;
+  text-align: center;
+  font-size: 15px;
+  font-weight: 600;
+  padding: 8px 0;
+  color: var(--sub);
+  border-radius: 999px;
+}
+.billing-switch a:hover {
+  background: #eff5ff;
+}
+.billing-switch a[aria-current='page'] {
+  color: white;
+  background: var(--blue);
+}
 .invoice-kpis .panel {
   padding: 20px 24px;
   text-align: left;
@@ -76,24 +98,103 @@
 .invoice-status.overdue,
 .invoice-kpis .overdue .row span,
 .invoice-lock.overdue,
-.public-invoice-banner.overdue {
+.public-invoice-banner.overdue,
+.estimate-status.declined,
+.estimate-status.expired {
   background: #ffede9;
   color: #aa3432;
+}
+.estimate-status.draft {
+  background: #f0f2f5;
+  color: #465974;
+}
+.estimate-status.sent {
+  background: #e4f4ff;
+  color: #164f9a;
+}
+.estimate-status.changes_requested {
+  background: #fff2cc;
+  color: #815309;
+}
+.estimate-status.accepted,
+.estimate-status.invoiced {
+  background: #e1f6eb;
+  color: #126847;
+}
+.recurring-bar {
+  margin-bottom: 20px;
+}
+.recurring-bar-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 14px;
+  align-items: end;
+}
+.recurring-bar-end {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 10px;
+  align-items: end;
+}
+.recurring-override-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--sub);
+}
+.paper-meta-static {
+  display: grid;
+  grid-template-columns: 32% minmax(0, 1fr);
+  gap: 8px;
+  font-size: 13px;
+  color: var(--paper-muted);
+}
+.paper-meta-static > :last-child {
+  text-align: right;
+  font-style: italic;
+}
+.public-estimate-actions {
+  white-space: normal;
+}
+.public-estimate-actions .time-switch {
+  margin: 0;
+  width: min(100%, 300px);
 }
 .invoice-list .select-field .field > :first-child {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.invoices-table th:first-child {
+.invoices-table.selectable th.col-select,
+.invoices-table.selectable td.col-select {
+  width: 44px;
+  padding-right: 0;
+}
+.invoices-table.selectable th.col-invoice {
+  width: 24%;
+}
+.invoices-table.selectable th.col-amount,
+.invoices-table.selectable td.col-amount,
+.invoices-table.selectable th.col-actions {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.invoices-table.selectable .wb-checkbox[aria-checked='mixed'] {
+  background: var(--blue);
+  border-color: var(--blue);
+}
+.invoices-table:not(.selectable) th:first-child {
   width: 25%;
 }
 .invoices-table td .text-link {
   font-weight: 600;
 }
-.invoices-table td:nth-child(4),
-.invoices-table th:nth-child(4),
-.invoices-table th:last-child {
+.invoices-table:not(.selectable) td:nth-child(4),
+.invoices-table:not(.selectable) th:nth-child(4),
+.invoices-table:not(.selectable) th:last-child {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
@@ -518,6 +619,9 @@ textarea.paper-field {
   margin: 14px 0;
 }
 @media (max-width: 1010px) {
+  .recurring-bar-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .invoice-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -561,34 +665,80 @@ textarea.paper-field {
   .invoice-list .filter-controls {
     gap: 10px;
   }
-  .invoices-table tbody tr {
+  .invoices-table:not(.selectable) tbody tr {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 38%);
     align-items: start;
     padding: 15px 17px;
     gap: 5px 12px;
   }
-  .invoices-table tbody tr > td:nth-child(n) {
+  .invoices-table:not(.selectable) tbody tr > td:nth-child(n) {
     display: block;
     width: auto;
     padding: 0;
   }
-  .invoices-table td:nth-child(2) {
+  .invoices-table:not(.selectable) td:nth-child(2) {
     grid-column: 1;
     grid-row: 2 / 4;
     font-size: 14px;
   }
-  .invoices-table td:nth-child(3) {
+  .invoices-table:not(.selectable) td:nth-child(3) {
     grid-column: 2;
     grid-row: 1;
     text-align: right;
   }
-  .invoices-table td:nth-child(4) {
+  .invoices-table:not(.selectable) td:nth-child(4) {
     grid-column: 2;
     grid-row: 2;
   }
-  .invoices-table td:last-child {
+  .invoices-table:not(.selectable) td:last-child {
     grid-column: 2;
+  }
+  .invoices-table.selectable tbody tr {
+    display: grid;
+    grid-template-columns: 24px minmax(0, 1fr) minmax(0, 36%);
+    align-items: start;
+    padding: 15px 17px;
+    gap: 5px 10px;
+  }
+  .invoices-table.selectable tbody tr > td {
+    display: block;
+    width: auto;
+    padding: 0;
+  }
+  .invoices-table.selectable td.col-select {
+    grid-column: 1;
+    grid-row: 1;
+    padding-top: 2px;
+  }
+  .invoices-table.selectable td.col-invoice {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .invoices-table.selectable td.col-dates {
+    grid-column: 2;
+    grid-row: 2 / 4;
+    font-size: 14px;
+  }
+  .invoices-table.selectable td.col-status {
+    grid-column: 3;
+    grid-row: 1;
+    text-align: right;
+  }
+  .invoices-table.selectable td.col-amount {
+    grid-column: 3;
+    grid-row: 2;
+    text-align: right;
+  }
+  .invoices-table.selectable td.col-actions {
+    grid-column: 3;
+    grid-row: 3;
+  }
+  .recurring-bar-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .invoice-kpis.three {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .invoice-create .select-field {
     flex-basis: 100%;
