@@ -8,9 +8,10 @@
   "scripts": {
     "dev": "vite dev --host 127.0.0.1",
     "build": "vite build",
+    "deploy": "cf deploy --durable-objects-code-update-mode immediate",
     "check": "tsc --noEmit",
     "test": "node --import tsx --test tests/*.test.ts",
-    "preview": "vite preview --host 127.0.0.1",
+    "preview": "vite build --mode preview && vite preview --host 127.0.0.1",
     "predev": "node scripts/init.mjs",
     "verify": "node scripts/verify.mjs",
     "recovery-key": "node scripts/recovery-key.mjs",

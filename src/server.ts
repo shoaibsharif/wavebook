@@ -21,6 +21,14 @@ export default {
   async fetch(request: Request, env: Env) {
     const url = new URL(request.url)
     const api = url.pathname.startsWith('/api/') || url.pathname.startsWith('/.well-known/')
+    if (api && !env.WAVEBOOK_ORIGIN) {
+      return Response.json(
+        {
+          error: `Set WAVEBOOK_ORIGIN to ${url.origin}, plus BETTER_AUTH_SECRET and WAVEBOOK_SETUP_KEY, in Cloudflare Worker Settings -> Variables and Secrets.`,
+        },
+        { status: 503 },
+      )
+    }
     if (api && url.origin !== env.WAVEBOOK_ORIGIN) {
       return Response.json(
         { error: 'Open WaveBook at the address configured in WAVEBOOK_ORIGIN, including the port.' },

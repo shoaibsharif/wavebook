@@ -1,14 +1,87 @@
 # WaveBook
 
-WaveBook is a self-hosted work log for freelancers. Log completed hours in the app or through an MCP assistant. Send a monthly report with the columns your client needs. If they request an invoice later, bill the exact version they received.
+WaveBook is an open-source, self-hosted time tracker and invoicing app for freelancers and solo contractors. It runs on a single Cloudflare Worker with a SQLite-backed Durable Object, so your business data stays in your own Cloudflare account with no external database, R2 bucket, or email service required.
 
-[Download the Cap demo (MP4, 1:08)](https://raw.githubusercontent.com/shoaibsharif/wavebook/main/docs/wavebook-demo.mp4) · [Try the walkthrough](docs/monthly-workflow.md) · [Connect an assistant](docs/mcp.md) · [Self-host on Cloudflare](docs/self-hosting.md)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/shoaibsharif/wavebook)
 
-![December work log for Northstar showing work items, hours, and dates, with 23.5 hours in total](docs/time-tracking.png)
+[Deploy to Cloudflare](#deploy-to-cloudflare) · [Run locally](#run-locally) · [Connect an MCP assistant](docs/mcp.md) · [Architecture](docs/architecture.md)
+
+![Time tracking All view showing filters, billable entries, durations, values, and Generate invoice](docs/time-tracking.png)
+
+## Features
+
+- **Clients, projects, and services** with per-client currency, billing address, payment terms, project billing methods (client rate, project rate, service rate, or flat rate), and reusable billable services.
+- **Time tracking** across `Day`, `Week` (blur-save timesheet grid with copy previous week and copy rows), `Month` calendar, and `All` views, plus a persistent live timer, URL-persisted date-range filters, and CSV export.
+- **Customizable invoices** generated directly from unbilled time (`Grouped`, `Detailed`, or `Simple` lines) or created manually. Edit drafts and unsent issued invoices directly on the invoice sheet with `Plain`, `Modern`, and `Classic` templates, `Sans`/`Serif`/`Mono` fonts, custom accent colors, logo upload, discounts, taxes, and editable labels. Sent and paid invoices lock from editing; any invoice can be deleted to release billed time and revoke its share link.
+- **Plain client portal and PDFs** at `/i/:token` with no sign-in, Print and Download PDF controls, overdue or paid banners, payment instructions, live revocation, and zero WaveBook branding or metadata.
+- **Six live business reports** under `/reports`: Revenue by Client, Invoice Details, Accounts Aging, Payments Collected, Time Entry Details, and Sales Tax Summary, each with URL-persisted filters, formula-safe CSV export, and plain landscape PDF export.
+- **OAuth MCP server** at `/api/mcp` for reading clients, projects, services, time, invoices, and billing defaults, logging or updating time (including blank hours), and drafting invoices.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center"><a href="docs/week-timesheet.png"><img src="docs/week-timesheet.png" width="260" alt="Weekly timesheet grid"></a><br>Weekly timesheet</td>
+    <td align="center"><a href="docs/invoices.png"><img src="docs/invoices.png" width="260" alt="Invoices dashboard with KPI cards"></a><br>Invoices dashboard</td>
+    <td align="center"><a href="docs/invoice-editor.png"><img src="docs/invoice-editor.png" width="260" alt="Direct-on-invoice editor and Customize panel"></a><br>Invoice editor</td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/invoice.png"><img src="docs/invoice.png" width="260" alt="Issued invoice view with Edit, Delete, Mark as sent, Mark as paid, and Share link"></a><br>Issued invoice</td>
+    <td align="center"><a href="docs/public-invoice.png"><img src="docs/public-invoice.png" width="260" alt="Unauthenticated public client invoice page"></a><br>Client link (<code>/i/:token</code>)</td>
+    <td align="center"><a href="docs/reports.png"><img src="docs/reports.png" width="260" alt="Reports hub with six live business reports"></a><br>Reports hub</td>
+  </tr>
+</table>
+
+Sample exports: [Invoice PDF](docs/example-invoice.pdf) · [Report PDF](docs/example-report.pdf) · [Mobile view](docs/mobile.png)
+
+## Deploy to Cloudflare
+
+WaveBook needs only a Cloudflare account (Workers and SQLite-backed Durable Objects work on the free plan).
+
+### One click
+
+1. Click **Deploy to Cloudflare** above. Cloudflare clones this repository to your GitHub account, builds with `npx cf build`, and deploys with `npx cf deploy --prebuilt`.
+2. In the Cloudflare dashboard, open your new Worker → **Settings → Variables and Secrets** and add these **Secrets**:
+   - `WAVEBOOK_ORIGIN`: your Worker's exact HTTPS URL with no trailing slash (for example `https://wavebook.<your-subdomain>.workers.dev`, or your custom domain)
+   - `BETTER_AUTH_SECRET`: a random secret of at least 32 characters (`openssl rand -hex 32`; save a copy)
+   - `WAVEBOOK_SETUP_KEY`: a random setup key (`openssl rand -hex 32`) used once to create your owner account
+   - `WAVEBOOK_TIMEZONE` (optional): an IANA time zone such as `America/Chicago` (defaults to `UTC`)
+3. Open your Worker URL, enter `WAVEBOOK_SETUP_KEY`, and create your owner account.
+
+Future pushes to your cloned repository's `main` branch deploy automatically through Workers Builds. See [Self-host on Cloudflare](docs/self-hosting.md) for custom domains, MCP behind Bot Fight Mode, backups, and password recovery.
+
+### Command line
+
+Use Node.js 24.13+ (or 26) and npm.
+
+```sh
+git clone https://github.com/shoaibsharif/wavebook.git
+cd wavebook
+npm ci
+npx cf auth login
+```
+
+Create an untracked `.env.production.local` file in the project root (see [.dev.vars.example](.dev.vars.example)):
+
+```ini
+WAVEBOOK_ORIGIN=https://wavebook.<your-subdomain>.workers.dev
+WAVEBOOK_TIMEZONE=America/Chicago
+WAVEBOOK_SETUP_KEY=<openssl rand -hex 32>
+BETTER_AUTH_SECRET=<openssl rand -hex 32>
+```
+
+Build and deploy with your secrets on the first rollout:
+
+```sh
+npm run build
+npx cf deploy --prebuilt --secrets-file .env.production.local
+```
+
+Open the deployed HTTPS URL and create your owner account using `WAVEBOOK_SETUP_KEY`. For later updates, run `npm run deploy`.
 
 ## Run locally
 
-Use Node.js 26 and npm. Local development runs on your computer without a Cloudflare account.
+Local development runs completely on your computer without a Cloudflare account.
 
 ```sh
 git clone https://github.com/shoaibsharif/wavebook.git
@@ -17,44 +90,19 @@ npm ci
 npm run dev
 ```
 
-1. Open [WaveBook](http://127.0.0.1:5173). The default setup also redirects `http://localhost:5173` to this address.
-2. Copy the value of `WAVEBOOK_SETUP_KEY` from the generated `.dev.vars` into **Setup key**.
-3. Create your owner account. Save your password in a password manager. You can change it in **Settings** or [recover access with a one-time key](docs/self-hosting.md#change-or-reset-the-owner-password).
-4. Select **Add your first client**. Enter a name and an optional hourly rate.
-5. Describe a task, check the client and date, enter hours such as `1.5`, and select **Log hours**.
+1. Open [http://127.0.0.1:5173](http://127.0.0.1:5173). Visits to `http://localhost:5173` redirect there automatically.
+2. Copy `WAVEBOOK_SETUP_KEY` from the generated `.dev.vars` file into **Setup key** and create your owner account.
+3. Add a client (and optional projects) under **Clients**, add services and billing defaults under **Settings**, log time under **Time tracking**, and click **Generate invoice** to draft and customize your first invoice.
 
-For code reviews, choose **Add column → Pull requests → Show**. You can paste several links per entry. Hiding the column preserves those links. Include them in a client report by selecting **Pull requests** under **Share & export**.
+Keep `.dev.vars` and `.cloudflare/state/` private. [Download a backup](docs/self-hosting.md#back-up-and-restore) from **Settings** before clearing local state.
 
-Keep `.dev.vars` and `.cloudflare/state/` private. [Download a backup](docs/self-hosting.md#back-up-and-restore) before you move or clear the local database.
+## Documentation and development
 
-## Send the work log
-
-Open **Share & export**. In this example, the client sees ticket numbers and hours. The pull requests stay in the tracker.
-
-![The report preview shows Work item, Hours, and Ticket, with Pull requests, Date, and Project unchecked](docs/share-export.png)
-
-Choose **Save version** to keep a private copy you can invoice later. Download a PDF or CSV from that version. For online sharing, choose **Publish link** on the preview or **New link** on a saved report. Anyone with the link can view the report.
-
-[Sample work log PDF](docs/example-work-log.pdf) · [Mobile view](docs/mobile.png) · [How versioning works](docs/architecture.md)
-
-## Invoice a saved version
-
-In **Reports**, choose **Create invoice** for the month and version you sent. Review the rate, create a draft, then issue the invoice. You can append the work log to the same PDF without making it public.
-
-![Issued invoice INV-0001 for $2,350 with the matching work log selected for attachment](docs/invoice.png)
-
-[Sample invoice with its work log](docs/example-invoice.pdf) · [Demo video and chapters](docs/demo.md)
-
-## Scope and development
-
-WaveBook supports one owner per installation. A TanStack Start app runs on a Cloudflare Worker with a SQLite-backed Durable Object. Better Auth handles sign-in and MCP authorization. The browser creates PDFs and CSVs.
-
-Invoices use one hourly rate and currencies with two decimal places. WaveBook leaves email delivery, tax calculations, credits, and payments to you.
-
-Run `npm run lint` for Oxlint and `npm run format` for Oxfmt.
-
-Read the [architecture notes](docs/architecture.md) and [contribution guide](CONTRIBUTING.md) for the data model, tests, and browser checks.
+- [Self-host on Cloudflare](docs/self-hosting.md): one-click and CLI deploys, custom domains, backups, and password recovery.
+- [Connect an MCP assistant](docs/mcp.md): OAuth setup and all 11 read/write MCP tools.
+- [Architecture notes](docs/architecture.md): SQLite Durable Object schema, invoicing invariants, and security model.
+- [Contribution guide](CONTRIBUTING.md): formatting (`npm run format`), linting (`npm run lint`), unit tests (`npm test`), and full browser/MCP verification (`npm run verify`).
 
 ## License
 
-WaveBook is an independent implementation inspired by [Freshbos](https://github.com/wesbos/freshbos). The application uses the [MIT license](LICENSE). The bundled Noto Sans files use the [SIL Open Font License](public/fonts/OFL.txt).
+WaveBook is an independent implementation inspired by [Freshbos (BosBooks)](https://github.com/wesbos/freshbos). The application uses the [MIT license](LICENSE). The bundled Noto Sans files use the [SIL Open Font License](public/fonts/OFL.txt).
