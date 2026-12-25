@@ -611,7 +611,7 @@ async function logoUrl(file: File) {
   return url
 }
 
-function deletePrompt(invoice: Invoice): Question {
+export function deletePrompt(invoice: Invoice): Question {
   if (invoice.status === 'draft') {
     return {
       action: 'Discard draft',
@@ -619,19 +619,17 @@ function deletePrompt(invoice: Invoice): Question {
     }
   }
   const label = invoice.number ? `invoice ${invoice.number}` : 'this invoice'
-  if (invoice.payments.length > 0 || invoice.sentAt) {
-    const state = invoice.paidAt
-      ? 'marked paid'
-      : invoice.payments.length > 0
-        ? 'recorded payments'
-        : 'marked sent'
-    const lead =
-      invoice.payments.length > 0 && !invoice.paidAt
-        ? `This invoice has ${state}.`
-        : `This invoice has already been ${state}.`
+  const hasPayments = invoice.payments.length > 0
+  if (hasPayments || invoice.sentAt) {
+    const lead = invoice.paidAt
+      ? 'This invoice has already been marked paid.'
+      : hasPayments
+        ? 'This invoice has recorded payments.'
+        : 'This invoice has already been marked sent.'
+    const paymentsClause = hasPayments ? 'removes any recorded payments, ' : ''
     return {
       action: 'Delete invoice',
-      description: `${lead} Deleting ${label} permanently removes it, removes any recorded payments, revokes any active share link, and releases any billed time entries. This cannot be undone.`,
+      description: `${lead} Deleting ${label} permanently removes it, ${paymentsClause}revokes any active share link, and releases any billed time entries. This cannot be undone.`,
     }
   }
   return {
@@ -851,32 +849,59 @@ const methodOptions: Record<PaymentMethod | '', string> = {
   ...PAYMENT_METHODS,
 }
 
+function parsePaymentAmountError(raw: string, invoice: Invoice) {
+  const cleaned = raw.trim().replaceAll(',', '')
+  if (!cleaned || !/^(?:\d+|\d*\.\d{1,2})$/.test(cleaned)) {
+    return { cents: NaN, message: 'Enter a valid amount with up to two decimal places.' }
+  }
+  const cents = Math.round(Number(cleaned) * 100)
+  if (!Number.isSafeInteger(cents)) {
+    return { cents: NaN, message: 'Enter a valid amount with up to two decimal places.' }
+  }
+  if (invoice.amountCents === 0) {
+    return cents === 0
+      ? { cents: 0, message: '' }
+      : { cents, message: 'Enter 0.00 to record payment on a zero-balance invoice.' }
+  }
+  if (cents <= 0) return { cents, message: 'Enter an amount greater than zero.' }
+  if (cents > invoice.balanceDueCents) {
+    return {
+      cents,
+      message: `Amount cannot exceed the remaining balance of ${money(invoice.balanceDueCents, invoice.currency)}.`,
+    }
+  }
+  return { cents, message: '' }
+}
+
 function RecordPaymentModal({ invoice, close }: { invoice: Invoice; close: () => void }) {
   const {
     run,
     status: { today },
   } = useWorkspace()
   const [amount, setAmount] = useState((invoice.balanceDueCents / 100).toFixed(2))
+  const [touched, setTouched] = useState(false)
   const [paidAt, setPaidAt] = useState(today)
   const [method, setMethod] = useState<PaymentMethod | ''>('')
   const [note, setNote] = useState('')
   const { busy, act, error } = useTask()
-  const parsed = /^(?:\d+|\d*\.\d{1,2})$/.test(amount.trim()) ? Math.round(Number(amount) * 100) : NaN
-  const validAmount =
-    Number.isSafeInteger(parsed) &&
-    (invoice.amountCents === 0 ? parsed === 0 : parsed > 0 && parsed <= invoice.balanceDueCents)
+  const { cents, message: amountError } = parsePaymentAmountError(amount, invoice)
+  const showError = touched && !!amountError
+  const hintId = 'record-payment-amount-hint'
+  const errorId = 'record-payment-amount-error'
   return (
     <Modal title="Record payment" onClose={close}>
       <form
         className="stack"
         onSubmit={(e) => {
           e.preventDefault()
-          if (!validAmount) return
+          setTouched(true)
+          if (amountError) return
           act(async () => {
             await run({
               op: 'recordPayment',
               invoiceId: invoice.id,
-              amountCents: parsed,
+              expectedRevision: invoice.revision,
+              amountCents: cents,
               paidAt,
               method,
               note: note.trim(),
@@ -891,20 +916,20 @@ function RecordPaymentModal({ invoice, close }: { invoice: Invoice; close: () =>
             className="field"
             inputMode="decimal"
             required
-            aria-invalid={!validAmount}
+            aria-invalid={showError || undefined}
+            aria-describedby={showError ? `${hintId} ${errorId}` : hintId}
             value={amount}
             onValueChange={setAmount}
+            onBlur={() => setTouched(true)}
           />
         </label>
-        <p className="small">
-          Remaining balance: {money(invoice.balanceDueCents, invoice.currency)}. Enter a smaller amount for a
-          partial payment or deposit.
+        <p id={hintId} className="small">
+          Remaining balance: {money(invoice.balanceDueCents, invoice.currency)}.
+          {invoice.amountCents > 0 ? ' Enter a smaller amount for a partial payment or deposit.' : ''}
         </p>
-        {!validAmount && (
-          <p className="warning" role="alert">
-            {invoice.amountCents === 0
-              ? 'Enter 0.00 to record payment on a zero-balance invoice.'
-              : `Enter an amount up to ${money(invoice.balanceDueCents, invoice.currency)}.`}
+        {showError && (
+          <p id={errorId} className="warning" role="alert">
+            {amountError}
           </p>
         )}
         <label>
@@ -928,7 +953,7 @@ function RecordPaymentModal({ invoice, close }: { invoice: Invoice; close: () =>
           <Button type="button" className="btn" onClick={close}>
             Cancel
           </Button>
-          <Button type="submit" className="btn primary" disabled={busy || !validAmount}>
+          <Button type="submit" className="btn primary" disabled={busy || showError}>
             Record payment
           </Button>
         </div>
@@ -1082,7 +1107,7 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
               ? 'Paid and locked. Sent and paid invoices cannot be edited.'
               : sentAt
                 ? 'Sent and locked. Only unsent invoices without payments can be edited.'
-                : 'Payments recorded and locked. Reverse payments to edit this invoice.'}
+                : 'Payments recorded and locked. Remove payments to edit this invoice.'}
           </>
         )}
         {(status === 'overdue' || isPaid || isPartial) && <strong>{lockDetail}</strong>}

@@ -421,13 +421,6 @@ label > .field {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.project-list {
-  border-top: 1px solid var(--line);
-  padding-top: 18px;
-}
-.project-list .list:nth-child(2) {
-  border-top: none;
-}
 .clients-table {
   font-variant-numeric: tabular-nums;
 }
@@ -470,7 +463,11 @@ label > .field {
   max-width: 340px;
 }
 .metric-sub {
+  display: block;
   margin-top: 4px;
+  font-size: 14px;
+  font-weight: 400;
+  letter-spacing: normal;
 }
 .project-row {
   align-items: flex-start;
@@ -508,12 +505,12 @@ label > .field {
 .budget-compact.over .budget-fill {
   background: #b63634;
 }
-.budget-meter.near .small:last-child,
+.budget-meter.near .small > span:last-child,
 .budget-compact.near,
 .budget-hint.near {
   color: #935308;
 }
-.budget-meter.over .small:last-child,
+.budget-meter.over .small > span:last-child,
 .budget-compact.over,
 .budget-hint.over {
   color: #aa3432;
@@ -680,8 +677,10 @@ label > .field {
   .bar .brand-plain {
     max-width: calc(100% - 134px);
   }
-  .client-contact {
+  .client-contact,
+  .client-detail-meta .client-contact {
     width: 100%;
+    max-width: none;
   }
   .clients-table,
   .clients-table tbody {
@@ -699,12 +698,20 @@ label > .field {
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: start;
     padding: 16px;
-    gap: 6px 12px;
+    gap: 8px 12px;
   }
   .clients-table tbody tr > td:nth-child(n) {
     display: block;
     width: auto;
     padding: 0;
+  }
+  .clients-table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--sub);
+    margin-bottom: 2px;
   }
   .clients-table td:nth-child(1) {
     grid-column: 1 / -1;
@@ -724,6 +731,7 @@ label > .field {
   }
   .clients-table td:last-child {
     grid-column: 2;
+    align-self: end;
   }
   .billing-grid {
     grid-template-columns: minmax(0, 1fr);

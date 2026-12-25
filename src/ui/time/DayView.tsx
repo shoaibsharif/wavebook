@@ -1,12 +1,12 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Button } from '@ui-sdk/react/button'
 import { LockKeyhole, Pencil, Plus, Trash2 } from 'lucide-react'
-import { projectBudgetProgress } from '../../lib/clients'
+import { projectBudgetMap, type ProjectBudgetProgress } from '../../lib/clients'
 import { weekDaysOf } from '../../lib/date-ranges'
 import { entryBillableCents, formatHMM, resolveEntryRate } from '../../lib/time'
 import type { TimeEntry, Workspace } from '../../lib/types'
 import { Modal } from '../Account'
-import { BudgetIndicator } from '../ClientDetailPage'
+import { BudgetIndicator } from '../BudgetIndicator'
 import { useTask } from '../shared'
 import { useWorkspace } from '../Workspace'
 import { EntryForm, type Assignment } from './EntryForm'
@@ -70,6 +70,7 @@ export function DayEntries({ date, lookup }: { date: string; lookup: Lookup }) {
   const { state } = useWorkspace()
   const [adding, setAdding] = useState(false)
   const entries = state.entries.filter((entry) => entry.date === date)
+  const budgets = useMemo(() => projectBudgetMap(state), [state])
   return (
     <section className="panel">
       <div className="row between wrap time-heading">
@@ -89,17 +90,28 @@ export function DayEntries({ date, lookup }: { date: string; lookup: Lookup }) {
         <p className="time-empty small">No time entries yet. Add an entry or start the timer.</p>
       )}
       {entries.map((entry) => (
-        <DayRow key={entry.id} entry={entry} lookup={lookup} />
+        <DayRow
+          key={entry.id}
+          entry={entry}
+          lookup={lookup}
+          budget={entry.projectId ? budgets.get(entry.projectId) : undefined}
+        />
       ))}
     </section>
   )
 }
 
-function DayRow({ entry, lookup }: { entry: TimeEntry; lookup: Lookup }) {
-  const { state } = useWorkspace()
+function DayRow({
+  entry,
+  lookup,
+  budget,
+}: {
+  entry: TimeEntry
+  lookup: Lookup
+  budget?: ProjectBudgetProgress
+}) {
   const [editing, setEditing] = useState<TimeEntry>()
   const { client, project, service } = lookup(entry)
-  const budget = project && project.budgetType !== 'none' ? projectBudgetProgress(project, state) : null
   if (editing && !entry.invoiceId)
     return <EntryForm entry={editing} date={entry.date} close={() => setEditing(undefined)} />
   return (

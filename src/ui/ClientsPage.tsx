@@ -29,17 +29,17 @@ export function ClientsPage() {
         </p>
       ) : (
         <section className="panel">
-          <table className="time-table clients-table">
-            <thead>
-              <tr>
-                <th>Client</th>
-                <th>Projects</th>
-                <th>Unbilled</th>
-                <th>Outstanding</th>
-                <th>Actions</th>
+          <table className="time-table clients-table" role="table">
+            <thead role="rowgroup">
+              <tr role="row">
+                <th role="columnheader">Client</th>
+                <th role="columnheader">Projects</th>
+                <th role="columnheader">Unbilled</th>
+                <th role="columnheader">Outstanding</th>
+                <th role="columnheader">Actions</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody role="rowgroup">
               {visible.map((client) => {
                 const summary = summaries.get(client.id)!
                 const contact =
@@ -54,9 +54,14 @@ export function ClientsPage() {
                   client.currency,
                 )
                 const hasOutstanding = summary.currencies.some((c) => c.outstandingCents > 0)
+                const projectsLabel = summary.activeProjectsCount
+                  ? `${summary.activeProjectsCount} active`
+                  : summary.totalProjectsCount
+                    ? 'No active projects'
+                    : 'No projects'
                 return (
-                  <tr key={client.id}>
-                    <td>
+                  <tr key={client.id} role="row">
+                    <td role="cell">
                       <div className="row wrap">
                         <Link
                           className="text-link client-name-link"
@@ -70,28 +75,37 @@ export function ClientsPage() {
                       <div className="small">{contact}</div>
                       <div className="small">{rateSummary}</div>
                     </td>
-                    <td>
-                      {summary.activeProjectsCount ? `${summary.activeProjectsCount} active` : 'No projects'}
+                    <td role="cell" data-label="Projects">
+                      {projectsLabel}
                     </td>
-                    <td>
+                    <td role="cell" data-label="Unbilled">
                       {summary.unbilledMinutes > 0 ? (
-                        <>
+                        <div>
                           <strong>{formatHMM(summary.unbilledMinutes)}</strong>
                           <div className="small">{money(summary.unbilledCents, client.currency)}</div>
-                        </>
+                        </div>
                       ) : (
                         <span className="small">—</span>
                       )}
                     </td>
-                    <td>
+                    <td role="cell" data-label="Outstanding">
                       <strong className={hasOutstanding ? '' : 'small'}>{outstanding}</strong>
                     </td>
-                    <td>
+                    <td role="cell">
                       <div className="row actions">
-                        <Link className="text-link" to="/clients/$clientId" params={{ clientId: client.id }}>
+                        <Link
+                          className="text-link"
+                          aria-label={'View ' + client.name}
+                          to="/clients/$clientId"
+                          params={{ clientId: client.id }}
+                        >
                           View
                         </Link>
-                        <Button className="btn" onClick={() => editClient(client)}>
+                        <Button
+                          className="btn"
+                          aria-label={'Edit ' + client.name}
+                          onClick={() => editClient(client)}
+                        >
                           Edit
                         </Button>
                         <ArchiveButton

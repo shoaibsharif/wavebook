@@ -3,17 +3,12 @@ import { Link, useNavigate } from '@tanstack/react-router'
 import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
 import { ArrowLeft, Clock3, Mail, MapPin, Plus } from 'lucide-react'
-import {
-  formatClientTerms,
-  formatCurrencyTotals,
-  projectBudgetProgress,
-  summarizeClient,
-  type ProjectBudgetProgress,
-} from '../lib/clients'
+import { formatClientTerms, formatCurrencyTotals, projectBudgetMap, summarizeClient } from '../lib/clients'
 import { buildInitialDesign, invoiceDisplayStatus, invoiceDueNote, money } from '../lib/invoice'
 import { formatHMM } from '../lib/time'
 import type { BillingMethod, Client, Project, ProjectBudgetType } from '../lib/types'
 import { Modal } from './Account'
+import { BudgetIndicator } from './BudgetIndicator'
 import { StatusBadge } from './InvoiceSheet'
 import { ArchiveButton, RateField, useArchiveFilter, useTask } from './shared'
 import { canInvoice } from './time/AllEntriesView'
@@ -34,47 +29,9 @@ const budgetTypes: Record<ProjectBudgetType, string> = {
   amount: 'Amount budget',
 }
 
-export function BudgetIndicator({
-  progress,
-  compact = false,
-}: {
-  progress: ProjectBudgetProgress
-  compact?: boolean
-}) {
-  const tone = progress.over ? 'over' : progress.near ? 'near' : 'ok'
-  if (compact) {
-    return (
-      <div className={'budget-compact ' + tone} title={`Project budget: ${progress.summary}`}>
-        <span className="budget-track" aria-hidden="true">
-          <span className="budget-fill" style={{ width: `${progress.barPercent}%` }} />
-        </span>
-        <span>
-          {progress.usedLabel} / {progress.limitLabel}
-        </span>
-      </div>
-    )
-  }
-  return (
-    <div className={'budget-meter ' + tone}>
-      <div className="row between small">
-        <span>{progress.type === 'hours' ? 'Hours budget' : 'Amount budget'}</span>
-        <span>
-          {progress.summary}
-          {progress.over ? ' · Over budget' : ''}
-        </span>
-      </div>
-      <div
-        className="budget-track"
-        role="progressbar"
-        aria-label={progress.type === 'hours' ? 'Hours budget used' : 'Amount budget used'}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={progress.percent}
-      >
-        <div className="budget-fill" style={{ width: `${progress.barPercent}%` }} />
-      </div>
-    </div>
-  )
+const flatRateBudgetTypes: Record<Exclude<ProjectBudgetType, 'amount'>, string> = {
+  none: 'No budget',
+  hours: 'Hours budget',
 }
 
 function ProjectEditor({ client, project, close }: { client: Client; project?: Project; close: () => void }) {
@@ -128,20 +85,35 @@ function ProjectEditor({ client, project, close }: { client: Client; project?: P
           Project name
           <Input className="field" name="name" required maxLength={200} defaultValue={project?.name} />
         </label>
-        <SelectField label="Billing method" options={methods} value={billingMethod} onChange={setMethod} />
+        <SelectField
+          label="Billing method"
+          options={methods}
+          value={billingMethod}
+          onChange={(next) => {
+            setMethod(next)
+            if (next === 'flat_rate' && budgetType === 'amount') {
+              setBudgetType('none')
+              setBudgetRaw('')
+            }
+          }}
+        />
         {priced && (
           <RateField
             label={billingMethod === 'flat_rate' ? 'Flat price' : 'Hourly rate'}
             cents={project?.rateCents}
           />
         )}
-        <SelectField
+        <SelectField<ProjectBudgetType>
           label="Project budget"
-          options={budgetTypes}
+          options={
+            billingMethod === 'flat_rate'
+              ? (flatRateBudgetTypes as Record<ProjectBudgetType, string>)
+              : budgetTypes
+          }
           value={budgetType}
           onChange={(next) => {
             setBudgetType(next)
-            if (next === 'none') setBudgetRaw('')
+            setBudgetRaw('')
           }}
         />
         {budgetType !== 'none' && (
@@ -203,6 +175,7 @@ export function ClientDetailPage({ clientId }: { clientId: string }) {
     [state.invoices, clientId],
   )
   const summary = useMemo(() => (client ? summarizeClient(client, state) : null), [client, state])
+  const budgets = useMemo(() => projectBudgetMap(state), [state])
 
   if (!client || !summary) {
     return (
@@ -298,8 +271,10 @@ export function ClientDetailPage({ clientId }: { clientId: string }) {
       <dl className="report-metrics">
         <div className="panel">
           <dt>Unbilled time</dt>
-          <dd>{formatHMM(summary.unbilledMinutes) || '0:00'}</dd>
-          <div className="small metric-sub">{money(summary.unbilledCents, client.currency)}</div>
+          <dd>
+            {formatHMM(summary.unbilledMinutes) || '0:00'}
+            <span className="small metric-sub">{money(summary.unbilledCents, client.currency)}</span>
+          </dd>
         </div>
         <div className="panel">
           <dt>Outstanding</dt>
@@ -330,7 +305,7 @@ export function ClientDetailPage({ clientId }: { clientId: string }) {
         ) : (
           <div>
             {visibleProjects.map((project) => {
-              const progress = projectBudgetProgress(project, state)
+              const progress = budgets.get(project.id)
               return (
                 <div className="list project-row" key={project.id}>
                   <div className="project-row-main stack">

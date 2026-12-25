@@ -14,19 +14,21 @@ import {
   buildInitialDesign,
   invoiceDisplayStatus,
   invoiceDueNote,
+  invoicePaymentSummary,
   money,
   type InvoiceDisplayStatus,
 } from '../lib/invoice'
 import type { Invoice } from '../lib/types'
 import { Modal } from './Account'
 import { FilterBar } from './FilterBar'
+import { deletePrompt } from './InvoiceEditor'
 import { DownloadInvoice, StatusBadge } from './InvoiceSheet'
 import { useTask } from './shared'
 import { dateLabel, entryLookup } from './time/DayView'
 import { GenerateInvoiceModal } from './time/GenerateInvoiceModal'
 import { SelectField, useWorkspace } from './Workspace'
 
-type Status = InvoiceDisplayStatus | 'outstanding' | 'all'
+type Status = InvoiceDisplayStatus | 'outstanding' | 'collected' | 'all'
 export type InvoiceSearch = {
   q?: string
   from?: string
@@ -107,7 +109,10 @@ function NewInvoice({ close }: { close: () => void }) {
 
 function matches(invoice: Invoice, status: Status, today: string) {
   if (status === 'all') return true
-  if (status === 'outstanding') return invoice.status === 'issued' && invoice.balanceDueCents > 0
+  const payment = invoicePaymentSummary(invoice)
+  if (status === 'outstanding') return invoice.status === 'issued' && payment.state !== 'paid'
+  if (status === 'partial') return payment.state === 'partial'
+  if (status === 'collected') return invoice.status === 'issued' && invoice.paidTotalCents > 0
   return invoiceDisplayStatus(invoice, today) === status
 }
 const dateStyle = { month: 'short', day: 'numeric', year: 'numeric' } as const
@@ -212,14 +217,7 @@ export function InvoicesPage({
     await navigate({ to: '/invoices/$invoiceId', params: { invoiceId: id } })
   }
   async function remove(invoice: Invoice) {
-    const isDraft = invoice.status === 'draft'
-    const label = invoice.number ? `invoice ${invoice.number}` : 'this invoice'
-    const description = isDraft
-      ? 'This will delete the draft and release any billed time entries. This cannot be undone.'
-      : invoice.payments.length > 0 || invoice.sentAt
-        ? `${invoice.payments.length > 0 && !invoice.paidAt ? 'This invoice has recorded payments.' : `This invoice has already been marked ${invoice.paidAt ? 'paid' : 'sent'}.`} Deleting ${label} permanently removes it, removes any recorded payments, revokes any active share link, and releases any billed time entries. This cannot be undone.`
-        : `This will permanently delete ${label} and release any billed time entries. This cannot be undone.`
-    if (await ask({ action: isDraft ? 'Discard draft' : 'Delete invoice', description })) {
+    if (await ask(deletePrompt(invoice))) {
       await run({ op: 'discardInvoice', id: invoice.id, expectedRevision: invoice.revision })
     }
   }
@@ -277,29 +275,24 @@ export function InvoicesPage({
         </div>
       </div>
       <div className="invoice-kpis">
-        {(['overdue', 'outstanding', 'draft', 'paid'] as const).map((key) => {
+        {(['overdue', 'outstanding', 'draft', 'collected'] as const).map((key) => {
           const group = filtered.filter((i) => matches(i, key, today))
           const partialCount =
-            key === 'paid'
-              ? filtered.filter((i) => i.status === 'issued' && i.paidTotalCents > 0 && i.balanceDueCents > 0)
-                  .length
-              : 0
+            key === 'collected' ? group.filter((i) => invoicePaymentSummary(i).state === 'partial').length : 0
           const totalCents =
-            key === 'paid'
-              ? filtered.filter((i) => i.status === 'issued').reduce((sum, i) => sum + i.paidTotalCents, 0)
+            key === 'collected'
+              ? group.reduce((sum, i) => sum + i.paidTotalCents, 0)
               : key === 'draft'
                 ? group.reduce((sum, i) => sum + i.amountCents, 0)
                 : group.reduce((sum, i) => sum + i.balanceDueCents, 0)
           const countLabel =
-            key === 'paid' && partialCount > 0
-              ? group.length
-                ? `${group.length} · ${partialCount} partial`
-                : `${partialCount} partial`
+            key === 'collected' && partialCount > 0
+              ? `${group.length} · ${partialCount} partial`
               : String(group.length)
           return (
             <Button
               key={key}
-              className={'panel ' + (group.length || totalCents > 0 ? key : '')}
+              className={'panel ' + (group.length ? key : '')}
               aria-pressed={status === key}
               onClick={() => selectStatus(key === status ? 'all' : key)}
             >

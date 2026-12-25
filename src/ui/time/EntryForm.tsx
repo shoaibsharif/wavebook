@@ -1,8 +1,8 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
 import { Textarea } from '@ui-sdk/react/textarea'
-import { projectBudgetProgress } from '../../lib/clients'
+import { projectBudgetMap } from '../../lib/clients'
 import { formatHMM, parseDurationMinutes } from '../../lib/time'
 import type { TimeEntry, ActiveTimer } from '../../lib/types'
 import { Checkbox, useTask } from '../shared'
@@ -66,13 +66,8 @@ export function EntryForm({ entry, timer, date, close }: FormProps) {
   const [duration, setDuration] = useState(formatHMM(entry?.minutes ?? null))
   const [note, setNote] = useState(initial?.note ?? '')
   const minutes = parseDurationMinutes(duration)
-  const selectedProject = assignment.projectId
-    ? state.projects.find((p) => p.id === assignment.projectId)
-    : undefined
-  const budget =
-    selectedProject && selectedProject.budgetType !== 'none'
-      ? projectBudgetProgress(selectedProject, state)
-      : null
+  const budgets = useMemo(() => projectBudgetMap(state), [state])
+  const budget = assignment.projectId ? budgets.get(assignment.projectId) : undefined
   async function save() {
     const { clientId, projectId, serviceId } = assignment
     const details = { clientId, projectId, serviceId, billable, note }

@@ -47,7 +47,8 @@
 .invoices-table .small.overdue {
   color: #aa3432;
 }
-.invoice-kpis .paid strong {
+.invoice-kpis .paid strong,
+.invoice-kpis .collected strong {
   color: #126847;
 }
 .invoice-status.draft {
@@ -66,6 +67,7 @@
 }
 .invoice-status.paid,
 .invoice-kpis .paid .row span,
+.invoice-kpis .collected .row span,
 .invoice-lock.paid,
 .public-invoice-banner.paid {
   background: #e1f6eb;

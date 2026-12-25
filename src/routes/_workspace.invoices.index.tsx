@@ -10,6 +10,7 @@ const statuses = {
   sent: 'Sent',
   partial: 'Partially paid',
   overdue: 'Overdue',
+  collected: 'Collected',
   paid: 'Paid',
 }
 

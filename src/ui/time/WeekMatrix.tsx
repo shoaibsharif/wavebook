@@ -1,12 +1,12 @@
-import { useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
 import { Copy, Plus } from 'lucide-react'
-import { projectBudgetProgress } from '../../lib/clients'
+import { projectBudgetMap } from '../../lib/clients'
 import { addDaysIso, weekDaysOf } from '../../lib/date-ranges'
 import { formatHMM, parseDurationMinutes } from '../../lib/time'
 import type { TimeEntry } from '../../lib/types'
-import { BudgetIndicator } from '../ClientDetailPage'
+import { BudgetIndicator } from '../BudgetIndicator'
 import { useTask } from '../shared'
 import { useWorkspace } from '../Workspace'
 import { dateLabel, total, type PeriodProps } from './DayView'
@@ -29,6 +29,7 @@ export function WeekMatrix({ date, lookup }: PeriodProps) {
   const [adding, setAdding] = useState(false)
   const [assignment, setAssignment] = useState(internal)
   const [added, setAdded] = useState<Assignment[]>([])
+  const budgets = useMemo(() => projectBudgetMap(state), [state])
   const entries = state.entries.filter((e) => e.date >= start && e.date <= days[6].iso)
   // Saving an earlier day changes entry order. Keep rows in place while tabbing across a week.
   const [initialOrder] = useState(() => [...new Set(entries.map(rowKey))])
@@ -147,8 +148,7 @@ export function WeekMatrix({ date, lookup }: PeriodProps) {
               const { client, project, service } = lookup(row.assignment)
               const title = (client?.name ?? 'Internal') + ' — ' + (project?.name ?? 'No project')
               const subtitle = service ? 'Service: ' + service.name : 'No service'
-              const budget =
-                project && project.budgetType !== 'none' ? projectBudgetProgress(project, state) : null
+              const budget = row.assignment.projectId ? budgets.get(row.assignment.projectId) : undefined
               return (
                 <tr key={key}>
                   <th scope="row">
