@@ -498,6 +498,19 @@ await tool('update_invoice_draft', {
   lineItems: [{ title: 'Placeholder', quantity: 1, rateCents: 1000 }],
 })
 await run({ op: 'discardInvoice', id: expDraft.id })
+
+// Run Profit & Loss summary BEFORE removing CAD expenses to assert exact live CAD totals (P7-B1).
+const pnlSummary = await tool('get_report_summary', {
+  kind: 'profit-and-loss',
+  from: '2025-01-01',
+  to: '2025-12-31',
+  currency: 'CAD',
+  compare: 'prior',
+})
+assert.equal(pnlSummary.kind, 'profit-and-loss')
+assert.match(pnlSummary.subtitleNote, /Cash basis · amounts including tax/)
+assert.equal(pnlSummary.summary.find((s) => s.label === 'Total expenses')?.value, 'CA$117.00')
+
 const removedExp = await tool('remove_expense', {
   id: mileageExp.id,
   expectedRevision: metaPatched.revision,
@@ -509,32 +522,27 @@ const estReq = {
   requestId: crypto.randomUUID(),
   clientId,
   customNumber: 'MCP-EST-' + clientId,
-  validUntil: '2026-12-31',
+  validUntil: '2099-12-31',
   lineItems: [{ title: 'Discovery Phase', quantity: 2, unit: 'hrs', rateCents: 12000 }],
 }
 const estDraft = await tool('draft_estimate', estReq)
 assert.equal(estDraft.status, 'draft')
-assert.equal(estDraft.validUntil, '2026-12-31')
+assert.equal(estDraft.validUntil, '2099-12-31')
 assert.equal(estDraft.activeLink, false)
 assert.deepEqual(await tool('draft_estimate', estReq), estDraft)
 const { token: estShareToken } = await run({ op: 'estimateLink', id: estDraft.id })
+const estTokenDigest = createHash('sha256').update(estShareToken).digest('hex')
 const estList = await tool('list_estimates', { clientId, status: 'sent' })
 assert.equal(estList.estimates.length, 1)
+assert.equal(estList.estimates[0].activeLink, true)
 assert(!JSON.stringify(estList).includes(estShareToken))
+assert(!JSON.stringify(estList).includes(estTokenDigest))
 const estFull = await tool('get_estimate', { id: estDraft.id })
-assert.equal(estFull.validUntil, '2026-12-31')
+assert.equal(estFull.validUntil, '2099-12-31')
+assert.equal(estFull.activeLink, true)
 assert(!JSON.stringify(estFull).includes(estShareToken))
+assert(!JSON.stringify(estFull).includes(estTokenDigest))
 await run({ op: 'estimateRevoke', id: estDraft.id })
-
-const pnlSummary = await tool('get_report_summary', {
-  kind: 'profit-and-loss',
-  from: '2025-01-01',
-  to: '2025-12-31',
-  currency: 'CAD',
-  compare: 'prior',
-})
-assert.equal(pnlSummary.kind, 'profit-and-loss')
-assert.match(pnlSummary.subtitleNote, /Cash basis · amounts including tax/)
 console.log('MCP expenses, mileage, expenses-only draft, estimates (redacted), and report summary ok')
 await bot.close()
 const next = await call(

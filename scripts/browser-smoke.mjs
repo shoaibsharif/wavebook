@@ -60,6 +60,8 @@ try {
     'Invoices',
     'Reports',
   ])
+  // Verify desktop nav renders "Time tracking" with preserved whitespace (P4 nav flex fix).
+  assert.equal(await header.locator('nav a').nth(1).innerText(), 'Time tracking')
   // Verify 5-item nav fits cleanly with zero horizontal overflow at 320px, 360px, and 390px (S14).
   for (const width of [320, 360, 390]) {
     await page.setViewportSize({ width, height: 844 })
@@ -1133,14 +1135,24 @@ try {
   await expect(mileRow).toContainText('$87.00')
   await expect(mileRow).toContainText('120 mi @ $0.725/mi')
 
-  // 3. Log overhead non-billable expense.
+  // 3. Log overhead non-billable expense with javascript: receiptRef (must render as plain text, never <a>).
   await button('New expense').click()
+  for (const width of [320, 360, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    assert(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      `expense modal overflows at ${width}px`,
+    )
+  }
+  await page.setViewportSize({ width: 1360, height: 960 })
   await dialog.getByLabel('Vendor').fill('Cloudflare')
   await dialog.getByLabel('Amount (incl. tax)').fill('50')
+  await dialog.getByLabel('Receipt reference').fill('javascript:alert(1)')
   await dialog.getByRole('button', { name: 'Save expense' }).click()
-  await expect(page.locator('.expenses-table tbody tr').filter({ hasText: 'Cloudflare' })).toContainText(
-    'Non-Billable',
-  )
+  const cloudflareRow = page.locator('.expenses-table tbody tr').filter({ hasText: 'Cloudflare' })
+  await expect(cloudflareRow).toContainText('Non-billable')
+  await expect(cloudflareRow).toContainText('Receipt: javascript:alert(1)')
+  await expect(cloudflareRow.locator('a')).toHaveCount(0)
 
   // URL-persisted filters, reload, and CSV export on /expenses.
   await choose('Category', 'Travel')
@@ -1155,10 +1167,18 @@ try {
   assert(expCsv.startsWith('\ufeff"Date","Vendor","Category"'))
   assert(expCsv.includes('"Delta Air"') && expCsv.includes('"Onsite kickoff drive"'))
 
-  // 4. Attach billable expenses to a draft invoice, verify non-taxable math, currency lock, and partial claim release.
+  // 4. Select 2 billable expenses, verify populated table + action-strip overflow at 320/360/390px, attach to draft.
   await deltaRow.getByRole('checkbox').click()
   await mileRow.getByRole('checkbox').click()
   await expect(page.locator('.action-strip')).toContainText('2 selected · $537.00')
+  for (const width of [320, 360, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    assert(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      `populated expenses table overflows at ${width}px`,
+    )
+  }
+  await page.setViewportSize({ width: 1360, height: 960 })
   await button('Generate invoice for selected').click()
   await expect(dialog).toContainText('Delta Air')
   await expect(dialog).toContainText('Onsite kickoff drive')
@@ -1169,34 +1189,37 @@ try {
   // Tax rate default is still 8.25%, yet both expense lines default to non-taxable so total stays $537.00!
   await expect(paper.locator('.paper-total')).toContainText('$537.00')
   await expect(field('Currency')).toBeDisabled()
-  // Release first expense claim via explicit "Remove from invoice" action.
-  await page.getByRole('button', { name: 'Remove expense from invoice (line 1)' }).click()
+  // Release specifically Delta Air via WCAG 2.5.3 "Remove from invoice, line N" and assert exact $87.00 remaining total.
+  const line1Title = await field('Line 1 title').inputValue()
+  const deltaLineNum = line1Title.includes('Delta Air') ? 1 : 2
+  await page.getByRole('button', { name: `Remove from invoice, line ${deltaLineNum}` }).click()
   await button('Save draft').click()
   await expect(page.getByText('Saved', { exact: true })).toBeVisible()
-  await expect(paper.locator('.paper-total')).not.toContainText('$537.00')
+  await expect(paper.locator('.paper-total')).toContainText('$87.00')
 
-  // Verify partial lock on claimed expense & released Unbilled status on removed expense.
+  // Verify exact vendor-specific statuses: Delta Air released (Unbilled), Onsite kickoff drive locked (On draft).
   await nav('Expenses').click()
-  const onDraftRow = page.locator('.expenses-table tbody tr').filter({ hasText: 'On draft' })
-  await expect(onDraftRow).toHaveCount(1)
-  await expect(page.locator('.expenses-table tbody tr').filter({ hasText: 'Unbilled' })).toHaveCount(1)
-  await expect(onDraftRow.getByRole('button', { name: /^Delete / })).toBeDisabled()
-  await onDraftRow.getByRole('button', { name: /^Edit / }).click()
+  await expect(deltaRow).toContainText('Unbilled')
+  await expect(mileRow).toContainText('On draft')
+  await expect(mileRow.getByRole('button', { name: /^Delete Onsite kickoff drive/ })).toBeDisabled()
+  await mileRow.getByRole('button', { name: /^Edit Onsite kickoff drive/ }).click()
   await expect(dialog).toContainText('Attached to')
+  await expect(dialog.getByLabel('Distance')).toBeDisabled()
   await dialog.getByLabel('Description / Note').fill('Updated bookkeeping metadata while claimed')
   await dialog.getByRole('button', { name: 'Save changes' }).click()
-  await expect(onDraftRow).toContainText('Updated bookkeeping metadata while claimed')
+  await expect(mileRow).toContainText('Updated bookkeeping metadata while claimed')
 
   // Discard the expense draft and verify claim release.
   await page.goto(expenseDraftUrl)
   await confirm('Discard draft')
   await nav('Expenses').click()
-  await expect(page.locator('.expenses-table tbody tr').filter({ hasText: 'Unbilled' })).toHaveCount(2)
+  await expect(deltaRow).toContainText('Unbilled')
+  await expect(mileRow).toContainText('Unbilled')
   console.log(
-    'Expenses CRUD, mileage rateMills, https receipt, filters, CSV, non-taxable invoice claim & release ok',
+    'Expenses CRUD, mileage rateMills, https/javascript receipt, filters, CSV, non-taxable invoice claim & release ok',
   )
 
-  // 5. Profit & Loss + Expense Details reports (comparison, mileage footnote, CSV, PDF).
+  // 5. Profit & Loss + Expense Details reports (exact figures, comparison, mobile overflow, CSV, PDF).
   await nav('Reports').click()
   await expect(hub).toHaveCount(8)
   await openReport('profit-and-loss', 'Profit & Loss')
@@ -1205,23 +1228,49 @@ try {
   await expect(reportTable).toContainText('Travel')
   await expect(reportTable).toContainText('Mileage *')
   await expect(page.locator('.report-footnote')).toContainText('Calculated from logged distance and rate')
+  await expect(metrics.locator('dd')).toHaveText(['$3,507.30', '$587.00', '$2,920.30', '83.3%'])
+  await expect(reportTable.locator('tfoot')).toContainText('$2,920.30')
   await button('Date Range, All Dates').click()
   await choose('Preset', 'This Year')
   await button('Apply').click()
   await choose('Compare', 'Prior period')
   await expect(reportTable.locator('thead th')).toHaveCount(5)
+  for (const width of [320, 360, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    assert(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      `5-col P&L report overflows at ${width}px`,
+    )
+  }
+  await page.setViewportSize({ width: 1360, height: 1100 })
   const pnlPdf = await downloadPdf(page)
   assert.equal(pnlPdf.suggestedFilename(), 'profit-and-loss-USD.pdf')
   const pnlCsvEvent = page.waitForEvent('download')
   await button('Export CSV').click()
   const pnlCsv = readFileSync(await (await pnlCsvEvent).path(), 'utf8')
   assert(pnlCsv.startsWith('\ufeff"Line item","Current","Prior period","Change","Change %"'))
+  assert(pnlCsv.includes('"Cash basis · amounts including tax'))
+  assert(pnlCsv.includes('"* Calculated from logged distance and rate, not a cash receipt."'))
   await back()
 
   await openReport('expense-details', 'Expense Details')
   await expect(reportTable.locator('thead th')).toHaveCount(9)
   await expect(reportTable.locator('tbody tr')).toHaveCount(3)
   await expect(reportTable.locator('tfoot')).toContainText('$587.00')
+  const expRptCsvEvent = page.waitForEvent('download')
+  await button('Export CSV').click()
+  const expRptCsv = readFileSync(await (await expRptCsvEvent).path(), 'utf8')
+  assert(
+    expRptCsv.startsWith(
+      '\ufeff"Date","Vendor","Category","Client","Description","Status","Invoice #","Tax","Amount"',
+    ),
+  )
+  assert(
+    expRptCsv.includes('"Delta Air"') &&
+      expRptCsv.includes('"Onsite kickoff drive"') &&
+      expRptCsv.includes('"Cloudflare"'),
+  )
+  assert(expRptCsv.includes('"Total","","","","","","","$35.00","$587.00"'))
   await choose('Category', 'Travel')
   await expect(reportTable.locator('tbody tr')).toHaveCount(1)
   await button('Clear filters').click()
@@ -1232,7 +1281,7 @@ try {
   const expReportPdf = await downloadPdf(page)
   assert.equal(expReportPdf.suggestedFilename(), 'expense-details-USD.pdf')
   console.log(
-    'Profit & Loss (with prior comparison + mileage footnote) and Expense Details reports + CSV/PDF ok',
+    'Profit & Loss (exact figures, prior comparison, 320/360/390px, mileage footnote) and Expense Details CSV/PDF ok',
   )
 
   // Leave the shared test workspace at the original zero tax rate for the domain smoke fixture.
