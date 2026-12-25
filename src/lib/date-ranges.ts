@@ -57,6 +57,7 @@ export function priorDateRange(from: string, to: string): DateRange | null {
   if (!from || !to || !isIsoDay(from) || !isIsoDay(to) || from > to) return null
   const [fy, fm, fd] = from.split('-').map(Number)
   const [ty, tm, td] = to.split('-').map(Number)
+  const isMonthEnd = td === daysInUtcMonth(ty, tm)
 
   // Whole calendar year(s): Jan 1 .. Dec 31 -> preceding equal span of years.
   if (fm === 1 && fd === 1 && tm === 12 && td === 31) {
@@ -64,13 +65,23 @@ export function priorDateRange(from: string, to: string): DateRange | null {
     return { start: isoYmd(fy - years, 1, 1), end: isoYmd(ty - years, 12, 31) }
   }
 
-  // Whole calendar month(s) (includes full months and full quarters).
-  if (fd === 1 && td === daysInUtcMonth(ty, tm)) {
-    const months = (ty - fy) * 12 + (tm - fm) + 1
-    return { start: shiftMonthsClamped(fy, fm, 1, -months), end: addDaysIso(from, -1) }
+  // Single full calendar month -> preceding full calendar month.
+  if (fy === ty && fm === tm && fd === 1 && isMonthEnd) {
+    return { start: shiftMonthsClamped(fy, fm, 1, -1), end: addDaysIso(from, -1) }
   }
 
-  // Boundary-start to-date ranges within a single year: MTD, QTD, YTD.
+  // Full calendar quarter (Q1..Q4) -> preceding full calendar quarter.
+  if (
+    fy === ty &&
+    fd === 1 &&
+    (fm === 1 || fm === 4 || fm === 7 || fm === 10) &&
+    tm === fm + 2 &&
+    isMonthEnd
+  ) {
+    return { start: shiftMonthsClamped(fy, fm, 1, -3), end: addDaysIso(from, -1) }
+  }
+
+  // Boundary-start to-date ranges within a single year (including month-end YTD and QTD).
   if (fy === ty && fd === 1) {
     if (fm === tm) {
       return {
@@ -90,6 +101,12 @@ export function priorDateRange(from: string, to: string): DateRange | null {
         end: shiftMonthsClamped(ty, tm, td, -3),
       }
     }
+  }
+
+  // Other whole calendar multi-month spans (e.g., May 1 .. Jun 30 or cross-year whole months).
+  if (fd === 1 && isMonthEnd) {
+    const months = (ty - fy) * 12 + (tm - fm) + 1
+    return { start: shiftMonthsClamped(fy, fm, 1, -months), end: addDaysIso(from, -1) }
   }
 
   // Custom ranges (including weeks and arbitrary spans): equal-day preceding window.

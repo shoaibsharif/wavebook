@@ -462,6 +462,7 @@ type PnlPeriodSummary = {
 
 function summarizePnlPeriod(
   state: Workspace,
+  lookup: ReturnType<typeof expenseLookup>,
   currency: string,
   range: { from: string; to: string },
   clientId: string,
@@ -494,12 +495,15 @@ function summarizePnlPeriod(
   for (const expense of state.expenses) {
     if (expense.currency !== currency || !inRange(expense.date, range)) continue
     if (clientId && (expense.clientId ?? 'overhead') !== clientId) continue
+    const { client, project } = lookup(expense)
     if (
       !matches(
         expense.vendor,
         expense.category,
         expense.description,
         expense.receiptRef,
+        client?.name ?? 'Overhead',
+        project?.name ?? '',
         expense.mileage ? 'Mileage' : '',
       )
     )
@@ -531,15 +535,21 @@ function summarizePnlPeriod(
   }
 }
 
+function formatPercent(pct: number) {
+  const rounded = Number(pct.toFixed(1))
+  return (rounded === 0 ? 0 : rounded).toFixed(1) + '%'
+}
+
 function pctOfIncome(amountCents: number, incomeCents: number) {
   if (incomeCents <= 0) return '—'
-  return ((amountCents / incomeCents) * 100).toFixed(1) + '%'
+  return formatPercent((amountCents / incomeCents) * 100)
 }
 
 function changePct(currentCents: number, priorCents: number) {
   if (priorCents <= 0) return '—'
-  const pct = ((currentCents - priorCents) / priorCents) * 100
-  return (pct > 0 ? '+' : '') + pct.toFixed(1) + '%'
+  const rounded = Number((((currentCents - priorCents) / priorCents) * 100).toFixed(1))
+  if (rounded === 0) return '0.0%'
+  return (rounded > 0 ? '+' : '') + rounded.toFixed(1) + '%'
 }
 
 function profitAndLoss(
@@ -548,8 +558,10 @@ function profitAndLoss(
   filters: BusinessReportFilters,
   matches: (...values: string[]) => boolean,
 ): Table {
+  const lookup = expenseLookup(state)
   const cur = summarizePnlPeriod(
     state,
+    lookup,
     filters.currency,
     { from: filters.from, to: filters.to },
     filters.clientId,
@@ -559,6 +571,7 @@ function profitAndLoss(
   const prev = priorRange
     ? summarizePnlPeriod(
         state,
+        lookup,
         filters.currency,
         { from: priorRange.start, to: priorRange.end },
         filters.clientId,
@@ -567,7 +580,7 @@ function profitAndLoss(
     : null
 
   const signedMoney = (cents: number) => (cents > 0 ? '+' + money(cents) : money(cents))
-  const margin = cur.incomeCents > 0 ? ((cur.netProfitCents / cur.incomeCents) * 100).toFixed(1) + '%' : '—'
+  const margin = cur.incomeCents > 0 ? formatPercent((cur.netProfitCents / cur.incomeCents) * 100) : '—'
   const subtitleNote = priorRange
     ? `Cash basis · amounts including tax · Prior period ${priorRange.start} – ${priorRange.end}`
     : 'Cash basis · amounts including tax'
@@ -629,7 +642,7 @@ function profitAndLoss(
         cells: cmp(c.label, c.curCents, c.prevCents),
       })),
       ...(hasMileage
-        ? [{ key: 'cat-mileage', cells: cmp('Mileage *', cur.mileageCents, prev.mileageCents) }]
+        ? [{ key: 'row-mileage', cells: cmp('Mileage *', cur.mileageCents, prev.mileageCents) }]
         : []),
       {
         key: 'sub-expenses',
@@ -681,7 +694,7 @@ function profitAndLoss(
     ...(hasMileage
       ? [
           {
-            key: 'cat-mileage',
+            key: 'row-mileage',
             cells: [
               'Mileage *',
               String(cur.mileageCount),

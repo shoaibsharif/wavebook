@@ -122,22 +122,41 @@ export function drawBusinessReport({ doc, selectFont }: Kit, report: BusinessRep
     let x = margin
     cells.forEach((cell, index) => {
       const right = report.columns[index].align === 'right'
+      const maxWidth = columns[index] - padding * 2
       const anchor = x + (right ? columns[index] - padding : padding)
-      for (let i = 0; i < count; i++)
-        write(cell[start + i], anchor, y - padding - i * leading, size, strong, ink, right)
+      for (let i = 0; i < count; i++) {
+        const lineText = cell[start + i]
+        if (!lineText) continue
+        let fontSize = size
+        if (right) {
+          const textWidth = measureTextWidth(lineText, selectFont(lineText, strong), size)
+          if (textWidth > maxWidth && textWidth > 0) {
+            fontSize = Math.max(5.5, (size * maxWidth) / textWidth)
+          }
+        }
+        write(lineText, anchor, y - padding - i * leading, fontSize, strong, ink, right)
+      }
       x += columns[index]
     })
     y -= height
     page.drawLine({ start: { x: margin, y }, end: { x: margin + width, y }, thickness: 0.6, color: line })
   }
-  const boundCell = (text: string) =>
-    report.kind === 'expense-details' && text.length > EXPENSE_DETAILS_MAX_CELL
-      ? text.slice(0, EXPENSE_DETAILS_MAX_CELL - 1) + '…'
+  const boundCell = (text: string) => {
+    if (report.kind !== 'expense-details') return text
+    const chars = Array.from(text)
+    return chars.length > EXPENSE_DETAILS_MAX_CELL
+      ? chars.slice(0, EXPENSE_DETAILS_MAX_CELL - 1).join('') + '…'
       : text
-  const split = (cells: string[], strong: boolean) =>
-    cells.map((text, i) => lines(boundCell(text), columns[i] - padding * 2, size, strong))
+  }
+  const split = (cells: string[], strong: boolean, isHeader = false) =>
+    cells.map((text, i) => {
+      const cleaned = clean(boundCell(text))
+      if (!isHeader && report.columns[i].align === 'right' && !cleaned.includes('\n')) return [cleaned]
+      return lines(cleaned, columns[i] - padding * 2, size, strong)
+    })
   const header = split(
     report.columns.map((c) => c.label),
+    true,
     true,
   )
   const heightInLines = (cells: string[][]) => Math.max(...cells.map((c) => c.length))

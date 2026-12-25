@@ -742,3 +742,49 @@ test('Expense Details PDF wraps and caps long descriptions, repeats headers, and
     pages,
   )
 })
+
+test('Expense Details PDF handles long unspaced CJK with fullwidth forms and keeps wide money single-line (P2-S3/S4)', async () => {
+  const cjkLong = '東京都渋谷区（株）明細項目'.repeat(40) + '末尾切捨'
+  const report = buildBusinessReport(
+    'expense-details',
+    {
+      clients: [client],
+      projects: [project],
+      services: [service],
+      entries: [],
+      expenses: [
+        {
+          id: 'exp-cjk',
+          revision: 1,
+          date: '2026-11-10',
+          vendor: '（株）東京デザイン',
+          category: 'Travel',
+          description: cjkLong,
+          amountCents: 1234567,
+          taxCents: 123456,
+          currency: 'CAD',
+          clientId: null,
+          projectId: null,
+          billable: false,
+          invoiceId: null,
+          mileage: null,
+          receiptRef: '',
+        },
+      ],
+      timer: null,
+      invoices: [],
+      estimates: [],
+      recurringSchedules: [],
+      revision: 1,
+      billing: { ...billing, businessName: 'Northwind' },
+    },
+    today,
+    { from: '', to: '', clientId: '', currency: 'CAD' },
+  )
+  const { text, content } = await render(report)
+  // Fullwidth （株） (FF08 682A FF09) uses the Japanese CID font cleanly.
+  assert.match(content, /<FF08682AFF09/i, 'expected fullwidth （株） encoded in Japanese CID run')
+  assert(text.includes('…'), 'expected ellipsis after code-point cap on long CJK description')
+  assert(text.includes('CA$12,345.67'), 'expected wide CAD amount rendered as a single unsplit string')
+  assert(text.includes('CA$1,234.56'), 'expected wide CAD tax rendered as a single unsplit string')
+})

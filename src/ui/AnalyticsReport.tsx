@@ -162,8 +162,8 @@ export function AnalyticsReport({
             activeFilters={
               Number(!!clientId) +
               Number(!!statuses && status !== 'all') +
-              Number(!!category) +
-              Number(compare === 'prior')
+              Number(exp && !!category) +
+              Number(pnl && compare === 'prior')
             }
             onClear={() =>
               change({

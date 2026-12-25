@@ -89,7 +89,7 @@ test('priorDateRange resolves calendar years, quarters, months, to-date clamped 
     end: '2026-03-31',
   })
 
-  // Whole calendar months across leap and non-leap February
+  // Single whole calendar months across leap and non-leap February and year boundary
   assert.deepEqual(priorDateRange('2026-03-01', '2026-03-31'), {
     start: '2026-02-01',
     end: '2026-02-28',
@@ -98,14 +98,34 @@ test('priorDateRange resolves calendar years, quarters, months, to-date clamped 
     start: '2024-02-01',
     end: '2024-02-29',
   })
+  assert.deepEqual(priorDateRange('2026-01-01', '2026-01-31'), {
+    start: '2025-12-01',
+    end: '2025-12-31',
+  })
 
-  // Year-to-date (Jan 1 .. Dec 24 -> prior Jan 1 .. Dec 24)
+  // Year-to-date including month-end and leap-day endpoints (P2-S1)
   assert.deepEqual(priorDateRange('2026-01-01', '2026-12-24'), {
     start: '2025-01-01',
     end: '2025-12-24',
   })
+  assert.deepEqual(priorDateRange('2026-01-01', '2026-06-30'), {
+    start: '2025-01-01',
+    end: '2025-06-30',
+  })
+  assert.deepEqual(priorDateRange('2024-01-01', '2024-02-29'), {
+    start: '2023-01-01',
+    end: '2023-02-28',
+  })
 
-  // Month-to-date including day clamping
+  // Month-to-date including day clamping and 1st-of-month single day
+  assert.deepEqual(priorDateRange('2026-01-01', '2026-01-15'), {
+    start: '2025-12-01',
+    end: '2025-12-15',
+  })
+  assert.deepEqual(priorDateRange('2026-03-01', '2026-03-01'), {
+    start: '2026-02-01',
+    end: '2026-02-01',
+  })
   assert.deepEqual(priorDateRange('2026-03-01', '2026-03-15'), {
     start: '2026-02-01',
     end: '2026-02-15',
@@ -119,10 +139,14 @@ test('priorDateRange resolves calendar years, quarters, months, to-date clamped 
     end: '2024-02-29',
   })
 
-  // Quarter-to-date
+  // Quarter-to-date including month-end clamping (P2-S1)
   assert.deepEqual(priorDateRange('2026-04-01', '2026-05-15'), {
     start: '2026-01-01',
     end: '2026-02-15',
+  })
+  assert.deepEqual(priorDateRange('2026-04-01', '2026-05-31'), {
+    start: '2026-01-01',
+    end: '2026-02-28',
   })
 
   // Custom spans (week and single day)

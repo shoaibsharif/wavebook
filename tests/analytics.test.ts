@@ -439,13 +439,109 @@ test('Profit & Loss computes cash-basis gross income, categories, Mileage row, a
   assert.deepEqual(mileageRow?.cells, ['Mileage *', '$87.00', '$0.00', '+$87.00', '—'])
   assert.deepEqual(cmp.totalsRow, ['Net profit', '$613.00', '$700.00', '-$87.00', '-12.4%'])
 
-  // Negative numbers in right-aligned P&L CSV columns stay numeric (not escaped with leading ')
+  // Negative numbers in right-aligned P&L CSV columns stay numeric, and P&L CSV includes subtitleNote + footnote (P2-S5).
   const csv = businessReportCsv(cmp)
   assert(csv.includes('"-12.4%"'), 'expected numeric percent without formula apostrophe')
   assert(csv.includes('"-$87.00"'), 'expected negative currency without formula apostrophe')
   assert(csv.includes('"+$100.00"'), 'expected positive currency change without formula apostrophe')
   assert(!csv.includes(`"'-12.4%"`))
   assert(!csv.includes(`"'-$87.00"`))
+  assert(csv.includes('"Cash basis · amounts including tax · Prior period 2025-01-01 – 2025-12-31"'))
+  assert(csv.includes('"* Calculated from logged distance and rate, not a cash receipt."'))
+})
+
+test('Profit & Loss client search parity, prior-only categories, zero-income/zero-prior, and Mileage category key uniqueness', () => {
+  const clientPay = invoice('pnl-c', {
+    payments: [payment('p-c', 'pnl-c', 50000, '2026-06-15')],
+  })
+  const exps: Expense[] = [
+    expense('c-exp', {
+      date: '2026-06-10',
+      vendor: 'Airline',
+      category: 'Travel',
+      clientId: client.id,
+      projectId: project.id,
+      amountCents: 10000,
+    }),
+    expense('ov-exp', {
+      date: '2026-06-11',
+      vendor: 'Fastmail',
+      category: 'Software & Hosting',
+      amountCents: 2000,
+    }),
+    expense('prev-only', {
+      date: '2025-06-10',
+      vendor: 'Old Tool',
+      category: 'Legacy Tools',
+      amountCents: 5000,
+    }),
+    // Non-mileage cash expense using category "Mileage" alongside an actual calculated mileage expense (P2-S6).
+    expense('cash-mileage', {
+      date: '2026-06-12',
+      vendor: 'Gas station',
+      category: 'Mileage',
+      amountCents: 4000,
+    }),
+    expense('calc-mileage', {
+      date: '2026-06-13',
+      vendor: 'Client drive',
+      category: 'Mileage',
+      amountCents: 8700,
+      mileage: { distanceHundredths: 12000, unit: 'mi', rateMills: 725 },
+    }),
+  ]
+
+  // P2-B1: Searching by client name includes BOTH client payments AND client expenses (excluding overhead).
+  const byClientName = report(
+    'profit-and-loss',
+    [clientPay],
+    { from: '2026-01-01', to: '2026-12-31', q: 'agency' },
+    [],
+    exps,
+  )
+  assert.deepEqual(
+    byClientName.summary.map((s) => s.value),
+    ['$500.00', '$100.00', '$400.00', '80.0%'],
+  )
+
+  // Prior-only category appears in comparison; unique keys even with cash "Mileage" + calculated "Mileage *".
+  const cmp = report(
+    'profit-and-loss',
+    [clientPay],
+    { from: '2026-01-01', to: '2026-12-31', compare: 'prior' },
+    [],
+    exps,
+  )
+  assert(
+    cmp.rows.some((r) => r.cells[0] === 'Legacy Tools' && r.cells[1] === '$0.00' && r.cells[2] === '$50.00'),
+  )
+  const keys = cmp.rows.map((r) => r.key)
+  assert.equal(new Set(keys).size, keys.length, 'P&L row keys must be unique')
+  assert(keys.includes('cat-mileage') && keys.includes('row-mileage'))
+
+  // Zero-income period has '—' margin; prior net = $0 gives '—' change %.
+  const noIncome = report(
+    'profit-and-loss',
+    [],
+    { from: '2026-01-01', to: '2026-12-31', compare: 'prior' },
+    [],
+    [exps[0]],
+  )
+  assert.equal(noIncome.summary[3].value, '—')
+  assert.equal(noIncome.totalsRow?.[4], '—')
+
+  // Tiny negative change rounding to -0.0% normalizes to 0.0%.
+  const nearEqual = report(
+    'profit-and-loss',
+    [
+      invoice('ne-cur', { payments: [payment('p-ne1', 'ne-cur', 99999, '2026-06-15')] }),
+      invoice('ne-prev', { payments: [payment('p-ne2', 'ne-prev', 100000, '2025-06-15')] }),
+    ],
+    { from: '2026-01-01', to: '2026-12-31', compare: 'prior' },
+    [],
+    [],
+  )
+  assert.equal(nearEqual.totalsRow?.[4], '0.0%')
 })
 
 test('Profit & Loss shows em-dash for change % when prior net profit is negative', () => {
@@ -467,7 +563,55 @@ test('Profit & Loss shows em-dash for change % when prior net profit is negative
   assert.deepEqual(cmp.totalsRow, ['Net profit', '$400.00', '-$500.00', '+$900.00', '—'])
 })
 
-test('Expense Details filters by category, client/overhead, billing status, and links claimed invoices', () => {
+test('CSV numeric allowlist permits signed money/percent while escaping formula and cell-reference shapes (P2-S2)', () => {
+  const safeRight = [
+    '-$87.00',
+    '+$100.00',
+    '-CA$100.00',
+    '-A$500.00',
+    '-12.4%',
+    'CHF 1,234.56',
+    '-CHF 1,234.56',
+  ]
+  const unsafeRight = [
+    '-A1',
+    '+A1',
+    '-A$500',
+    '-1*AB',
+    '-1&A',
+    '+C|X!1',
+    '-1+1',
+    '=HYPERLINK("x")',
+    '@SUM(A1)',
+  ]
+  const synthetic = {
+    kind: 'profit-and-loss' as const,
+    title: 'Test',
+    companyName: 'Studio',
+    periodLabel: '2026',
+    currency: 'USD',
+    availableCurrencies: ['USD'],
+    summary: [],
+    columns: [
+      { label: 'Text', align: 'left' as const },
+      { label: 'Value', align: 'right' as const },
+    ],
+    rows: [
+      ...safeRight.map((v, i) => ({ key: 's' + i, cells: ['Safe', v] })),
+      ...unsafeRight.map((v, i) => ({ key: 'u' + i, cells: [v, v] })),
+    ],
+  }
+  const csv = businessReportCsv(synthetic)
+  for (const ok of safeRight) {
+    assert(csv.includes(`"Safe","${ok}"`), `expected safe numeric cell unescaped: ${ok}`)
+  }
+  for (const bad of unsafeRight) {
+    const escaped = `"'${bad.replaceAll('"', '""')}"`
+    assert(csv.includes(`${escaped},${escaped}`), `expected formula/ref escaped in both columns: ${bad}`)
+  }
+})
+
+test('Expense Details filters by category, client/overhead, billing status, dates, currency, and escapes CSV formulas', () => {
   const billedInv = invoice('inv-exp', { number: 'INV-0077', expenseIds: ['e-billed'] })
   const draftInv = invoice('inv-draft', { status: 'draft', number: undefined, expenseIds: ['e-draft'] })
   const exps: Expense[] = [
@@ -506,9 +650,18 @@ test('Expense Details filters by category, client/overhead, billing status, and 
     }),
     expense('e-overhead', {
       date: '2026-05-01',
-      vendor: 'Fastmail',
+      vendor: '=HYPERLINK("x")',
       category: 'Software & Hosting',
+      description: '-1+1 @x',
       amountCents: 5000,
+      taxCents: 0,
+    }),
+    expense('e-eur', {
+      date: '2026-05-02',
+      vendor: 'Euro Host',
+      category: 'Software & Hosting',
+      currency: 'EUR',
+      amountCents: 9900,
       taxCents: 0,
     }),
   ]
@@ -516,6 +669,7 @@ test('Expense Details filters by category, client/overhead, billing status, and 
   const all = report('expense-details', [billedInv, draftInv], {}, [], exps)
   assert.equal(all.columns.length, 9)
   assert.equal(all.rows.length, 4)
+  assert.deepEqual(all.availableCurrencies, ['USD', 'EUR'])
   assert.deepEqual(
     all.summary.map((s) => s.value),
     ['$787.00', '$450.00', '$287.00', '$55.00'],
@@ -527,9 +681,27 @@ test('Expense Details filters by category, client/overhead, billing status, and 
   assert.match(all.rows[1].cells[4], /120 mi @ \$0\.725\/mi · Round trip/)
   assert.equal(all.rows[2].cells[5], 'On draft')
 
+  const expCsv = businessReportCsv(all)
+  assert(expCsv.includes(`"'=HYPERLINK(""x"")"`))
+  assert(expCsv.includes(`"'-1+1 @x"`))
+
+  const eurOnly = report('expense-details', [billedInv, draftInv], { currency: 'EUR' }, [], exps)
+  assert.equal(eurOnly.rows.length, 1)
+  assert.equal(eurOnly.totalsRow?.[8], '€99.00')
+
+  const dateBounded = report(
+    'expense-details',
+    [billedInv, draftInv],
+    { from: '2026-05-06', to: '2026-05-09' },
+    [],
+    exps,
+  )
+  assert.equal(dateBounded.rows.length, 1)
+  assert.equal(dateBounded.rows[0].cells[1], 'Onsite drive')
+
   const overheadOnly = report('expense-details', [billedInv, draftInv], { clientId: 'overhead' }, [], exps)
   assert.equal(overheadOnly.rows.length, 1)
-  assert.equal(overheadOnly.rows[0].cells[1], 'Fastmail')
+  assert.equal(overheadOnly.rows[0].cells[1], '=HYPERLINK("x")')
 
   const travelOnly = report('expense-details', [billedInv, draftInv], { category: 'travel' }, [], exps)
   assert.equal(travelOnly.rows.length, 2)
@@ -543,4 +715,16 @@ test('Expense Details filters by category, client/overhead, billing status, and 
   )
   assert.equal(unbilledOnly.rows.length, 1)
   assert.equal(unbilledOnly.rows[0].cells[1], 'Delta Air')
+
+  const billedOnly = report('expense-details', [billedInv, draftInv], { billingStatus: 'billed' }, [], exps)
+  assert.equal(billedOnly.rows.length, 2)
+
+  const nonBillableOnly = report(
+    'expense-details',
+    [billedInv, draftInv],
+    { billingStatus: 'non-billable' },
+    [],
+    exps,
+  )
+  assert.equal(nonBillableOnly.rows.length, 1)
 })

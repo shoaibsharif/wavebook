@@ -9,7 +9,7 @@ import {
   type RGB,
 } from 'pdf-lib'
 
-export const japanese = /([\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff]+)/u
+export const japanese = /([\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]+)/u
 
 // Bundled Noto Sans covers Latin, Greek and Cyrillic, but has no Han or kana glyphs.
 // Use the PDF Japanese character collection for those runs, with viewer font substitution.
