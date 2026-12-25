@@ -1,6 +1,6 @@
 import type { Estimate, Invoice, PublicEstimate, PublicInvoice } from '../types'
 import {
-  computeInvoiceTotals,
+  computeInvoiceBreakdown,
   ESTIMATE_STATUS_LABELS,
   estimateDisplayStatus,
   INVOICE_STATUS_LABELS,
@@ -52,7 +52,7 @@ export function invoiceColumns(showHours: boolean) {
 
 function buildAdjustments(doc: PrintableDocument, amount: (cents: number) => string) {
   const { discount, tax, lineItems } = doc.design
-  const totals = computeInvoiceTotals(lineItems, discount, tax)
+  const totals = computeInvoiceBreakdown(lineItems, discount, tax)
   const adjustments: [string, string][] = []
   if ((discount.type !== 'none' && discount.value) || tax.rate)
     adjustments.push(['Subtotal', amount(totals.subtotalCents)])
@@ -61,6 +61,8 @@ function buildAdjustments(doc: PrintableDocument, amount: (cents: number) => str
       discount.label + (discount.type === 'percent' ? ' (' + discount.value + '%)' : ''),
       '−' + amount(totals.discountCents),
     ])
+  if (tax.rate && totals.nonTaxableSubtotalCents > 0)
+    adjustments.push(['Taxable subtotal', amount(totals.taxableBaseCents)])
   if (tax.rate)
     adjustments.push([
       tax.label + ' (' + tax.rate + '%)' + (tax.taxNumber.trim() ? '\n' + tax.taxNumber : ''),

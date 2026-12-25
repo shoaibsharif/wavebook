@@ -5,6 +5,7 @@ import {
   computeLineCents,
   ESTIMATE_STATUS_LABELS,
   INVOICE_STATUS_LABELS,
+  isLineTaxable,
   money,
   type EstimateDisplayStatus,
   type InvoiceDisplayStatus,
@@ -227,6 +228,9 @@ function DocumentSheet({
               <td>
                 <div className="paper-item-title">{line.title}</div>
                 {line.description && <div className="paper-description">{line.description}</div>}
+                {d.tax.rate > 0 && !isLineTaxable(line) && (
+                  <div className="paper-description">(Non-taxable)</div>
+                )}
               </td>
               {showHours && (
                 <>

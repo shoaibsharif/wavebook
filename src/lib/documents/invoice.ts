@@ -9,7 +9,7 @@ import {
   type PDFPage,
   type RGB,
 } from 'pdf-lib'
-import { computeLineCents, money } from '../invoice'
+import { computeLineCents, isLineTaxable, money } from '../invoice'
 import {
   accentInk,
   estimateLayout,
@@ -322,10 +322,13 @@ export async function drawDocument(
   tableHeader()
   for (const [index, item] of d.lineItems.entries()) {
     const quantity = String(lineQuantity(item)) + (d.showUnit && item.unit ? ' ' + item.unit : '')
+    const exemptNote =
+      d.tax.rate > 0 && !isLineTaxable(item) ? lines('(Non-taxable)', widths[0] - 14, 8, false, muted) : []
     const cells = [
       [
         ...lines(item.title, widths[0] - 14, 10, false),
         ...lines(item.description, widths[0] - 14, 9, false, muted),
+        ...exemptNote,
       ],
       ...(source.showHours
         ? [lines(quantity, widths[1] - 14), lines(money(item.rateCents, source.currency), widths[2] - 14)]

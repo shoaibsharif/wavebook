@@ -580,6 +580,26 @@ textarea.paper-field {
 .paper-lines .paper-field + .paper-field {
   margin-top: 4px;
 }
+.line-meta {
+  margin-top: 6px;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--paper-muted);
+}
+.line-tax-toggle {
+  font-size: 12px;
+  gap: 6px;
+  color: var(--paper-muted);
+}
+.line-tax-toggle .wb-checkbox {
+  width: 15px;
+  height: 15px;
+}
+.line-remove-expense {
+  font-size: 12px;
+  color: #a62b29;
+  font-weight: 600;
+}
 .paper-total .paper-field {
   width: 50%;
   background: transparent;

@@ -13,7 +13,7 @@ import {
   PAYMENT_METHODS,
   paymentMethodLabel,
 } from '../lib/invoice'
-import type { Invoice, InvoiceDesign, InvoicePayment, PaymentMethod } from '../lib/types'
+import type { Invoice, InvoiceDesign, InvoiceLineItem, InvoicePayment, PaymentMethod } from '../lib/types'
 import { Modal } from './Account'
 import {
   DocumentSettingsPanel,
@@ -61,10 +61,12 @@ function InvoiceHeading({ invoice, children }: { invoice: Invoice; children: Rea
 }
 
 export function deletePrompt(invoice: Invoice): ConfirmQuestion {
+  const releaseTarget =
+    invoice.expenseIds.length > 0 ? 'billed time entries and expenses' : 'billed time entries'
   if (invoice.status === 'draft') {
     return {
       action: 'Discard draft',
-      description: 'This will delete the draft and release any billed time entries. This cannot be undone.',
+      description: `This will delete the draft and release any ${releaseTarget}. This cannot be undone.`,
     }
   }
   const label = invoice.number ? `invoice ${invoice.number}` : 'this invoice'
@@ -78,12 +80,12 @@ export function deletePrompt(invoice: Invoice): ConfirmQuestion {
     const paymentsClause = hasPayments ? 'removes any recorded payments, ' : ''
     return {
       action: 'Delete invoice',
-      description: `${lead} Deleting ${label} permanently removes it, ${paymentsClause}revokes any active share link, and releases any billed time entries. This cannot be undone.`,
+      description: `${lead} Deleting ${label} permanently removes it, ${paymentsClause}revokes any active share link, and releases any ${releaseTarget}. This cannot be undone.`,
     }
   }
   return {
     action: 'Delete invoice',
-    description: `This will permanently delete ${label} and release any billed time entries. This cannot be undone.`,
+    description: `This will permanently delete ${label} and release any ${releaseTarget}. This cannot be undone.`,
   }
 }
 
@@ -122,6 +124,18 @@ function Editor({ invoice, onDone }: { invoice: Invoice; onDone?: () => void }) 
     setSaved(false)
   }
   const design = (patch: Partial<InvoiceDesign>) => update({ design: { ...d, ...patch } })
+  const hasClaims = current.entryIds.length > 0 || current.expenseIds.length > 0
+  function removeLine(line: InvoiceLineItem) {
+    const remaining = d.lineItems.filter((l) => l !== line)
+    const nextLines = remaining.length
+      ? remaining
+      : [{ id: crypto.randomUUID(), title: '', description: '', quantity: 1, unit: '', rateCents: 0 }]
+    const nextExpenseIds =
+      line.kind === 'expense' && line.expenseId
+        ? current.expenseIds.filter((expId) => expId !== line.expenseId)
+        : current.expenseIds
+    update({ design: { ...d, lineItems: nextLines }, expenseIds: nextExpenseIds })
+  }
   const logo = (
     <LogoUploadButton
       hasLogo={!!d.logoDataUrl}
@@ -140,6 +154,7 @@ function Editor({ invoice, onDone }: { invoice: Invoice; onDone?: () => void }) 
       business,
       details,
       design: d,
+      ...(current.expenseIds.length !== invoice.expenseIds.length ? { expenseIds: current.expenseIds } : {}),
     })
     setDraft(undefined)
     return revision + 1
@@ -279,8 +294,15 @@ function Editor({ invoice, onDone }: { invoice: Invoice; onDone?: () => void }) 
             layout={invoiceLayout(live, today)}
             config={INVOICE_EDITOR_CONFIG}
             today={today}
+            onRemoveLine={removeLine}
           />
-          <DocumentSettingsPanel {...props} save={() => act(defaults)} saved={saved} />
+          <DocumentSettingsPanel
+            {...props}
+            save={() => act(defaults)}
+            saved={saved}
+            currencyLocked={hasClaims}
+            currencyLockReason="Currency is locked while billed time or expenses are attached."
+          />
         </fieldset>
       </form>
       {confirmation}

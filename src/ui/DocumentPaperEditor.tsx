@@ -13,7 +13,7 @@ import { Textarea } from '@ui-sdk/react/textarea'
 import { ArrowDown, ArrowUp, Check, Plus, Trash2, Upload } from 'lucide-react'
 import { addDaysIso } from '../lib/date-ranges'
 import { invoiceColumns, lineQuantity, type DocumentLayout } from '../lib/documents/layout'
-import { ACCENT_SWATCHES, computeLineCents, isValidLogoDataUrl, money } from '../lib/invoice'
+import { ACCENT_SWATCHES, computeLineCents, isLineTaxable, isValidLogoDataUrl, money } from '../lib/invoice'
 import type { InvoiceDesign, InvoiceLineItem } from '../lib/types'
 import { Paper, PaperTotals } from './InvoiceSheet'
 import { Checkbox } from './shared'
@@ -206,13 +206,30 @@ function NumberField({
   )
 }
 
-function LineEditor({ doc, design }: Pick<DocumentEditProps, 'doc' | 'design'>) {
+function LineEditor({
+  doc,
+  design,
+  onRemoveLine,
+}: Pick<DocumentEditProps, 'doc' | 'design'> & { onRemoveLine?: (line: InvoiceLineItem) => void }) {
   const { design: d, showHours, currency } = doc
   const lines = d.lineItems
+  const showTaxToggle = d.tax.rate > 0 || lines.some((l) => l.taxable === false)
   function move(index: number, by: number) {
     const next = lines.slice()
     next.splice(index + by, 0, ...next.splice(index, 1))
     design({ lineItems: next })
+  }
+  function remove(line: InvoiceLineItem) {
+    if (onRemoveLine) {
+      onRemoveLine(line)
+      return
+    }
+    const next = lines.filter((l) => l !== line)
+    design({
+      lineItems: next.length
+        ? next
+        : [{ id: crypto.randomUUID(), title: '', description: '', quantity: 1, unit: '', rateCents: 0 }],
+    })
   }
   return (
     <>
@@ -238,6 +255,7 @@ function LineEditor({ doc, design }: Pick<DocumentEditProps, 'doc' | 'design'>) 
               design({ lineItems: lines.map((item, j) => (j === i ? { ...item, ...patch } : item)) })
             }
             const n = i + 1
+            const isExpenseLine = line.kind === 'expense' && !!line.expenseId
             return (
               <tr key={line.id}>
                 <td>
@@ -259,6 +277,28 @@ function LineEditor({ doc, design }: Pick<DocumentEditProps, 'doc' | 'design'>) 
                     placeholder="Project, service, or details (optional)"
                     onValueChange={(description) => edit({ description })}
                   />
+                  {(showTaxToggle || isExpenseLine) && (
+                    <div className="row wrap line-meta">
+                      {showTaxToggle && (
+                        <label className="choice line-tax-toggle">
+                          <Checkbox
+                            checked={isLineTaxable(line)}
+                            onChange={(checked) => edit({ taxable: checked ? undefined : false })}
+                          />
+                          <span>Taxable</span>
+                        </label>
+                      )}
+                      {isExpenseLine && (
+                        <Button
+                          className="text-link line-remove-expense"
+                          aria-label={'Remove expense from invoice (line ' + n + ')'}
+                          onClick={() => remove(line)}
+                        >
+                          Remove from invoice
+                        </Button>
+                      )}
+                    </div>
+                  )}
                 </td>
                 {showHours && (
                   <>
@@ -313,28 +353,33 @@ function LineEditor({ doc, design }: Pick<DocumentEditProps, 'doc' | 'design'>) 
                       }
                     />
                   )}
-                  {lines.length > 1 && (
+                  {(lines.length > 1 || isExpenseLine) && (
                     <div className="line-actions">
+                      {lines.length > 1 && (
+                        <>
+                          <Button
+                            className="icon"
+                            aria-label={'Move line ' + n + ' up'}
+                            disabled={!i}
+                            onClick={() => move(i, -1)}
+                          >
+                            <ArrowUp />
+                          </Button>
+                          <Button
+                            className="icon"
+                            aria-label={'Move line ' + n + ' down'}
+                            disabled={n === lines.length}
+                            onClick={() => move(i, 1)}
+                          >
+                            <ArrowDown />
+                          </Button>
+                        </>
+                      )}
                       <Button
                         className="icon"
-                        aria-label={'Move line ' + n + ' up'}
-                        disabled={!i}
-                        onClick={() => move(i, -1)}
-                      >
-                        <ArrowUp />
-                      </Button>
-                      <Button
-                        className="icon"
-                        aria-label={'Move line ' + n + ' down'}
-                        disabled={n === lines.length}
-                        onClick={() => move(i, 1)}
-                      >
-                        <ArrowDown />
-                      </Button>
-                      <Button
-                        className="icon"
-                        aria-label={'Remove line ' + n}
-                        onClick={() => design({ lineItems: lines.filter((l) => l !== line) })}
+                        aria-label={isExpenseLine ? 'Remove expense line ' + n : 'Remove line ' + n}
+                        title={isExpenseLine ? 'Remove from invoice and release expense' : 'Remove line'}
+                        onClick={() => remove(line)}
                       >
                         <Trash2 />
                       </Button>
@@ -371,6 +416,7 @@ export function EditableDocumentPaper({
   update,
   design,
   logo,
+  onRemoveLine,
   businessHint,
   billToHint,
   detailsHint,
@@ -378,6 +424,7 @@ export function EditableDocumentPaper({
   layout: DocumentLayout
   config: DocumentEditorConfig
   today: string
+  onRemoveLine?: (line: InvoiceLineItem) => void
   businessHint?: ReactNode
   billToHint?: ReactNode
   detailsHint?: ReactNode
@@ -503,7 +550,7 @@ export function EditableDocumentPaper({
           <strong>{layout.amountValue}</strong>
         </div>
       </div>
-      <LineEditor doc={doc} design={design} />
+      <LineEditor doc={doc} design={design} onRemoveLine={onRemoveLine} />
       <PaperTotals layout={layout} label={<Input {...field('totalLabel', 'Total label', 'Total')} />} />
       <section>
         <div className="paper-label">
@@ -541,7 +588,15 @@ export function DocumentSettingsPanel({
   save,
   saved,
   extra,
-}: DocumentEditProps & { save?: () => void; saved?: boolean; extra?: ReactNode }) {
+  currencyLocked,
+  currencyLockReason,
+}: DocumentEditProps & {
+  save?: () => void
+  saved?: boolean
+  extra?: ReactNode
+  currencyLocked?: boolean
+  currencyLockReason?: string
+}) {
   const accentId = useId()
   const { design: d } = doc
   const { discount, tax } = d
@@ -624,10 +679,12 @@ export function DocumentSettingsPanel({
             required
             pattern="[A-Z]{3}"
             maxLength={3}
+            disabled={currencyLocked}
             value={doc.currency}
             onValueChange={(v) => update({ currency: v.toUpperCase() })}
           />
         </label>
+        {currencyLocked && currencyLockReason && <p className="small">{currencyLockReason}</p>}
         <label className="choice">
           <Checkbox checked={doc.showHours} onChange={(showHours) => update({ showHours })} /> Show quantity
           and rate columns

@@ -515,3 +515,39 @@ test('bulkInvoicesZip creates valid ZIP, reports partial failures, and downloads
   assert.equal(abortedLast.cancelled, true)
   assert.equal(abortedLast.zip, null)
 })
+
+test('invoice PDF with non-taxable expense line shows (Non-taxable), Taxable subtotal, and excludes expense from tax', async () => {
+  const consulting = { ...line, id: 'l-time', quantity: 1, rateCents: 100000 }
+  const reimbursement = {
+    id: 'l-exp',
+    title: 'Mileage: Onsite visit',
+    description: '2026-12-01 · 120 mi @ $0.725/mi',
+    quantity: 1,
+    unit: '',
+    rateCents: 8700,
+    taxable: false,
+  }
+  const mixedDesign = {
+    ...design,
+    tax: { label: 'Sales Tax', rate: 10, taxNumber: 'OR-99' },
+    lineItems: [consulting, reimbursement],
+  }
+  const { text } = await render({
+    ...shared,
+    design: mixedDesign,
+    amountCents: 118700,
+    balanceDueCents: 118700,
+  })
+  for (const needle of [
+    'Mileage: Onsite visit',
+    '120 mi @ $0.725/mi',
+    '(Non-taxable)',
+    'Subtotal $1,087.00',
+    'Taxable subtotal $1,000.00',
+    'Sales Tax (10%)',
+    '$100.00',
+    'Total $1,187.00',
+  ]) {
+    assert(text.includes(needle), needle)
+  }
+})
