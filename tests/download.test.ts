@@ -98,6 +98,7 @@ test('internal invoice prints client-facing fields and labels with no branding, 
     revision: 1,
     clientId: 'private',
     entryIds: ['private'],
+    expenseIds: [],
     payments: [],
     activeLink: true,
   }
@@ -213,6 +214,7 @@ test('partially paid invoice PDF shows Amount Paid, Balance Due, and payment his
     revision: 2,
     clientId: 'private',
     entryIds: [],
+    expenseIds: [],
     activeLink: true,
     paidTotalCents: 5000,
     balanceDueCents: 10000,
@@ -326,6 +328,7 @@ test('landscape business PDF repeats headers and plain footers across long rows 
       recurringSchedules: [],
       revision: 1,
       billing: { ...billing, businessName: 'Northwind' },
+      expenses: [],
       entries: Array.from({ length: 60 }, (_, i) => ({
         ...entry,
         id: String(i),
@@ -434,6 +437,7 @@ test('bulkInvoicesZip creates valid ZIP, reports partial failures, and downloads
     clientId: client.id,
     number: 'INV-0001',
     entryIds: [],
+    expenseIds: [],
     payments: [],
     activeLink: false,
   }

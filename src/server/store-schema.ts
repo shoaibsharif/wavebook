@@ -1,6 +1,13 @@
 import { z } from 'zod'
+import {
+  MAX_EXPENSE_AMOUNT_CENTS,
+  MAX_MILEAGE_DISTANCE_HUNDREDTHS,
+  MAX_MILEAGE_RATE_MILLS,
+} from '../lib/expense'
 import { DEFAULT_BILLING, isValidLogoDataUrl } from '../lib/invoice'
 import type { Action } from '../lib/types'
+
+export const MAX_INVOICE_LINE_ITEMS = 500
 
 /** Safe, user-facing validation or conflict error. Its message may be shown to the caller. */
 export class InputError extends Error {
@@ -120,9 +127,21 @@ const legacyBilling = z.strictObject({
   defaultTaxRate: percent,
   defaultTaxNumber: label,
 })
-const billing = legacyBilling.extend({
+const billingV5 = legacyBilling.extend({
   estimatePrefix: z.string().trim().max(50),
   defaultEstimateValidDays: terms,
+})
+const mileageUnit = z.enum(['mi', 'km'])
+const mileageDistanceHundredths = z.int().min(1).max(MAX_MILEAGE_DISTANCE_HUNDREDTHS)
+const mileageRateMills = z.int().min(1).max(MAX_MILEAGE_RATE_MILLS)
+const mileageDetail = z.strictObject({
+  distanceHundredths: mileageDistanceHundredths,
+  unit: mileageUnit,
+  rateMills: mileageRateMills,
+})
+const billing = billingV5.extend({
+  defaultMileageUnit: mileageUnit,
+  defaultMileageRateMills: mileageRateMills.nullable(),
 })
 
 const lineItem = z.strictObject({
@@ -134,7 +153,11 @@ const lineItem = z.strictObject({
   rateCents: integer,
   minutes: integer.optional(),
   amountOverrideCents: integer.optional(),
+  taxable: z.boolean().optional(),
+  kind: z.literal('expense').optional(),
+  expenseId: id.optional(),
 })
+const recurringLineItem = lineItem.omit({ kind: true, expenseId: true })
 const discount = z
   .strictObject({
     type: z.enum(['none', 'percent', 'fixed']),
@@ -164,6 +187,7 @@ export const designSchema = z.strictObject({
   lineItems: z
     .array(lineItem)
     .min(1, 'at least one line item is required')
+    .max(MAX_INVOICE_LINE_ITEMS, `at most ${MAX_INVOICE_LINE_ITEMS} line items are allowed`)
     .refine((lines) => unique(lines.map((l) => l.id)), 'duplicate line id'),
   discount,
   tax: z.strictObject({ rate: percent, label, taxNumber: label }),
@@ -173,11 +197,19 @@ export const designSchema = z.strictObject({
   totalLabel: label,
   footer: text,
 })
-export const recurringTemplateSchema = designSchema.omit({
-  issueDate: true,
-  dueDate: true,
-  customNumber: true,
-})
+export const recurringTemplateSchema = designSchema
+  .omit({
+    issueDate: true,
+    dueDate: true,
+    customNumber: true,
+  })
+  .extend({
+    lineItems: z
+      .array(recurringLineItem)
+      .min(1, 'at least one line item is required')
+      .max(MAX_INVOICE_LINE_ITEMS, `at most ${MAX_INVOICE_LINE_ITEMS} line items are allowed`)
+      .refine((lines) => unique(lines.map((l) => l.id)), 'duplicate line id'),
+  })
 const invoiceFields = z.strictObject({
   client: label,
   currency,
@@ -189,6 +221,9 @@ const invoiceFields = z.strictObject({
 const inputLine = lineItem
   .extend({ entryIds: z.array(id).optional() })
   .transform(({ entryIds: _ids, ...line }) => line)
+const recurringInputLine = recurringLineItem
+  .extend({ entryIds: z.array(id).optional() })
+  .transform(({ entryIds: _ids, ...line }) => line)
 const invoiceInput = {
   ...invoiceFields.partial().shape,
   design: designSchema
@@ -196,6 +231,59 @@ const invoiceInput = {
     .partial()
     .optional(),
 }
+
+const expenseAmountCents = z.int().min(1).max(MAX_EXPENSE_AMOUNT_CENTS)
+const expenseTaxCents = z.int().min(0).max(MAX_EXPENSE_AMOUNT_CENTS)
+const expenseVendor = z.string().trim().min(1).max(200)
+const expenseCategory = z.string().trim().min(1).max(100)
+const receiptRef = z.string().max(1000)
+const expenseBaseFields = {
+  date,
+  vendor: expenseVendor,
+  category: expenseCategory,
+  description: text.optional(),
+  currency: currency.optional(),
+  clientId: id.nullable().optional(),
+  projectId: id.nullable().optional(),
+  billable: billable.optional(),
+  receiptRef: receiptRef.optional(),
+}
+const expensePricingInput = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('amount'),
+    amountCents: expenseAmountCents,
+    taxCents: expenseTaxCents.optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('mileage'),
+    mileage: mileageDetail,
+  }),
+])
+const logExpenseInput = z.discriminatedUnion('kind', [
+  z.strictObject({
+    ...expenseBaseFields,
+    kind: z.literal('amount'),
+    amountCents: expenseAmountCents,
+    taxCents: expenseTaxCents.optional(),
+  }),
+  z.strictObject({
+    ...expenseBaseFields,
+    kind: z.literal('mileage'),
+    mileage: mileageDetail,
+  }),
+])
+const updateExpenseInput = z.strictObject({
+  date: date.optional(),
+  vendor: expenseVendor.optional(),
+  category: expenseCategory.optional(),
+  description: text.optional(),
+  currency: currency.optional(),
+  clientId: id.nullable().optional(),
+  projectId: id.nullable().optional(),
+  billable: billable.optional(),
+  receiptRef: receiptRef.optional(),
+  pricing: expensePricingInput.optional(),
+})
 
 const estimateStatus = z.enum(['draft', 'sent', 'accepted', 'changes_requested', 'declined'])
 const estimateResponseSource = z.enum(['client', 'owner'])
@@ -227,7 +315,7 @@ const recurringTemplateInput = {
   detailsOverride: text.nullable().optional(),
   billToOverride: z.string().max(12_000).nullable().optional(),
   template: recurringTemplateSchema
-    .extend({ lineItems: z.array(inputLine) })
+    .extend({ lineItems: z.array(recurringInputLine) })
     .partial()
     .optional(),
 }
@@ -276,15 +364,26 @@ const actionSchema = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('removeTime'), id, expectedRevision }),
   z.strictObject({ op: z.literal('copyWeek'), from: date, to: date, copyMinutes: z.boolean().optional() }),
   z.strictObject({ op: z.literal('setTimer'), timer }),
+  z.strictObject({ op: z.literal('logExpense'), expense: logExpenseInput }),
+  z.strictObject({ op: z.literal('updateExpense'), id, expectedRevision, expense: updateExpenseInput }),
+  z.strictObject({ op: z.literal('removeExpense'), id, expectedRevision }),
   z.strictObject({
     op: z.literal('draftInvoice'),
     clientId: id.nullable(),
     entryIds: z.array(id).refine(unique, 'duplicate entry').optional(),
+    expenseIds: z.array(id).refine(unique, 'duplicate expense').optional(),
+    expenseRevisions: z.record(id, revision).optional(),
     format: z.enum(['detailed', 'grouped', 'simple']).optional(),
     explicitRateCents: rateCents.optional(),
     ...invoiceInput,
   }),
-  z.strictObject({ op: z.literal('editDraft'), id, expectedRevision, ...invoiceInput }),
+  z.strictObject({
+    op: z.literal('editDraft'),
+    id,
+    expectedRevision,
+    expenseIds: z.array(id).refine(unique, 'duplicate expense').optional(),
+    ...invoiceInput,
+  }),
   z.strictObject({
     op: z.enum(['discardInvoice', 'issueInvoice']),
     id,
@@ -343,7 +442,24 @@ const actionSchema = z.discriminatedUnion('op', [
 ])
 
 export const BACKUP_FORMAT = 'wavebook.backup'
-export const BACKUP_VERSION = 5
+export const BACKUP_VERSION = 6
+const backupExpense = z.strictObject({
+  id,
+  revision,
+  date,
+  vendor: expenseVendor,
+  category: expenseCategory,
+  description: text,
+  amountCents: expenseAmountCents,
+  taxCents: expenseTaxCents,
+  currency,
+  clientId: id.nullable(),
+  projectId: id.nullable(),
+  billable,
+  invoiceId: id.nullable(),
+  mileage: mileageDetail.nullable(),
+  receiptRef,
+})
 const backupInvoiceBase = invoiceFields.extend({
   id,
   revision,
@@ -407,8 +523,26 @@ export const backupSchema = z.strictObject({
   projects: z.array(project.extend({ id })),
   services: z.array(service.extend({ id })),
   entries: z.array(entry.extend({ id, revision, invoiceId: id.nullable() })),
+  expenses: z.array(backupExpense),
   timer,
   billing,
+  invoices: z.array(backupInvoiceBase.extend({ expenseIds: z.array(id), payments: z.array(invoicePayment) })),
+  estimates: z.array(backupEstimate),
+  recurringSchedules: z.array(backupRecurringSchedule),
+  recurringRuns: z.array(backupRecurringRun),
+})
+const backupV5Schema = z.strictObject({
+  format: z.literal(BACKUP_FORMAT),
+  version: z.literal(5),
+  revision: integer,
+  invoiceSeq: integer,
+  estimateSeq: integer,
+  clients: z.array(client.extend({ id })),
+  projects: z.array(project.extend({ id })),
+  services: z.array(service.extend({ id })),
+  entries: z.array(entry.extend({ id, revision, invoiceId: id.nullable() })),
+  timer,
+  billing: billingV5,
   invoices: z.array(backupInvoiceBase.extend({ payments: z.array(invoicePayment) })),
   estimates: z.array(backupEstimate),
   recurringSchedules: z.array(backupRecurringSchedule),
@@ -447,10 +581,12 @@ const backupV3Schema = z.strictObject({
 })
 export const backupInputSchema = z.discriminatedUnion('version', [
   backupSchema,
+  backupV5Schema,
   backupV4Schema,
   backupV3Schema,
 ])
 export type Backup = z.infer<typeof backupSchema>
+type BackupV5 = z.infer<typeof backupV5Schema>
 type BackupV4 = z.infer<typeof backupV4Schema>
 type BackupV3 = z.infer<typeof backupV3Schema>
 
@@ -482,7 +618,7 @@ function upgradeV3ToV4(raw: BackupV3): BackupV4 {
   }
 }
 
-function upgradeV4ToV5(raw: BackupV4): Backup {
+function upgradeV4ToV5(raw: BackupV4): BackupV5 {
   return {
     ...raw,
     version: 5,
@@ -498,10 +634,25 @@ function upgradeV4ToV5(raw: BackupV4): Backup {
   }
 }
 
+function upgradeV5ToV6(raw: BackupV5): Backup {
+  return {
+    ...raw,
+    version: 6,
+    expenses: [],
+    billing: {
+      ...raw.billing,
+      defaultMileageUnit: DEFAULT_BILLING.defaultMileageUnit,
+      defaultMileageRateMills: DEFAULT_BILLING.defaultMileageRateMills,
+    },
+    invoices: raw.invoices.map((inv) => ({ ...inv, expenseIds: [] })),
+  }
+}
+
 export function parseBackup(value: unknown): Backup {
   const raw = parse(backupInputSchema, value, 'backup')
-  if (raw.version === 3) return upgradeV4ToV5(upgradeV3ToV4(raw))
-  if (raw.version === 4) return upgradeV4ToV5(raw)
+  if (raw.version === 3) return upgradeV5ToV6(upgradeV4ToV5(upgradeV3ToV4(raw)))
+  if (raw.version === 4) return upgradeV5ToV6(upgradeV4ToV5(raw))
+  if (raw.version === 5) return upgradeV5ToV6(raw)
   return raw
 }
 export function parse<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
@@ -682,6 +833,50 @@ export const MIGRATIONS: string[][] = [
       executed_at TEXT NOT NULL,
       PRIMARY KEY (schedule_id, run_date))`,
     `CREATE INDEX wb_recurring_runs_invoice ON wb_recurring_runs (invoice_id)`,
+  ],
+  [
+    `CREATE TABLE wb_expenses (
+      id TEXT PRIMARY KEY,
+      revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+      date TEXT NOT NULL,
+      vendor TEXT NOT NULL CHECK (length(trim(vendor)) > 0),
+      category TEXT NOT NULL CHECK (length(trim(category)) > 0),
+      description TEXT NOT NULL DEFAULT '',
+      amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+      tax_cents INTEGER NOT NULL DEFAULT 0 CHECK (tax_cents >= 0 AND tax_cents <= amount_cents),
+      currency TEXT NOT NULL CHECK (length(currency) = 3),
+      client_id TEXT REFERENCES wb_clients(id),
+      project_id TEXT REFERENCES wb_projects(id),
+      billable INTEGER NOT NULL DEFAULT 0 CHECK (billable IN (0, 1)),
+      mileage_distance_hundredths INTEGER,
+      mileage_unit TEXT,
+      mileage_rate_mills INTEGER,
+      receipt_ref TEXT NOT NULL DEFAULT '',
+      CHECK (billable = 0 OR client_id IS NOT NULL),
+      CHECK (project_id IS NULL OR client_id IS NOT NULL),
+      CHECK (
+        (mileage_distance_hundredths IS NULL AND mileage_unit IS NULL AND mileage_rate_mills IS NULL)
+        OR (
+          mileage_distance_hundredths IS NOT NULL AND mileage_distance_hundredths > 0
+          AND mileage_unit IS NOT NULL AND mileage_unit IN ('mi', 'km')
+          AND mileage_rate_mills IS NOT NULL AND mileage_rate_mills > 0
+          AND tax_cents = 0
+        )
+      )
+    )`,
+    `CREATE INDEX wb_expenses_date ON wb_expenses (date)`,
+    `CREATE INDEX wb_expenses_client_date ON wb_expenses (client_id, date)`,
+    `CREATE INDEX wb_expenses_category_date ON wb_expenses (category, date)`,
+    `CREATE TABLE wb_expense_claims (
+      expense_id TEXT PRIMARY KEY REFERENCES wb_expenses(id),
+      invoice_id TEXT NOT NULL REFERENCES wb_invoices(id) ON DELETE CASCADE
+    )`,
+    `CREATE INDEX wb_expense_claims_invoice ON wb_expense_claims (invoice_id)`,
+    `CREATE TABLE wb_mcp_consents (
+      client_id TEXT PRIMARY KEY,
+      consent_version INTEGER NOT NULL CHECK (consent_version >= 1),
+      consented_at TEXT NOT NULL
+    )`,
   ],
 ]
 /** Deterministic JSON with sorted keys, used as the request fingerprint. */

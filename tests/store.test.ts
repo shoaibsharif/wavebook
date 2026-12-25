@@ -83,7 +83,7 @@ test('upgrades populated v1 with foreign keys enabled, retaining claims, snapsho
   `)
   const store = new Store(storage)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
-  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 4)
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 5)
   const state = store.read()
   assert.equal(state.revision, 17)
   assert.equal(state.services.length, 0)
@@ -257,7 +257,7 @@ test('upgrades v2 paid invoices (including $0 paid, draft stray fields, and NULL
   )
   const store = new Store(storage)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
-  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 4)
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 5)
   const state = store.read()
   const [paidInv, openInv, zeroPaidInv, draftInv] = state.invoices
   assert.equal(paidInv.paidAt, '2026-01-20')
@@ -394,7 +394,7 @@ test('upgrades populated v3 schema cleanly to v4 preserving payments, budgets, l
 
   const store = new Store(storage)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
-  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 4)
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 5)
 
   const state = store.read()
   assert.equal(state.revision, 22)
@@ -864,7 +864,7 @@ test('backup v5 restores all records and settings once, rejects bad references, 
 
   const backup = store.backup()
   assert.equal(backup.format, 'wavebook.backup')
-  assert.equal(backup.version, 5)
+  assert.equal(backup.version, 6)
   assert.equal(backup.estimates.length, 2)
   assert.equal(backup.recurringSchedules.length, 1)
   assert.equal(backup.recurringRuns.length, 1)
@@ -1139,9 +1139,13 @@ test('payment dates default locally, replay idempotently, handle edge cases, $0 
     services: store.read().services,
     entries: [],
     timer: null,
-    billing: (({ estimatePrefix: _ep, defaultEstimateValidDays: _ev, ...legacy }) => legacy)(
-      store.read().billing,
-    ),
+    billing: (({
+      estimatePrefix: _ep,
+      defaultEstimateValidDays: _ev,
+      defaultMileageUnit: _mu,
+      defaultMileageRateMills: _mr,
+      ...legacy
+    }) => legacy)(store.read().billing),
     invoices: [
       {
         id: 'v3-paid',
@@ -1731,22 +1735,22 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
   assert.equal(revokedRes.status, 404)
   assert.equal(revokedRes.error, missingRes.error)
 
-  // Backup v5 round-trip + v4 -> v5 upgrade + estimateSeq clamping on restore (S8).
-  const v5 = store.backup()
-  assert.equal(v5.version, 5)
-  assert.equal(v5.estimateSeq, 6)
-  const restoredV5 = new Store(memoryStorage())
-  restoredV5.restore({ ...v5, estimateSeq: 1 })
+  // Backup round-trip + v4 -> v6 upgrade + estimateSeq clamping on restore (S8).
+  const snap = store.backup()
+  assert.equal(snap.version, 6)
+  assert.equal(snap.estimateSeq, 6)
+  const restoredSnap = new Store(memoryStorage())
+  restoredSnap.restore({ ...snap, estimateSeq: 1 })
   // Clamped to >= max used prefixed sequence (6) on restore.
-  assert.equal(restoredV5.backup().estimateSeq, 6)
-  const { id: nextEst } = await restoredV5.run({
+  assert.equal(restoredSnap.backup().estimateSeq, 6)
+  const { id: nextEst } = await restoredSnap.run({
     op: 'draftEstimate',
     clientId,
     design: { dueDate: futureDate, lineItems: [line] },
     requestId: rid(),
   })
-  await restoredV5.run({ op: 'sendEstimate', id: nextEst, requestId: rid() })
-  assert.equal(restoredV5.read().estimates.at(-1)?.number, 'EST-0007')
+  await restoredSnap.run({ op: 'sendEstimate', id: nextEst, requestId: rid() })
+  assert.equal(restoredSnap.read().estimates.at(-1)?.number, 'EST-0007')
 
   // Literal frozen v4 backup JSON fixture upgrades cleanly to v5 (P4-S16).
   const frozenV4 = {
@@ -1870,8 +1874,534 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
   assert.equal(restoredV4.read().billing.invoicePrefix, 'NW-')
   assert.equal(restoredV4.read().billing.estimatePrefix, 'EST-')
   assert.equal(restoredV4.read().billing.defaultEstimateValidDays, 30)
+  assert.equal(restoredV4.read().billing.defaultMileageUnit, 'mi')
+  assert.equal(restoredV4.read().billing.defaultMileageRateMills, null)
   assert.equal(restoredV4.read().projects[0].budgetValue, 300)
   assert.equal(restoredV4.read().invoices[0].paidTotalCents, 5000)
+  assert.deepEqual(restoredV4.read().expenses, [])
   assert.deepEqual(restoredV4.read().estimates, [])
   assert.deepEqual(restoredV4.read().recurringSchedules, [])
+})
+
+test('upgrades populated literal v4 schema cleanly to v5 and enforces SQLite expense CHECK constraints', async () => {
+  const storage = memoryStorage()
+  const { db } = storage
+  // Literal v4 DDL snapshot from finalized Milestone 2 HEAD f0cc0e3.
+  db.exec(`
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE wb_schema (version INTEGER NOT NULL);
+    INSERT INTO wb_schema VALUES (4);
+    CREATE TABLE wb_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+    CREATE TABLE wb_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE wb_clients (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, rate_cents INTEGER NOT NULL, currency TEXT NOT NULL,
+      email TEXT NOT NULL DEFAULT '', billing_address TEXT NOT NULL DEFAULT '', payment_terms_days INTEGER,
+      archived INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE wb_projects (
+      id TEXT PRIMARY KEY, client_id TEXT NOT NULL REFERENCES wb_clients(id) ON DELETE CASCADE, name TEXT NOT NULL,
+      billing_method TEXT NOT NULL DEFAULT 'client_rate' CHECK (billing_method IN ('client_rate','project_rate','service_rate','flat_rate')),
+      rate_cents INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+      budget_type TEXT NOT NULL DEFAULT 'none', budget_value INTEGER NOT NULL DEFAULT 0 CHECK (budget_value >= 0),
+      UNIQUE (client_id, name));
+    CREATE TABLE wb_services (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, rate_cents INTEGER NOT NULL DEFAULT 0,
+      billable INTEGER NOT NULL DEFAULT 1, archived INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE wb_time_entries (
+      id TEXT PRIMARY KEY, client_id TEXT REFERENCES wb_clients(id), project_id TEXT REFERENCES wb_projects(id),
+      service_id TEXT REFERENCES wb_services(id), date TEXT NOT NULL, minutes INTEGER CHECK (minutes >= 0),
+      note TEXT NOT NULL DEFAULT '', billable INTEGER NOT NULL DEFAULT 1, revision INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE wb_invoices (
+      id TEXT PRIMARY KEY, client_id TEXT REFERENCES wb_clients(id), client_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL CHECK (status IN ('draft','issued')), number TEXT UNIQUE, issued_at TEXT, sent_at TEXT,
+      currency TEXT NOT NULL, show_hours INTEGER NOT NULL DEFAULT 1, business TEXT NOT NULL DEFAULT '',
+      details TEXT NOT NULL DEFAULT '', design TEXT NOT NULL, amount_cents INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE wb_claims (
+      entry_id TEXT PRIMARY KEY REFERENCES wb_time_entries(id),
+      invoice_id TEXT NOT NULL REFERENCES wb_invoices(id) ON DELETE CASCADE);
+    CREATE TABLE wb_invoice_links (
+      id TEXT PRIMARY KEY, invoice_id TEXT NOT NULL REFERENCES wb_invoices(id) ON DELETE CASCADE,
+      digest TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT);
+    CREATE UNIQUE INDEX wb_invoice_active_link ON wb_invoice_links (invoice_id) WHERE revoked_at IS NULL;
+    CREATE TABLE wb_invoice_payments (
+      id TEXT PRIMARY KEY, invoice_id TEXT NOT NULL REFERENCES wb_invoices(id) ON DELETE CASCADE,
+      amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0), paid_at TEXT NOT NULL,
+      method TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '');
+    CREATE TABLE wb_estimates (
+      id TEXT PRIMARY KEY, client_id TEXT REFERENCES wb_clients(id), client_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL CHECK (status IN ('draft','sent','accepted','changes_requested','declined')),
+      number TEXT UNIQUE, sent_at TEXT, responded_at TEXT, responder_name TEXT NOT NULL DEFAULT '',
+      response_source TEXT CHECK (response_source IS NULL OR response_source IN ('client','owner')),
+      response_note TEXT NOT NULL DEFAULT '', converted_invoice_id TEXT UNIQUE REFERENCES wb_invoices(id) ON DELETE SET NULL,
+      currency TEXT NOT NULL, show_hours INTEGER NOT NULL DEFAULT 1, business TEXT NOT NULL DEFAULT '',
+      details TEXT NOT NULL DEFAULT '', design TEXT NOT NULL, amount_cents INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE wb_estimate_links (
+      id TEXT PRIMARY KEY, estimate_id TEXT NOT NULL REFERENCES wb_estimates(id) ON DELETE CASCADE,
+      digest TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT);
+    CREATE TABLE wb_recurring_schedules (
+      id TEXT PRIMARY KEY, client_id TEXT REFERENCES wb_clients(id), client_name TEXT NOT NULL DEFAULT '',
+      cadence TEXT NOT NULL CHECK (cadence IN ('weekly','biweekly','monthly','quarterly','yearly')),
+      anchor_day INTEGER CHECK (anchor_day IS NULL OR anchor_day BETWEEN 1 AND 31),
+      next_run_date TEXT NOT NULL, end_type TEXT NOT NULL CHECK (end_type IN ('never','after_count','on_date')),
+      end_max_runs INTEGER CHECK (end_max_runs IS NULL OR end_max_runs >= 1), end_date TEXT,
+      mode TEXT NOT NULL CHECK (mode IN ('auto_draft','auto_issue')),
+      payment_terms_mode TEXT NOT NULL DEFAULT 'default' CHECK (payment_terms_mode IN ('default','days','none')),
+      payment_terms_days INTEGER CHECK (payment_terms_days IS NULL OR payment_terms_days BETWEEN 0 AND 3650),
+      active INTEGER NOT NULL DEFAULT 0 CHECK (active IN (0, 1)), attempt_count INTEGER NOT NULL DEFAULT 0,
+      retry_at_ms INTEGER, last_error TEXT NOT NULL DEFAULT '', currency TEXT NOT NULL,
+      show_hours INTEGER NOT NULL DEFAULT 1, business_name_override TEXT, business_override TEXT,
+      details_override TEXT, bill_to_override TEXT, template TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE wb_recurring_runs (
+      schedule_id TEXT NOT NULL REFERENCES wb_recurring_schedules(id) ON DELETE CASCADE,
+      run_date TEXT NOT NULL, invoice_id TEXT REFERENCES wb_invoices(id) ON DELETE SET NULL,
+      executed_at TEXT NOT NULL, PRIMARY KEY (schedule_id, run_date));
+    CREATE TABLE wb_receipts (request_id TEXT PRIMARY KEY, op TEXT NOT NULL, fingerprint TEXT NOT NULL, result_id TEXT NOT NULL);
+  `)
+
+  const v4Design = JSON.stringify({
+    template: 'plain',
+    font: 'sans',
+    accent: '#1e293b',
+    headerStyle: 'plain',
+    logoDataUrl: '',
+    title: 'Invoice',
+    subtitle: '',
+    businessName: 'Northwind',
+    fromLabel: 'From',
+    billToLabel: 'Bill to',
+    billTo: 'Cedar Co',
+    customNumber: '',
+    poNumber: '',
+    issueDate: '2026-11-01',
+    dueDate: '2026-11-15',
+    showUnit: true,
+    columnLabels: { description: 'Description', quantity: 'Quantity', rate: 'Rate', amount: 'Amount' },
+    lineItems: [line],
+    discount: { type: 'none', value: 0, label: 'Discount' },
+    tax: { rate: 0, label: 'Tax', taxNumber: '' },
+    detailsLabel: 'Payment details',
+    notesLabel: 'Notes',
+    notes: '',
+    totalLabel: 'Total',
+    footer: '',
+  })
+  const v4Template = JSON.stringify(
+    (({ issueDate: _i, dueDate: _d, customNumber: _c, ...t }) => t)(JSON.parse(v4Design)),
+  )
+
+  db.exec(`
+    INSERT INTO wb_meta VALUES ('revision', 31), ('invoiceSeq', 5), ('estimateSeq', 2);
+    INSERT INTO wb_clients VALUES ('c-v4', 'Cedar Co', 12000, 'USD', 'ap@cedar.example', '5 Oak', 14, 0);
+    INSERT INTO wb_projects VALUES ('p-v4', 'c-v4', 'Retainer', 'client_rate', 0, 0, 'hours', 600);
+    INSERT INTO wb_services VALUES ('s-v4', 'Advisory', 12000, 1, 0);
+    INSERT INTO wb_time_entries VALUES ('e-v4', 'c-v4', 'p-v4', 's-v4', '2026-11-01', 90, 'Kickoff', 1, 1);
+  `)
+  db.prepare(
+    `INSERT INTO wb_invoices VALUES ('inv-v4','c-v4','Cedar Co','issued','INV-0005','2026-11-01T00:00:00Z','2026-11-01T01:00:00Z','USD',1,'Northwind','ACH',?,15000,2)`,
+  ).run(v4Design)
+  db.exec(`
+    INSERT INTO wb_claims VALUES ('e-v4', 'inv-v4');
+    INSERT INTO wb_invoice_payments VALUES ('pm-v4', 'inv-v4', 15000, '2026-11-04', 'bank_transfer', 'Paid');
+  `)
+  db.prepare(
+    `INSERT INTO wb_estimates VALUES ('est-v4','c-v4','Cedar Co','sent','EST-0002','2026-11-02T00:00:00Z',NULL,'',NULL,'',NULL,'USD',1,'Northwind','',?,15000,1)`,
+  ).run(v4Design)
+  db.prepare(
+    `INSERT INTO wb_recurring_schedules VALUES ('rec-v4','c-v4','Cedar Co','monthly',1,'2026-12-01','never',NULL,NULL,'auto_draft','default',NULL,0,0,NULL,'','USD',1,NULL,NULL,NULL,NULL,?,1)`,
+  ).run(v4Template)
+  db.exec(`INSERT INTO wb_recurring_runs VALUES ('rec-v4', '2026-11-01', 'inv-v4', '2026-11-01T00:05:00Z')`)
+
+  const store = new Store(storage)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 5)
+
+  const state = store.read()
+  assert.equal(state.revision, 31)
+  assert.equal(state.invoices[0].number, 'INV-0005')
+  assert.deepEqual(state.invoices[0].expenseIds, [])
+  assert.equal(state.estimates[0].number, 'EST-0002')
+  assert.equal(state.recurringSchedules[0].runs.length, 1)
+  assert.deepEqual(state.expenses, [])
+  assert.equal(state.billing.defaultMileageUnit, 'mi')
+  assert.equal(state.billing.defaultMileageRateMills, null)
+  assert.deepEqual(new Store(storage).read(), state)
+
+  // Verify SQLite CHECK constraints directly on wb_expenses (NULL-safe B1/B3/B4/S6/S7).
+  const badSqls = [
+    `INSERT INTO wb_expenses VALUES ('x1',1,'2026-12-01','V','Other','',0,0,'USD',NULL,NULL,0,NULL,NULL,NULL,'')`,
+    `INSERT INTO wb_expenses VALUES ('x2',1,'2026-12-01','V','Other','',100,101,'USD',NULL,NULL,0,NULL,NULL,NULL,'')`,
+    `INSERT INTO wb_expenses VALUES ('x3',1,'2026-12-01','V','Other','',100,0,'USD',NULL,NULL,1,NULL,NULL,NULL,'')`,
+    `INSERT INTO wb_expenses VALUES ('x4',1,'2026-12-01','V','Other','',100,0,'USD',NULL,'p-v4',0,NULL,NULL,NULL,'')`,
+    `INSERT INTO wb_expenses VALUES ('x5',1,'2026-12-01','V','Mileage','',100,0,'USD',NULL,NULL,0,1000,'mi',NULL,'')`,
+    `INSERT INTO wb_expenses VALUES ('x6',1,'2026-12-01','V','Mileage','',725,5,'USD',NULL,NULL,0,1000,'mi',725,'')`,
+  ]
+  for (const stmt of badSqls) {
+    assert.throws(() => db.exec(stmt), /CHECK constraint failed/)
+  }
+})
+
+test('expenses support mileage rateMills, category normalization, partial locks, 101-claim batching, subset release, currency lock and public redaction', async () => {
+  const { store, run, clientId, projectId, log } = await setup()
+  const otherClientId = (await run({ op: 'addClient', name: 'Euro Co', currency: 'EUR' })).id
+  const otherProjectId = (await run({ op: 'addProject', clientId: otherClientId, name: 'App' })).id
+
+  const { id: exp1 } = await run({
+    op: 'logExpense',
+    expense: {
+      kind: 'amount',
+      date: '2026-12-05',
+      vendor: '  Figma  ',
+      category: '  software   &  subscriptions ',
+      description: 'Client seat',
+      amountCents: 4500,
+      taxCents: 350,
+      clientId,
+      projectId,
+      billable: true,
+      receiptRef: 'https://receipts.example.org/figma-1',
+    },
+  })
+  const { id: expMileage } = await run({
+    op: 'logExpense',
+    expense: {
+      kind: 'mileage',
+      date: '2026-12-06',
+      vendor: 'Onsite kickoff drive',
+      category: 'mileage',
+      description: 'Round trip',
+      mileage: { distanceHundredths: 12000, unit: 'mi', rateMills: 725 },
+      clientId,
+      projectId,
+      billable: true,
+    },
+  })
+  const { id: expOverhead } = await run({
+    op: 'logExpense',
+    expense: {
+      kind: 'amount',
+      date: '2026-12-07',
+      vendor: 'IRS',
+      category: 'taxes & remittances',
+      amountCents: 25000,
+      taxCents: 0,
+    },
+  })
+
+  const loaded = store.read().expenses
+  assert.equal(loaded.length, 3)
+  assert.equal(loaded[0].vendor, 'Figma')
+  assert.equal(loaded[0].category, 'Software & Subscriptions')
+  assert.equal(loaded[0].currency, 'USD')
+  assert.equal(loaded[1].category, 'Mileage')
+  assert.equal(loaded[1].amountCents, 8700)
+  assert.equal(loaded[1].taxCents, 0)
+  assert.equal(loaded[2].category, 'Taxes & Remittances')
+  assert.equal(loaded[2].billable, false)
+
+  await rejects(
+    run({
+      op: 'logExpense',
+      expense: {
+        kind: 'mileage',
+        date: '2026-12-06',
+        vendor: 'Tiny trip',
+        category: 'Mileage',
+        mileage: { distanceHundredths: 1, unit: 'mi', rateMills: 1 },
+      },
+    }),
+    /at least one cent/,
+  )
+  await rejects(
+    run({
+      op: 'logExpense',
+      expense: {
+        kind: 'amount',
+        date: '2026-12-06',
+        vendor: 'Bad tax',
+        category: 'Other',
+        amountCents: 500,
+        taxCents: 501,
+      },
+    }),
+    /Tax cannot exceed/,
+  )
+  await rejects(
+    run({
+      op: 'logExpense',
+      expense: {
+        kind: 'amount',
+        date: '2026-12-06',
+        vendor: 'No client billable',
+        category: 'Other',
+        amountCents: 500,
+        billable: true,
+      },
+    }),
+    /Assign a client/,
+  )
+  await rejects(
+    run({
+      op: 'logExpense',
+      expense: {
+        kind: 'amount',
+        date: '2026-12-06',
+        vendor: 'Bad project',
+        category: 'Other',
+        amountCents: 500,
+        clientId,
+        projectId: otherProjectId,
+      },
+    }),
+    /does not belong/,
+  )
+  await rejects(
+    run({ op: 'editProject', id: projectId, clientId: otherClientId }),
+    /tracked time or expenses/,
+  )
+
+  const { id: expEur } = await run({
+    op: 'logExpense',
+    expense: {
+      kind: 'amount',
+      date: '2026-12-06',
+      vendor: 'EuroRail',
+      category: 'Travel',
+      amountCents: 6000,
+      currency: 'EUR',
+      clientId,
+      billable: true,
+    },
+  })
+  await rejects(run({ op: 'draftInvoice', clientId, expenseIds: [expEur] }), /currency must match/)
+  await rejects(
+    run({ op: 'draftInvoice', clientId, expenseIds: [exp1], expenseRevisions: { [exp1]: 99 } }),
+    /Revision changed/,
+  )
+
+  const timeId = await log(60)
+  await run({ op: 'updateBilling', billing: { defaultTaxRate: 10, defaultTaxLabel: 'Sales Tax' } })
+  const { id: mixedId } = await run({
+    op: 'draftInvoice',
+    clientId,
+    entryIds: [timeId],
+    expenseIds: [exp1, expMileage],
+    expenseRevisions: { [exp1]: 1, [expMileage]: 1 },
+  })
+  const mixed = store.read().invoices.find((i) => i.id === mixedId)!
+  assert.deepEqual(mixed.entryIds, [timeId])
+  assert.deepEqual(mixed.expenseIds, [exp1, expMileage])
+  assert.equal(mixed.design.lineItems.length, 3)
+  assert.equal(mixed.design.lineItems[1].taxable, false)
+  assert.equal(mixed.design.lineItems[1].kind, 'expense')
+  assert.equal(mixed.design.lineItems[2].taxable, false)
+  assert.match(mixed.design.lineItems[2].description, /120 mi @ \$0\.725\/mi/)
+  assert.equal(mixed.amountCents, 26400)
+
+  // Partial lock on claimed expenses (S2).
+  await run({
+    op: 'updateExpense',
+    id: exp1,
+    expectedRevision: 1,
+    expense: { category: 'Hardware & Equipment', description: 'Updated memo', receiptRef: 'REC-99' },
+  })
+  assert.equal(store.read().expenses.find((e) => e.id === exp1)?.revision, 2)
+  assert.equal(store.read().expenses.find((e) => e.id === exp1)?.category, 'Hardware & Equipment')
+  await rejects(
+    run({
+      op: 'updateExpense',
+      id: exp1,
+      expectedRevision: 2,
+      expense: { pricing: { kind: 'amount', amountCents: 9999 } },
+    }),
+    /Cannot change billing fields/,
+  )
+  await rejects(
+    run({ op: 'updateExpense', id: exp1, expectedRevision: 2, expense: { currency: 'EUR' } }),
+    /Cannot change billing fields/,
+  )
+  await rejects(run({ op: 'removeExpense', id: exp1, expectedRevision: 2 }), /billed by invoice/)
+
+  // B5: Currency change rejected while claims exist; subset release works; adding new expenses rejected.
+  await rejects(
+    run({ op: 'editDraft', id: mixedId, expectedRevision: 1, currency: 'EUR' }),
+    /Cannot change currency/,
+  )
+  await rejects(
+    run({ op: 'editDraft', id: mixedId, expectedRevision: 1, expenseIds: [exp1, expOverhead] }),
+    /Cannot add unclaimed expenses/,
+  )
+  const remainingLines = mixed.design.lineItems.filter((l) => l.expenseId !== expMileage)
+  await run({
+    op: 'editDraft',
+    id: mixedId,
+    expectedRevision: 1,
+    expenseIds: [exp1],
+    design: { lineItems: remainingLines },
+  })
+  assert.deepEqual(store.read().invoices.find((i) => i.id === mixedId)?.expenseIds, [exp1])
+  assert.equal(store.read().expenses.find((e) => e.id === expMileage)?.invoiceId, null)
+
+  // Duplicate invoice omits kind === 'expense' lines and has empty claims (B5).
+  const { id: dupId } = await run({ op: 'duplicateInvoice', id: mixedId })
+  const dup = store.read().invoices.find((i) => i.id === dupId)!
+  assert.deepEqual(dup.entryIds, [])
+  assert.deepEqual(dup.expenseIds, [])
+  assert.equal(dup.design.lineItems.length, 1)
+  assert.equal(dup.design.lineItems[0].title, 'Identity — Design')
+
+  // PublicInvoice redacts kind and expenseId while keeping taxable (B2/B5).
+  await run({ op: 'issueInvoice', id: mixedId, expectedRevision: 2 })
+  const { token } = await run({ op: 'invoiceLink', id: mixedId })
+  const pub = await store.publicInvoice(token!)
+  assert(pub)
+  assert.equal(pub.design.lineItems[1].taxable, false)
+  assert.doesNotMatch(JSON.stringify(pub), /"(?:kind|expenseId|expenseIds)":/)
+  assert(!JSON.stringify(pub).includes(exp1))
+
+  // PublicEstimate preserves taxable and redacts internal markers.
+  const { id: estId } = await run({
+    op: 'draftEstimate',
+    clientId,
+    design: {
+      dueDate: '2099-12-31',
+      lineItems: [{ ...line, taxable: false, kind: 'expense', expenseId: exp1 }],
+    },
+  })
+  const { token: estToken } = await run({ op: 'estimateLink', id: estId })
+  const pubEst = await store.publicEstimate(estToken!)
+  assert(pubEst)
+  assert.equal(pubEst.design.lineItems[0].taxable, false)
+  assert.doesNotMatch(JSON.stringify(pubEst), /"(?:kind|expenseId)":/)
+
+  // Discarding issued invoice releases both time and expense claims atomically.
+  await run({ op: 'discardInvoice', id: mixedId })
+  assert.equal(store.read().entries.find((e) => e.id === timeId)?.invoiceId, null)
+  assert.equal(store.read().expenses.find((e) => e.id === exp1)?.invoiceId, null)
+
+  // Unclaimed expense delete and 501-line cap (S4).
+  await run({ op: 'removeExpense', id: expOverhead, expectedRevision: 1 })
+  assert(!store.read().expenses.some((e) => e.id === expOverhead))
+  await rejects(
+    run({
+      op: 'draftInvoice',
+      clientId,
+      design: {
+        lineItems: Array.from({ length: 501 }, (_, i) => ({ ...line, id: 'l-' + i })),
+      },
+    }),
+    /at most 500 line items/,
+  )
+
+  // S5: Attaching 101 billable expenses avoids SQLite 100-param limit and round-trips through backup v6.
+  const batchIds: string[] = []
+  for (let i = 0; i < 101; i++) {
+    const { id } = await run({
+      op: 'logExpense',
+      expense: {
+        kind: 'amount',
+        date: '2026-12-08',
+        vendor: `Vendor ${i + 1}`,
+        category: 'Office Supplies',
+        amountCents: 100 + i,
+        clientId,
+        billable: true,
+      },
+    })
+    batchIds.push(id)
+  }
+  const { id: batchInvId } = await run({ op: 'draftInvoice', clientId, expenseIds: batchIds })
+  const batchInv = store.read().invoices.find((i) => i.id === batchInvId)!
+  assert.equal(batchInv.expenseIds.length, 101)
+  assert.equal(batchInv.design.lineItems.length, 101)
+  assert.equal(batchInv.amountCents, 101 * 100 + (100 * 101) / 2)
+
+  // Backup v6 round-trip and rejection mutation tests (B7).
+  const b6 = store.backup()
+  assert.equal(b6.version, 6)
+  assert.equal(b6.expenses.length, 104)
+  const expMutations: ((b: Backup) => void)[] = [
+    (b) => {
+      b.expenses[0].amountCents = 0
+    },
+    (b) => {
+      b.expenses[0].taxCents = b.expenses[0].amountCents + 1
+    },
+    (b) => {
+      b.expenses[0].clientId = null
+      b.expenses[0].billable = true
+    },
+    (b) => {
+      b.expenses[0].projectId = otherProjectId
+    },
+    (b) => {
+      const mi = b.expenses.find((e) => e.mileage !== null)!
+      mi.taxCents = 10
+    },
+    (b) => {
+      const mi = b.expenses.find((e) => e.mileage !== null)!
+      mi.amountCents += 1
+    },
+    (b) => {
+      const bi = b.invoices.find((i) => i.id === batchInvId)!
+      bi.expenseIds.push(bi.expenseIds[0])
+    },
+    (b) => {
+      const bi = b.invoices.find((i) => i.id === batchInvId)!
+      bi.expenseIds[0] = 'missing-exp'
+    },
+    (b) => {
+      const claimed = b.expenses.find((e) => e.id === batchIds[0])!
+      claimed.invoiceId = null
+    },
+    (b) => {
+      const claimed = b.expenses.find((e) => e.id === batchIds[0])!
+      claimed.currency = 'EUR'
+    },
+  ]
+  const target = new Store(memoryStorage())
+  for (const mutate of expMutations) {
+    const bad = structuredClone(b6)
+    mutate(bad)
+    assert.throws(() => target.restore(bad), InputError)
+    assert.equal(target.revision, 0)
+    assert.deepEqual(target.read().expenses, [])
+    assert.deepEqual(target.read().clients, [])
+  }
+  target.restore(b6)
+  assert.deepEqual(target.backup(), b6)
+
+  // Literal frozen v5 backup upgrades cleanly to v6 (B7).
+  const frozenV5 = {
+    format: 'wavebook.backup' as const,
+    version: 5 as const,
+    revision: 4,
+    invoiceSeq: 1,
+    estimateSeq: 1,
+    clients: b6.clients.slice(0, 1),
+    projects: [],
+    services: [],
+    entries: [],
+    timer: null,
+    billing: (({ defaultMileageUnit: _u, defaultMileageRateMills: _r, ...v5b }) => v5b)(b6.billing),
+    invoices: [],
+    estimates: [],
+    recurringSchedules: [],
+    recurringRuns: [],
+  }
+  const restoredV5 = new Store(memoryStorage())
+  restoredV5.restore(frozenV5)
+  assert.equal(restoredV5.backup().version, 6)
+  assert.deepEqual(restoredV5.read().expenses, [])
+  assert.equal(restoredV5.read().billing.defaultMileageUnit, 'mi')
+  assert.equal(restoredV5.read().billing.defaultMileageRateMills, null)
+
+  // Recurring schedules reject expense-marked lines; failed expense claim insert rolls back atomically.
+  await rejects(
+    run({
+      op: 'createRecurring',
+      clientId,
+      nextRunDate: '2099-05-01',
+      template: { lineItems: [{ ...line, kind: 'expense' as never }] },
+    }),
+    /Invalid command/,
+  )
 })

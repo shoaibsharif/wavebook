@@ -4,11 +4,13 @@ import {
   DEFAULT_BILLING,
   buildDuplicateDesign,
   buildInitialDesign,
+  computeInvoiceBreakdown,
   computeInvoiceTotals,
   computeLineCents,
   invoiceDisplayStatus,
   invoiceDueNote,
   invoicePaymentSummary,
+  isLineTaxable,
   isValidLogoDataUrl,
   money,
   monthLabel,
@@ -37,6 +39,7 @@ const invoice: Invoice = {
   balanceDueCents: 15000,
   payments: [],
   entryIds: [],
+  expenseIds: [],
 }
 test('initial design copies billing defaults and client terms including due on receipt', () => {
   assert.equal(design.dueDate, '2024-02-29')
@@ -215,4 +218,107 @@ test('duplicate design assigns fresh line IDs, clears custom number, and recalcu
     buildDuplicateDesign(source, { client: null, billing, today: '2026-06-01' }).dueDate,
     '2026-06-15',
   )
+})
+
+test('non-taxable lines exclude tax and allocate percent and fixed discounts proportionally', () => {
+  const tax = { label: 'Sales Tax', rate: 10, taxNumber: 'T-1' }
+  const consulting = { ...line, id: 't1', quantity: 1, rateCents: 100000 } // $1,000.00 taxable (default)
+  const airfare = {
+    ...line,
+    id: 'e1',
+    title: 'Travel: Airline',
+    quantity: 1,
+    rateCents: 20000,
+    taxable: false,
+    kind: 'expense' as const,
+    expenseId: 'exp-1',
+  } // $200.00 non-taxable
+
+  assert.equal(isLineTaxable(consulting), true)
+  assert.equal(isLineTaxable(airfare), false)
+
+  // No discount: tax applies only to $1,000.00 ($100.00), not to $200.00 reimbursement.
+  assert.deepEqual(
+    computeInvoiceBreakdown([consulting, airfare], { type: 'none', value: 0, label: '' }, tax),
+    {
+      subtotalCents: 120000,
+      taxableSubtotalCents: 100000,
+      nonTaxableSubtotalCents: 20000,
+      discountCents: 0,
+      taxableBaseCents: 100000,
+      taxCents: 10000,
+      totalCents: 130000,
+    },
+  )
+
+  // Expenses-only invoice: zero tax even when invoice tax rate is non-zero.
+  assert.deepEqual(computeInvoiceTotals([airfare], { type: 'none', value: 0, label: '' }, tax), {
+    subtotalCents: 20000,
+    discountCents: 0,
+    taxCents: 0,
+    totalCents: 20000,
+  })
+
+  // Percent discount (10% of $1,200 = $120): proportionally $100 off taxable ($900 base -> $90 tax), $20 off non-taxable.
+  assert.deepEqual(
+    computeInvoiceBreakdown([consulting, airfare], { type: 'percent', value: 10, label: 'VIP' }, tax),
+    {
+      subtotalCents: 120000,
+      taxableSubtotalCents: 100000,
+      nonTaxableSubtotalCents: 20000,
+      discountCents: 12000,
+      taxableBaseCents: 90000,
+      taxCents: 9000,
+      totalCents: 117000,
+    },
+  )
+
+  // Fixed discount ($120 off $1,200): identical proportional allocation ($100 off taxable -> $900 base -> $90 tax).
+  assert.deepEqual(
+    computeInvoiceBreakdown([consulting, airfare], { type: 'fixed', value: 12000, label: 'Credit' }, tax),
+    {
+      subtotalCents: 120000,
+      taxableSubtotalCents: 100000,
+      nonTaxableSubtotalCents: 20000,
+      discountCents: 12000,
+      taxableBaseCents: 90000,
+      taxCents: 9000,
+      totalCents: 117000,
+    },
+  )
+
+  // Fixed discount exceeding subtotal clamps cleanly to zero tax and zero total.
+  assert.deepEqual(
+    computeInvoiceBreakdown([consulting, airfare], { type: 'fixed', value: 999999, label: 'Comp' }, tax),
+    {
+      subtotalCents: 120000,
+      taxableSubtotalCents: 100000,
+      nonTaxableSubtotalCents: 20000,
+      discountCents: 120000,
+      taxableBaseCents: 0,
+      taxCents: 0,
+      totalCents: 0,
+    },
+  )
+
+  // Duplicating an invoice omits kind === 'expense' lines while preserving manual non-taxable flags.
+  const manualExempt = { ...line, id: 'm1', title: 'Exempt service', taxable: false }
+  const dupMixed = buildDuplicateDesign(
+    { ...design, lineItems: [consulting, airfare, manualExempt] },
+    { client, billing, today: '2026-06-01' },
+  )
+  assert.equal(dupMixed.lineItems.length, 2)
+  assert.equal(dupMixed.lineItems[0].title, 'Strategy')
+  assert.equal(dupMixed.lineItems[1].title, 'Exempt service')
+  assert.equal(dupMixed.lineItems[1].taxable, false)
+  assert(!('kind' in dupMixed.lineItems[0]) && !('expenseId' in dupMixed.lineItems[0]))
+
+  // Duplicating an expenses-only invoice produces one blank editable line rather than 0 lines.
+  const dupOnlyExpense = buildDuplicateDesign(
+    { ...design, lineItems: [airfare] },
+    { client, billing, today: '2026-06-01' },
+  )
+  assert.equal(dupOnlyExpense.lineItems.length, 1)
+  assert.equal(dupOnlyExpense.lineItems[0].title, '')
+  assert.equal(dupOnlyExpense.lineItems[0].rateCents, 0)
 })

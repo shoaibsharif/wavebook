@@ -3,6 +3,7 @@ import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
 import { Textarea } from '@ui-sdk/react/textarea'
 import { Check, Pipette, Plus, Upload } from 'lucide-react'
+import { formatMileageRateDecimal, parseMileageRateMills } from '../lib/expense'
 import { ACCENT_SWATCHES, isValidLogoDataUrl, money, type BillingProfile } from '../lib/invoice'
 import type { Service } from '../lib/types'
 import { ArchiveButton, Checkbox, RateField, useArchiveFilter, useTask } from './shared'
@@ -92,6 +93,7 @@ function billingFields({
   defaultTaxRate,
   defaultPaymentTermsDays,
   defaultEstimateValidDays,
+  defaultMileageRateMills,
   ...rest
 }: BillingProfile) {
   return {
@@ -100,6 +102,7 @@ function billingFields({
     taxRate: String(defaultTaxRate),
     terms: String(defaultPaymentTermsDays),
     estimateValidDays: String(defaultEstimateValidDays),
+    mileageRate: defaultMileageRateMills === null ? '' : formatMileageRateDecimal(defaultMileageRateMills),
   }
 }
 
@@ -116,7 +119,10 @@ export function BillingSettings() {
     setDraft((current) => ({ ...(current ?? values), ...fields }))
   }
   function field(
-    key: Exclude<keyof typeof values, 'weekStart' | 'headerStyle' | 'defaultFont' | 'defaultTemplate'>,
+    key: Exclude<
+      keyof typeof values,
+      'weekStart' | 'headerStyle' | 'defaultFont' | 'defaultTemplate' | 'defaultMileageUnit'
+    >,
   ) {
     return {
       className: 'field',
@@ -137,7 +143,14 @@ export function BillingSettings() {
     }
   }
   async function save() {
-    const { hourlyRate, terms, estimateValidDays, taxRate, ...rest } = values
+    const { hourlyRate, terms, estimateValidDays, taxRate, mileageRate, ...rest } = values
+    let defaultMileageRateMills: number | null = null
+    if (mileageRate.trim()) {
+      defaultMileageRateMills = parseMileageRateMills(mileageRate)
+      if (defaultMileageRateMills === null) {
+        throw Error('Enter a positive mileage rate with up to 3 decimal places, or leave it blank.')
+      }
+    }
     const billing: BillingProfile = {
       ...rest,
       businessName: values.businessName.trim(),
@@ -146,6 +159,7 @@ export function BillingSettings() {
       defaultPaymentTermsDays: Number(terms),
       defaultEstimateValidDays: Number(estimateValidDays),
       defaultTaxRate: Number(taxRate),
+      defaultMileageRateMills,
     }
     await run({ op: 'updateBilling', billing })
     setDraft(undefined)
@@ -280,6 +294,25 @@ export function BillingSettings() {
                 onChange={(defaultAccent) => change({ defaultAccent })}
               />
             </div>
+          </div>
+          <div className="billing-section">
+            <h3>Expenses &amp; mileage</h3>
+            <div className="billing-grid">
+              <SelectField
+                label="Default mileage unit"
+                options={{ mi: 'Miles (mi)', km: 'Kilometers (km)' }}
+                value={values.defaultMileageUnit}
+                onChange={(defaultMileageUnit) => change({ defaultMileageUnit })}
+              />
+              <label>
+                Default mileage rate ({values.defaultCurrency || 'USD'}/{values.defaultMileageUnit})
+                <Input {...field('mileageRate')} inputMode="decimal" placeholder="Unset (e.g. 0.725)" />
+              </label>
+            </div>
+            <p className="small mt-2">
+              Optional. Enter up to three decimal places (for example 0.725 for 72.5¢/
+              {values.defaultMileageUnit}), or leave blank to enter a rate per trip.
+            </p>
           </div>
           <div className="billing-section">
             <h3>Default tax</h3>

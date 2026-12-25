@@ -1,5 +1,11 @@
 import { addDaysIso, daysBetweenIso, localToday } from '../lib/date-ranges'
 import {
+  buildExpenseInvoiceLines,
+  computeMileageCents,
+  MAX_EXPENSE_AMOUNT_CENTS,
+  normalizeCategory,
+} from '../lib/expense'
+import {
   buildDuplicateDesign,
   buildInitialDesign,
   buildInitialEstimateDesign,
@@ -31,10 +37,14 @@ import type {
   EstimateChange,
   EstimateResponseSource,
   EstimateStatus,
+  Expense,
+  ExpensePricingInput,
   Invoice,
   InvoiceChange,
   InvoiceDesign,
   InvoicePayment,
+  MileageDetail,
+  MileageUnit,
   Outcome,
   Project,
   PublicEstimate,
@@ -133,6 +143,88 @@ function unclaimed(entry: TimeEntry) {
   if (entry.invoiceId) throw new InputError(`Entry is billed by invoice ${entry.invoiceId}`)
 }
 
+function sameMileage(a: MileageDetail | null, b: MileageDetail | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.distanceHundredths === b.distanceHundredths && a.unit === b.unit && a.rateMills === b.rateMills
+}
+
+function resolveExpensePricing(pricing: ExpensePricingInput): {
+  amountCents: number
+  taxCents: number
+  mileage: MileageDetail | null
+} {
+  if (pricing.kind === 'amount') {
+    const amountCents = pricing.amountCents
+    const taxCents = pricing.taxCents ?? 0
+    if (!Number.isSafeInteger(amountCents) || amountCents < 1 || amountCents > MAX_EXPENSE_AMOUNT_CENTS)
+      throw new InputError('Expense amount must be greater than zero')
+    if (!Number.isSafeInteger(taxCents) || taxCents < 0 || taxCents > amountCents)
+      throw new InputError('Tax cannot exceed the expense amount')
+    return { amountCents, taxCents, mileage: null }
+  }
+  const amountCents = computeMileageCents(pricing.mileage.distanceHundredths, pricing.mileage.rateMills)
+  if (!Number.isSafeInteger(amountCents) || amountCents < 1)
+    throw new InputError('Mileage distance and rate must compute to at least one cent')
+  if (amountCents > MAX_EXPENSE_AMOUNT_CENTS) throw new InputError('Expense amount is too large')
+  return { amountCents, taxCents: 0, mileage: pricing.mileage }
+}
+
+type ExpenseValidationContext = {
+  hasClient: (clientId: string) => boolean
+  projectClientId: (projectId: string) => string | undefined
+}
+
+function validateExpenseInvariants(
+  expense: Omit<Expense, 'id' | 'revision' | 'invoiceId'>,
+  ctx: ExpenseValidationContext,
+) {
+  if (!expense.vendor.trim()) throw new InputError('Vendor is required')
+  if (!expense.category.trim()) throw new InputError('Category is required')
+  if (
+    !Number.isSafeInteger(expense.amountCents) ||
+    expense.amountCents < 1 ||
+    expense.amountCents > MAX_EXPENSE_AMOUNT_CENTS
+  )
+    throw new InputError('Expense amount must be greater than zero')
+  if (
+    !Number.isSafeInteger(expense.taxCents) ||
+    expense.taxCents < 0 ||
+    expense.taxCents > expense.amountCents
+  )
+    throw new InputError('Tax cannot exceed the expense amount')
+  if (expense.clientId !== null && !ctx.hasClient(expense.clientId)) throw new InputError('Client not found')
+  if (expense.projectId !== null) {
+    const ownerClient = ctx.projectClientId(expense.projectId)
+    if (!ownerClient) throw new InputError('Project not found')
+    if (ownerClient !== expense.clientId) throw new InputError('Project does not belong to this client')
+  }
+  if (expense.billable && expense.clientId === null)
+    throw new InputError('Assign a client to mark an expense billable')
+  if (expense.mileage !== null) {
+    if (expense.taxCents !== 0) throw new InputError('Mileage expenses cannot include tax')
+    const computed = computeMileageCents(expense.mileage.distanceHundredths, expense.mileage.rateMills)
+    if (computed !== expense.amountCents)
+      throw new InputError('Expense amount does not match mileage calculation')
+  }
+}
+
+function validateExpenseClaim(
+  expense: Expense | undefined,
+  invoice: { clientId: string | null; currency: string },
+  claimedBy: string | null,
+): Expense {
+  if (!expense) throw new InputError('Expense not found')
+  if (claimedBy) throw new InputError(`Expense is billed by invoice ${claimedBy}`)
+  if (!expense.billable || expense.amountCents <= 0)
+    throw new InputError('Only billable expenses with a positive amount can be invoiced')
+  if (invoice.clientId === null || expense.clientId !== invoice.clientId)
+    throw new InputError('Expense belongs to another client')
+  if (expense.currency !== invoice.currency)
+    throw new InputError('Expense currency must match the invoice currency')
+  return expense
+}
+
 function checkProjectBudget(project: Pick<Project, 'billingMethod' | 'budgetType' | 'budgetValue'>) {
   if (project.billingMethod === 'flat_rate' && project.budgetType === 'amount')
     throw new InputError('Amount budgets are not supported on flat-rate projects')
@@ -155,7 +247,7 @@ function prefixedSeqValue(number: string, prefix: string): number | null {
 }
 
 type StoredInvoice = Backup['invoices'][number]
-type InvoiceRow = Omit<StoredInvoice, 'design' | 'entryIds' | 'payments' | 'showHours'> & {
+type InvoiceRow = Omit<StoredInvoice, 'design' | 'entryIds' | 'expenseIds' | 'payments' | 'showHours'> & {
   design: string
   showHours: number
   activeLink: number
@@ -166,13 +258,19 @@ const invoiceQuery = `SELECT i.id, i.revision, i.client_id AS clientId, i.client
   EXISTS(SELECT 1 FROM wb_invoice_links l WHERE l.invoice_id=i.id AND l.revoked_at IS NULL) AS activeLink
   FROM wb_invoices i`
 
-function toInvoice(row: InvoiceRow, entryIds: string[], payments: InvoicePayment[]): Invoice {
+function toInvoice(
+  row: InvoiceRow,
+  entryIds: string[],
+  expenseIds: string[],
+  payments: InvoicePayment[],
+): Invoice {
   const { number, issuedAt, sentAt, ...rest } = row
   const summary = invoicePaymentSummary({ amountCents: row.amountCents, payments })
   return {
     ...rest,
     design: JSON.parse(row.design),
     entryIds,
+    expenseIds,
     payments,
     paidTotalCents: summary.paidTotalCents,
     balanceDueCents: summary.balanceDueCents,
@@ -257,7 +355,9 @@ function toPublicEstimate(estimate: Estimate, today: string): PublicEstimate {
     details: estimate.details,
     design: {
       ...estimate.design,
-      lineItems: estimate.design.lineItems.map(({ id: _id, ...line }) => line),
+      lineItems: estimate.design.lineItems.map(
+        ({ id: _id, kind: _kind, expenseId: _expenseId, ...line }) => line,
+      ),
     },
     amountCents: estimate.amountCents,
     today,
@@ -441,6 +541,29 @@ export class Store {
     return row ? row.result_id : null
   }
 
+  mcpConsentVersion(clientId: string): number {
+    const row = this.one<{ consent_version: number }>(
+      'SELECT consent_version FROM wb_mcp_consents WHERE client_id=?',
+      clientId,
+    )
+    return row ? Number(row.consent_version) : 1
+  }
+
+  recordMcpConsent(clientId: string, version: number, now = new Date().toISOString()) {
+    this.q(
+      `INSERT INTO wb_mcp_consents (client_id, consent_version, consented_at)
+       VALUES (?, ?, ?) ON CONFLICT(client_id) DO UPDATE SET consent_version=excluded.consent_version, consented_at=excluded.consented_at`,
+      clientId,
+      version,
+      now,
+    )
+  }
+
+  clearMcpConsent(clientId?: string) {
+    if (clientId) this.q('DELETE FROM wb_mcp_consents WHERE client_id=?', clientId)
+    else this.q('DELETE FROM wb_mcp_consents')
+  }
+
   private today(now: Date | number | string) {
     return localToday(this.timeZone, now)
   }
@@ -523,6 +646,68 @@ export class Store {
     }))
   }
 
+  private expenses(where = '', ...args: string[]): Expense[] {
+    type ExpenseRow = {
+      id: string
+      revision: number
+      date: string
+      vendor: string
+      category: string
+      description: string
+      amountCents: number
+      taxCents: number
+      currency: string
+      clientId: string | null
+      projectId: string | null
+      billable: number
+      mileageDistanceHundredths: number | null
+      mileageUnit: MileageUnit | null
+      mileageRateMills: number | null
+      receiptRef: string
+      invoiceId: string | null
+    }
+    return this.q<ExpenseRow>(
+      `SELECT e.id, e.revision, e.date, e.vendor, e.category, e.description,
+       e.amount_cents AS amountCents, e.tax_cents AS taxCents, e.currency,
+       e.client_id AS clientId, e.project_id AS projectId, e.billable,
+       e.mileage_distance_hundredths AS mileageDistanceHundredths,
+       e.mileage_unit AS mileageUnit, e.mileage_rate_mills AS mileageRateMills,
+       e.receipt_ref AS receiptRef, c.invoice_id AS invoiceId
+       FROM wb_expenses e LEFT JOIN wb_expense_claims c ON c.expense_id=e.id
+       ${where} ORDER BY e.date, e.rowid`,
+      ...args,
+    ).map((e) => ({
+      id: e.id,
+      revision: e.revision,
+      date: e.date,
+      vendor: e.vendor,
+      category: e.category,
+      description: e.description,
+      amountCents: e.amountCents,
+      taxCents: e.taxCents,
+      currency: e.currency,
+      clientId: e.clientId,
+      projectId: e.projectId,
+      billable: !!e.billable,
+      invoiceId: e.invoiceId,
+      mileage:
+        e.mileageDistanceHundredths !== null
+          ? {
+              distanceHundredths: e.mileageDistanceHundredths,
+              unit: e.mileageUnit!,
+              rateMills: e.mileageRateMills!,
+            }
+          : null,
+      receiptRef: e.receiptRef,
+    }))
+  }
+
+  private existingExpenseCategories(): string[] {
+    return this.q<{ category: string }>('SELECT DISTINCT category FROM wb_expenses ORDER BY rowid').map(
+      (r) => r.category,
+    )
+  }
+
   read(): Workspace {
     const claims = new Map<string, string[]>()
     for (const { invoice, entry } of this.q<{ invoice: string; entry: string }>(
@@ -531,6 +716,14 @@ export class Store {
       const ids = claims.get(invoice) ?? []
       ids.push(entry)
       claims.set(invoice, ids)
+    }
+    const expenseClaims = new Map<string, string[]>()
+    for (const { invoice, expense } of this.q<{ invoice: string; expense: string }>(
+      'SELECT invoice_id AS invoice,expense_id AS expense FROM wb_expense_claims ORDER BY rowid',
+    )) {
+      const ids = expenseClaims.get(invoice) ?? []
+      ids.push(expense)
+      expenseClaims.set(invoice, ids)
     }
     const payments = new Map<string, InvoicePayment[]>()
     for (const payment of this.payments()) {
@@ -549,8 +742,9 @@ export class Store {
       projects: this.projects(),
       services: this.services(),
       entries: this.entries(),
+      expenses: this.expenses(),
       invoices: this.q<InvoiceRow>(invoiceQuery + ' ORDER BY i.rowid').map((row) =>
-        toInvoice(row, claims.get(row.id) ?? [], payments.get(row.id) ?? []),
+        toInvoice(row, claims.get(row.id) ?? [], expenseClaims.get(row.id) ?? [], payments.get(row.id) ?? []),
       ),
       estimates: this.q<EstimateRow>(estimateQuery + ' ORDER BY e.rowid').map(toEstimate),
       recurringSchedules: this.q<RecurringRow>(recurringQuery + ' ORDER BY s.rowid').map((row) =>
@@ -571,8 +765,8 @@ export class Store {
       await sha256(token),
     )
     if (!row) return null
-    const invoice = toInvoice(row, [], this.payments(row.id))
-    // The public contract excludes editor line IDs, payment IDs, and private owner payment notes.
+    const invoice = toInvoice(row, [], [], this.payments(row.id))
+    // The public contract excludes editor line IDs, expense markers, payment IDs, and private owner payment notes.
     return {
       client: invoice.client,
       status: 'issued',
@@ -585,7 +779,9 @@ export class Store {
       details: invoice.details,
       design: {
         ...invoice.design,
-        lineItems: invoice.design.lineItems.map(({ id: _id, ...line }) => line),
+        lineItems: invoice.design.lineItems.map(
+          ({ id: _id, kind: _kind, expenseId: _expenseId, ...line }) => line,
+        ),
       },
       amountCents: invoice.amountCents,
       paidTotalCents: invoice.paidTotalCents,
@@ -987,6 +1183,36 @@ export class Store {
     )
   }
 
+  private saveExpense(e: Expense) {
+    this.q(
+      `INSERT INTO wb_expenses (id,revision,date,vendor,category,description,amount_cents,tax_cents,currency,
+      client_id,project_id,billable,mileage_distance_hundredths,mileage_unit,mileage_rate_mills,receipt_ref)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+      revision=excluded.revision,date=excluded.date,vendor=excluded.vendor,category=excluded.category,
+      description=excluded.description,amount_cents=excluded.amount_cents,tax_cents=excluded.tax_cents,
+      currency=excluded.currency,client_id=excluded.client_id,project_id=excluded.project_id,
+      billable=excluded.billable,mileage_distance_hundredths=excluded.mileage_distance_hundredths,
+      mileage_unit=excluded.mileage_unit,mileage_rate_mills=excluded.mileage_rate_mills,
+      receipt_ref=excluded.receipt_ref`,
+      e.id,
+      e.revision,
+      e.date,
+      e.vendor,
+      e.category,
+      e.description,
+      e.amountCents,
+      e.taxCents,
+      e.currency,
+      e.clientId,
+      e.projectId,
+      +e.billable,
+      e.mileage ? e.mileage.distanceHundredths : null,
+      e.mileage ? e.mileage.unit : null,
+      e.mileage ? e.mileage.rateMills : null,
+      e.receiptRef,
+    )
+  }
+
   private insertInvoice(i: StoredInvoice) {
     this.q(
       `INSERT INTO wb_invoices (id,client_id,client_name,status,number,issued_at,sent_at,
@@ -1008,6 +1234,8 @@ export class Store {
     )
     for (const entry of i.entryIds)
       this.q('INSERT INTO wb_claims (entry_id,invoice_id) VALUES (?,?)', entry, i.id)
+    for (const expense of i.expenseIds)
+      this.q('INSERT INTO wb_expense_claims (expense_id,invoice_id) VALUES (?,?)', expense, i.id)
     for (const payment of i.payments)
       this.q(
         'INSERT INTO wb_invoice_payments (id,invoice_id,amount_cents,paid_at,method,note) VALUES (?,?,?,?,?,?)',
@@ -1156,9 +1384,10 @@ export class Store {
           current &&
           current.clientId !== p.clientId &&
           (this.one('SELECT 1 FROM wb_time_entries WHERE project_id=? LIMIT 1', p.id) ||
+            this.one('SELECT 1 FROM wb_expenses WHERE project_id=? LIMIT 1', p.id) ||
             this.setting<ActiveTimer | null>('timer', null)?.projectId === p.id)
         )
-          throw new InputError('Cannot move a project with tracked time to another client')
+          throw new InputError('Cannot move a project with tracked time or expenses to another client')
         if (
           this.one(
             'SELECT 1 FROM wb_projects WHERE client_id=? AND name=? AND id<>?',
@@ -1241,6 +1470,101 @@ export class Store {
         }
         return { id: a.to }
       }
+      case 'logExpense': {
+        const input = a.expense
+        const clientId = input.clientId ?? null
+        const client = clientId ? required(this.clients(clientId)[0], 'Client') : null
+        const pricing = resolveExpensePricing(
+          input.kind === 'amount'
+            ? { kind: 'amount', amountCents: input.amountCents, taxCents: input.taxCents }
+            : { kind: 'mileage', mileage: input.mileage },
+        )
+        const category = normalizeCategory(input.category, this.existingExpenseCategories())
+        const expense: Expense = {
+          id: newId(),
+          revision: 1,
+          date: input.date,
+          vendor: input.vendor.trim(),
+          category,
+          description: input.description ?? '',
+          amountCents: pricing.amountCents,
+          taxCents: pricing.taxCents,
+          currency: input.currency ?? client?.currency ?? this.billing().defaultCurrency,
+          clientId,
+          projectId: input.projectId ?? null,
+          billable: input.billable ?? false,
+          invoiceId: null,
+          mileage: pricing.mileage,
+          receiptRef: input.receiptRef ?? '',
+        }
+        validateExpenseInvariants(expense, {
+          hasClient: (cid) => this.clients(cid).length > 0,
+          projectClientId: (pid) => this.projects(pid)[0]?.clientId,
+        })
+        this.saveExpense(expense)
+        return { id: expense.id }
+      }
+      case 'updateExpense': {
+        const existing = required(this.expenses('WHERE e.id=?', a.id)[0], 'Expense')
+        checkRevision(existing, a.expectedRevision)
+        const patch = a.expense
+        const pricing = patch.pricing
+          ? resolveExpensePricing(patch.pricing)
+          : {
+              amountCents: existing.amountCents,
+              taxCents: existing.taxCents,
+              mileage: existing.mileage,
+            }
+        const category =
+          patch.category !== undefined
+            ? normalizeCategory(patch.category, this.existingExpenseCategories())
+            : existing.category
+        const updated: Expense = {
+          ...existing,
+          date: patch.date ?? existing.date,
+          vendor: patch.vendor !== undefined ? patch.vendor.trim() : existing.vendor,
+          category,
+          description: patch.description ?? existing.description,
+          amountCents: pricing.amountCents,
+          taxCents: pricing.taxCents,
+          currency: patch.currency ?? existing.currency,
+          clientId: patch.clientId !== undefined ? patch.clientId : existing.clientId,
+          projectId: patch.projectId !== undefined ? patch.projectId : existing.projectId,
+          billable: patch.billable ?? existing.billable,
+          mileage: pricing.mileage,
+          receiptRef: patch.receiptRef ?? existing.receiptRef,
+          revision: existing.revision + 1,
+        }
+        if (existing.invoiceId !== null) {
+          const billingChanged =
+            updated.amountCents !== existing.amountCents ||
+            updated.taxCents !== existing.taxCents ||
+            !sameMileage(updated.mileage, existing.mileage) ||
+            updated.currency !== existing.currency ||
+            updated.clientId !== existing.clientId ||
+            updated.projectId !== existing.projectId ||
+            updated.billable !== existing.billable
+          if (billingChanged) {
+            throw new InputError(
+              `Cannot change billing fields on an expense billed by invoice ${existing.invoiceId}`,
+            )
+          }
+        }
+        validateExpenseInvariants(updated, {
+          hasClient: (cid) => this.clients(cid).length > 0,
+          projectClientId: (pid) => this.projects(pid)[0]?.clientId,
+        })
+        this.saveExpense(updated)
+        return { id: a.id }
+      }
+      case 'removeExpense': {
+        const existing = required(this.expenses('WHERE e.id=?', a.id)[0], 'Expense')
+        checkRevision(existing, a.expectedRevision)
+        if (existing.invoiceId !== null)
+          throw new InputError(`Expense is billed by invoice ${existing.invoiceId}`)
+        this.q('DELETE FROM wb_expenses WHERE id=?', a.id)
+        return { id: a.id }
+      }
       case 'draftInvoice':
         return this.draft(a)
       case 'draftEstimate':
@@ -1268,7 +1592,11 @@ export class Store {
     const billing = this.billing()
     const client = a.clientId ? required(this.clients(a.clientId)[0], 'Client') : null
     const entryIds = a.entryIds ?? []
+    const expenseIds = a.expenseIds ?? []
+    const currency = a.currency ?? client?.currency ?? billing.defaultCurrency
     const initial = buildInitialDesign({ client, billing, today: this.today(Date.now()) })
+    const projects = entryIds.length || expenseIds.length ? this.projects() : []
+    const generatedLines: InvoiceDesign['lineItems'] = []
     if (entryIds.length) {
       const selected = this.entries(
         'WHERE e.id IN (SELECT value FROM json_each(?))',
@@ -1285,14 +1613,43 @@ export class Store {
       })
       if (!a.design?.lineItems) {
         // Claims are the only persisted source of entry IDs, independent of later line edits.
-        initial.lineItems = buildTimeInvoiceLines(a.format ?? 'grouped', entries, {
-          clients: client ? [client] : [],
-          projects: this.projects(),
-          services: this.services(),
-          billing,
-          explicitRateCents: a.explicitRateCents,
-        }).map(({ entryIds: _entryIds, ...line }) => line)
+        generatedLines.push(
+          ...buildTimeInvoiceLines(a.format ?? 'grouped', entries, {
+            clients: client ? [client] : [],
+            projects,
+            services: this.services(),
+            billing,
+            explicitRateCents: a.explicitRateCents,
+          }).map(({ entryIds: _entryIds, ...line }) => line),
+        )
       }
+    }
+    if (expenseIds.length) {
+      const selected = this.expenses(
+        'WHERE e.id IN (SELECT value FROM json_each(?))',
+        JSON.stringify(expenseIds),
+      )
+      const byId = new Map(selected.map((e) => [e.id, e]))
+      const claimedExpenses = expenseIds.map((id) => {
+        const expense = validateExpenseClaim(
+          byId.get(id),
+          { clientId: a.clientId, currency },
+          byId.get(id)?.invoiceId ?? null,
+        )
+        if (a.expenseRevisions?.[id] !== undefined) checkRevision(expense, a.expenseRevisions[id])
+        return expense
+      })
+      if (!a.design?.lineItems) {
+        generatedLines.push(
+          ...buildExpenseInvoiceLines(claimedExpenses, {
+            projects,
+            lineStartIndex: generatedLines.length,
+          }),
+        )
+      }
+    }
+    if (generatedLines.length && !a.design?.lineItems) {
+      initial.lineItems = generatedLines
     }
     const design = parse(designSchema, { ...initial, ...a.design }, 'invoice design')
     const id = newId()
@@ -1302,13 +1659,14 @@ export class Store {
       clientId: a.clientId,
       client: a.client ?? client?.name ?? design.billTo.split('\n')[0].slice(0, 200),
       status: 'draft',
-      currency: a.currency ?? client?.currency ?? billing.defaultCurrency,
+      currency,
       showHours: a.showHours ?? true,
       business: a.business ?? billing.businessDetails,
       details: a.details ?? billing.defaultDetails,
       design,
       amountCents: checkedAmount(design),
       entryIds,
+      expenseIds,
       payments: [],
     })
     return { id }
@@ -1561,6 +1919,7 @@ export class Store {
           design,
           amountCents: checkedAmount(design),
           entryIds: [],
+          expenseIds: [],
           payments: [],
         })
         if (estimate.status === 'sent') {
@@ -1886,6 +2245,7 @@ export class Store {
       design,
       amountCents,
       entryIds: [],
+      expenseIds: [],
       payments: [],
     })
     this.insertRecurringRun({ scheduleId, runDate, invoiceId, executedAt: nowIso })
@@ -1926,13 +2286,14 @@ export class Store {
     const invoice = toInvoice(
       required(this.one<InvoiceRow>(invoiceQuery + ' WHERE i.id=?', id), 'Invoice'),
       [],
+      [],
       this.payments(id),
     )
     if (a.op === 'discardInvoice') {
       checkRevision(invoice, a.expectedRevision)
       // Bump linked estimate revision before ON DELETE SET NULL clears converted_invoice_id.
       this.q('UPDATE wb_estimates SET revision=revision+1 WHERE converted_invoice_id=?', id)
-      // ON DELETE CASCADE releases claimed time, removes share links, and deletes payments in this transaction.
+      // ON DELETE CASCADE releases claimed time and expenses, removes share links, and deletes payments in this transaction.
       this.q('DELETE FROM wb_invoices WHERE id=?', id)
       return { id }
     }
@@ -1958,6 +2319,7 @@ export class Store {
         design,
         amountCents: checkedAmount(design),
         entryIds: [],
+        expenseIds: [],
         payments: [],
       })
       return { id: copyId }
@@ -1966,7 +2328,43 @@ export class Store {
       if (invoice.status !== 'draft' && (invoice.sentAt || invoice.payments.length > 0))
         throw new InputError('Sent or paid invoices cannot be edited')
       checkRevision(invoice, a.expectedRevision)
+      const timeClaimCount = this.one<{ n: number }>(
+        'SELECT COUNT(*) AS n FROM wb_claims WHERE invoice_id=?',
+        id,
+      )!.n
+      const currentExpenseClaims = this.q<{ expense_id: string }>(
+        'SELECT expense_id FROM wb_expense_claims WHERE invoice_id=?',
+        id,
+      ).map((r) => r.expense_id)
+      const nextExpenseIds =
+        a.expenseIds !== undefined ? new Set(a.expenseIds) : new Set(currentExpenseClaims)
+      if (a.expenseIds !== undefined) {
+        const currentSet = new Set(currentExpenseClaims)
+        for (const expId of nextExpenseIds) {
+          if (!currentSet.has(expId))
+            throw new InputError('Cannot add unclaimed expenses while editing an invoice')
+        }
+      }
+      if (
+        a.currency !== undefined &&
+        a.currency !== invoice.currency &&
+        (timeClaimCount > 0 || nextExpenseIds.size > 0)
+      ) {
+        throw new InputError('Cannot change currency on an invoice with billed time or expenses')
+      }
       const design = parse(designSchema, { ...invoice.design, ...a.design }, 'invoice design')
+      if (a.expenseIds !== undefined) {
+        for (const expId of currentExpenseClaims) {
+          if (!nextExpenseIds.has(expId)) {
+            this.q('DELETE FROM wb_expense_claims WHERE invoice_id=? AND expense_id=?', id, expId)
+          }
+        }
+        design.lineItems = design.lineItems.map((line) =>
+          line.expenseId && !nextExpenseIds.has(line.expenseId)
+            ? (({ kind: _k, expenseId: _e, ...rest }) => rest)(line)
+            : line,
+        )
+      }
       let number = invoice.number ?? null
       if (invoice.status === 'issued') {
         design.issueDate ||= invoice.issuedAt?.slice(0, 10) || this.today(now)
@@ -2069,6 +2467,7 @@ export class Store {
       projects: state.projects,
       services: state.services,
       entries: state.entries,
+      expenses: state.expenses,
       timer: state.timer,
       billing: state.billing,
       revision: state.revision,
@@ -2106,6 +2505,8 @@ export class Store {
         'wb_projects',
         'wb_services',
         'wb_time_entries',
+        'wb_expenses',
+        'wb_expense_claims',
         'wb_invoices',
         'wb_invoice_payments',
         'wb_estimates',
@@ -2123,6 +2524,7 @@ export class Store {
       for (const p of backup.projects) this.saveProject(p)
       for (const s of backup.services) this.saveService(s)
       for (const e of backup.entries) this.saveEntry(e)
+      for (const exp of backup.expenses) this.saveExpense(exp)
       for (const i of backup.invoices) this.insertInvoice(i)
       for (const est of backup.estimates) this.insertEstimate(est)
       // Always import recurring schedules paused so restoring a backup never triggers unexpected auto-billing.
@@ -2156,6 +2558,7 @@ function verifyBackup(b: Backup) {
     b.projects,
     b.services,
     b.entries,
+    b.expenses,
     b.invoices,
     b.estimates,
     b.recurringSchedules,
@@ -2180,6 +2583,12 @@ function verifyBackup(b: Backup) {
   const services = new Set(b.services.map((s) => s.id))
   const projects = new Map(b.projects.map((p) => [p.id, p.clientId]))
   const entries = new Map(b.entries.map((e) => [e.id, e]))
+  const expenses = new Map(b.expenses.map((e) => [e.id, e]))
+  const expenseCtx: ExpenseValidationContext = {
+    hasClient: (cid) => clients.has(cid),
+    projectClientId: (pid) => projects.get(pid),
+  }
+  for (const exp of b.expenses) validateExpenseInvariants(exp, expenseCtx)
   for (const project of b.projects) {
     if (!clients.has(project.clientId)) fail('unknown project client')
     checkProjectBudget(project)
@@ -2194,6 +2603,7 @@ function verifyBackup(b: Backup) {
   const invoiceIds = new Set(b.invoices.map((i) => i.id))
   const numbers = new Set<string>()
   const claims = new Map<string, string>()
+  const expenseClaims = new Map<string, string>()
   for (const i of b.invoices) {
     if (i.clientId && !clients.has(i.clientId)) fail('unknown invoice client')
     if (i.status === 'draft') {
@@ -2221,9 +2631,15 @@ function verifyBackup(b: Backup) {
       if (!e || e.clientId !== i.clientId || !e.billable || !e.minutes) fail('invalid claimed entry')
       claims.set(id, i.id)
     }
+    for (const expId of i.expenseIds) {
+      validateExpenseClaim(expenses.get(expId), i, expenseClaims.get(expId) ?? null)
+      expenseClaims.set(expId, i.id)
+    }
   }
   for (const e of b.entries)
     if ((claims.get(e.id) ?? null) !== e.invoiceId) fail('inconsistent invoice claim')
+  for (const e of b.expenses)
+    if ((expenseClaims.get(e.id) ?? null) !== e.invoiceId) fail('inconsistent expense claim')
 
   const estimateNumbers = new Set<string>()
   const convertedInvoices = new Set<string>()

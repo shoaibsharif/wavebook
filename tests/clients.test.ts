@@ -42,6 +42,7 @@ function makeInvoice(id: string, patch: Partial<Invoice> = {}): Invoice {
     balanceDueCents: 15000,
     payments: [],
     entryIds: [],
+    expenseIds: [],
     ...patch,
   }
 }
@@ -51,6 +52,7 @@ const base: Workspace = {
   projects: [project],
   services: [service],
   entries: [],
+  expenses: [],
   timer: null,
   invoices: [],
   estimates: [],

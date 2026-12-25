@@ -87,6 +87,8 @@ export function invoicePaymentSummary(
   return { state: 'partial', paidTotalCents, balanceDueCents }
 }
 
+export type MileageUnit = 'mi' | 'km'
+
 export type InvoiceLineItem = {
   id: string
   title: string
@@ -96,6 +98,12 @@ export type InvoiceLineItem = {
   rateCents: number
   minutes?: number
   amountOverrideCents?: number
+  taxable?: boolean
+  kind?: 'expense'
+  expenseId?: string
+}
+export function isLineTaxable(line: Pick<InvoiceLineItem, 'rateCents' | 'taxable'>): boolean {
+  return line.taxable !== false
 }
 // Fixed discounts are integer cents. Percent discounts and taxes use percentage points.
 export type InvoiceDiscount = { type: 'none' | 'percent' | 'fixed'; value: number; label: string }
@@ -113,6 +121,8 @@ export type BillingProfile = {
   defaultEstimateValidDays: number
   defaultHourlyRateCents: number
   defaultCurrency: string
+  defaultMileageUnit: MileageUnit
+  defaultMileageRateMills: number | null
   weekStart: 0 | 1
   defaultDetails: string
   defaultNotes: string
@@ -136,6 +146,8 @@ export const DEFAULT_BILLING: Readonly<BillingProfile> = {
   defaultEstimateValidDays: 30,
   defaultHourlyRateCents: 0,
   defaultCurrency: 'USD',
+  defaultMileageUnit: 'mi',
+  defaultMileageRateMills: null,
   weekStart: 0,
   defaultDetails: '',
   defaultNotes: '',
@@ -190,15 +202,36 @@ function roundedProduct(cents: bigint, multiplier: number, divisor = 1n) {
   return (numerator + denominator / 2n) / denominator
 }
 
-type PrintableLine = Omit<InvoiceLineItem, 'id'> & { id?: string }
+type PrintableLine = Omit<InvoiceLineItem, 'id' | 'kind' | 'expenseId'> & {
+  id?: string
+  kind?: 'expense'
+  expenseId?: string
+}
 export function computeLineCents(line: PrintableLine) {
   if (line.amountOverrideCents !== undefined) return line.amountOverrideCents
   if (line.minutes !== undefined) return entryBillableCents(line.minutes, line.rateCents)
   return Number(roundedProduct(BigInt(line.rateCents), line.quantity))
 }
 
-export function computeInvoiceTotals(lineItems: PrintableLine[], discount: InvoiceDiscount, tax: InvoiceTax) {
-  const subtotal = lineItems.reduce((sum, line) => sum + BigInt(computeLineCents(line)), 0n)
+/**
+ * Computes invoice totals with per-line taxability.
+ * Discounts apply to the pre-tax subtotal and allocate proportionally between taxable and
+ * non-taxable lines using half-up integer BigInt rounding, then tax applies only to the
+ * discounted taxable base.
+ */
+export function computeInvoiceBreakdown(
+  lineItems: PrintableLine[],
+  discount: InvoiceDiscount,
+  tax: InvoiceTax,
+) {
+  let taxableSubtotal = 0n
+  let nonTaxableSubtotal = 0n
+  for (const line of lineItems) {
+    const amount = BigInt(computeLineCents(line))
+    if (isLineTaxable(line)) taxableSubtotal += amount
+    else nonTaxableSubtotal += amount
+  }
+  const subtotal = taxableSubtotal + nonTaxableSubtotal
   const requested =
     discount.type === 'percent'
       ? roundedProduct(subtotal, discount.value, 100n)
@@ -206,14 +239,32 @@ export function computeInvoiceTotals(lineItems: PrintableLine[], discount: Invoi
         ? BigInt(discount.value)
         : 0n
   const deduction = requested > subtotal ? subtotal : requested
-  const taxable = subtotal - deduction
-  const taxAmount = roundedProduct(taxable, tax.rate, 100n)
+  const taxableDeduction =
+    subtotal === 0n || taxableSubtotal === 0n
+      ? 0n
+      : nonTaxableSubtotal === 0n
+        ? deduction
+        : (deduction * taxableSubtotal + subtotal / 2n) / subtotal
+  const taxableBase = taxableSubtotal - taxableDeduction
+  const taxAmount = roundedProduct(taxableBase, tax.rate, 100n)
   return {
     subtotalCents: Number(subtotal),
+    taxableSubtotalCents: Number(taxableSubtotal),
+    nonTaxableSubtotalCents: Number(nonTaxableSubtotal),
     discountCents: Number(deduction),
+    taxableBaseCents: Number(taxableBase),
     taxCents: Number(taxAmount),
-    totalCents: Number(taxable + taxAmount),
+    totalCents: Number(subtotal - deduction + taxAmount),
   }
+}
+
+export function computeInvoiceTotals(lineItems: PrintableLine[], discount: InvoiceDiscount, tax: InvoiceTax) {
+  const { subtotalCents, discountCents, taxCents, totalCents } = computeInvoiceBreakdown(
+    lineItems,
+    discount,
+    tax,
+  )
+  return { subtotalCents, discountCents, taxCents, totalCents }
 }
 
 export function buildInitialDesign({
@@ -267,13 +318,21 @@ export function buildDuplicateDesign(
     billing,
     today,
     newLineId = () => crypto.randomUUID(),
+    includeExpenseLines = false,
   }: {
     client: Client | null
     billing: BillingProfile
     today: string
     newLineId?: () => string
+    includeExpenseLines?: boolean
   },
 ): InvoiceDesign {
+  const filtered = source.lineItems
+    .filter((line) => includeExpenseLines || line.kind !== 'expense')
+    .map(({ kind: _kind, expenseId: _expenseId, ...line }) => ({ ...line, id: newLineId() }))
+  const lineItems = filtered.length
+    ? filtered
+    : [{ id: newLineId(), title: '', description: '', quantity: 1, unit: '', rateCents: 0 }]
   return {
     ...source,
     columnLabels: { ...source.columnLabels },
@@ -282,7 +341,7 @@ export function buildDuplicateDesign(
     customNumber: '',
     issueDate: today,
     dueDate: addDaysIso(today, client?.paymentTermsDays ?? billing.defaultPaymentTermsDays),
-    lineItems: source.lineItems.map((line) => ({ ...line, id: newLineId() })),
+    lineItems,
   }
 }
 
@@ -328,7 +387,7 @@ export function buildInvoiceFromEstimateDesign(
     source.detailsLabel.trim().toLowerCase() === 'scope & terms' ? 'Payment details' : source.detailsLabel
   const totalLabel = source.totalLabel.trim().toLowerCase() === 'estimate total' ? 'Total' : source.totalLabel
   return {
-    ...buildDuplicateDesign(source, { client, billing, today, newLineId }),
+    ...buildDuplicateDesign(source, { client, billing, today, newLineId, includeExpenseLines: true }),
     title,
     billToLabel,
     detailsLabel,

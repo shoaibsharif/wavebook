@@ -1,5 +1,6 @@
 import { daysBetweenIso } from './date-ranges'
 import {
+  computeInvoiceBreakdown,
   computeInvoiceTotals,
   INVOICE_STATUS_LABELS,
   invoiceDisplayStatus,
@@ -321,17 +322,17 @@ function taxSummary(invoices: Invoice[], money: Money): Table {
     count = 0
   for (const { design: d } of invoices) {
     if (!d.tax.rate) continue
-    const { subtotalCents, discountCents, taxCents } = computeInvoiceTotals(d.lineItems, d.discount, d.tax)
+    const { taxableBaseCents, taxCents } = computeInvoiceBreakdown(d.lineItems, d.discount, d.tax)
     const { rate, taxNumber } = d.tax
     const label = d.tax.label || 'Tax'
     const key = JSON.stringify([label, rate, taxNumber])
     const group = groups.get(key) ?? { label, rate, taxNumber, count: 0, sales: 0, tax: 0 }
     group.count++
-    group.sales += subtotalCents - discountCents
+    group.sales += taxableBaseCents
     group.tax += taxCents
     groups.set(key, group)
     count++
-    sales += subtotalCents - discountCents
+    sales += taxableBaseCents
     tax += taxCents
   }
   return {

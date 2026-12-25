@@ -130,6 +130,7 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
     balanceDueCents: amountCents,
     payments: [],
     entryIds: [],
+    expenseIds: [],
   }
 
   useBlocker({

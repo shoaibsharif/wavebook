@@ -3,6 +3,7 @@ import { buildInitialDesign } from './invoice'
 import type {
   BillingProfile,
   Client,
+  InvoiceDesign,
   InvoiceLineItem,
   RecurringCadence,
   RecurringMode,
@@ -149,6 +150,9 @@ export function buildInitialRecurringTemplate({
   today: string
   lineItems?: InvoiceLineItem[]
 }): RecurringTemplate {
+  const sanitized = lineItems
+    .filter((line) => line.kind !== 'expense')
+    .map(({ kind: _kind, expenseId: _expenseId, ...line }) => line)
   const {
     issueDate: _i,
     dueDate: _d,
@@ -158,7 +162,26 @@ export function buildInitialRecurringTemplate({
     client,
     billing,
     today,
-    lineItems,
+    lineItems: sanitized,
   })
   return { ...template, title: 'INVOICE' }
+}
+
+export function buildRecurringTemplateFromInvoice(
+  source: InvoiceDesign,
+  newLineId: () => string = () => crypto.randomUUID(),
+): RecurringTemplate {
+  const { issueDate: _i, dueDate: _d, customNumber: _c, ...rest } = source
+  const filtered = source.lineItems
+    .filter((line) => line.kind !== 'expense')
+    .map(({ kind: _kind, expenseId: _expenseId, ...line }) => ({ ...line, id: newLineId() }))
+  return {
+    ...rest,
+    columnLabels: { ...source.columnLabels },
+    discount: { ...source.discount },
+    tax: { ...source.tax },
+    lineItems: filtered.length
+      ? filtered
+      : [{ id: newLineId(), title: '', description: '', quantity: 1, unit: '', rateCents: 0 }],
+  }
 }

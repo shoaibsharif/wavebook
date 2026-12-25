@@ -3,6 +3,7 @@ import type {
   InvoiceDesign,
   InvoiceLineItem,
   InvoicePayment,
+  MileageUnit,
   PaymentMethod,
   PublicInvoicePayment,
 } from './invoice'
@@ -13,10 +14,39 @@ export type {
   InvoiceDesign,
   InvoiceLineItem,
   InvoicePayment,
+  MileageUnit,
   PaymentMethod,
   PublicInvoicePayment,
 } from './invoice'
 export type { BillingMethod, TimeInvoiceFormat } from './time'
+
+export type MileageDetail = {
+  distanceHundredths: number
+  unit: MileageUnit
+  rateMills: number
+}
+
+export type Expense = {
+  id: string
+  revision: number
+  date: string
+  vendor: string
+  category: string
+  description: string
+  amountCents: number
+  taxCents: number
+  currency: string
+  clientId: string | null
+  projectId: string | null
+  billable: boolean
+  invoiceId: string | null
+  mileage: MileageDetail | null
+  receiptRef: string
+}
+
+export type ExpensePricingInput =
+  | { kind: 'amount'; amountCents: number; taxCents?: number }
+  | { kind: 'mileage'; mileage: MileageDetail }
 
 export type ProjectBudgetType = 'none' | 'hours' | 'amount'
 
@@ -87,7 +117,10 @@ export type Invoice = {
   balanceDueCents: number
   payments: InvoicePayment[]
   entryIds: string[]
+  expenseIds: string[]
 }
+
+export type PublicLineItem = Omit<InvoiceLineItem, 'id' | 'kind' | 'expenseId'>
 
 export type PublicInvoice = Pick<
   Invoice,
@@ -106,7 +139,7 @@ export type PublicInvoice = Pick<
   issuedAt: string
   today: string
   payments: PublicInvoicePayment[]
-  design: Omit<InvoiceDesign, 'lineItems'> & { lineItems: Omit<InvoiceLineItem, 'id'>[] }
+  design: Omit<InvoiceDesign, 'lineItems'> & { lineItems: PublicLineItem[] }
 }
 
 export type EstimateStatus = 'draft' | 'sent' | 'accepted' | 'changes_requested' | 'declined'
@@ -152,7 +185,7 @@ export type PublicEstimate = Pick<
   number: string
   sentAt: string
   today: string
-  design: Omit<InvoiceDesign, 'lineItems'> & { lineItems: Omit<InvoiceLineItem, 'id'>[] }
+  design: Omit<InvoiceDesign, 'lineItems'> & { lineItems: PublicLineItem[] }
 }
 
 export type RecurringCadence = 'weekly' | 'biweekly' | 'monthly' | 'quarterly' | 'yearly'
@@ -204,6 +237,7 @@ export type Workspace = {
   projects: Project[]
   services: Service[]
   entries: TimeEntry[]
+  expenses: Expense[]
   timer: ActiveTimer | null
   invoices: Invoice[]
   estimates: Estimate[]
@@ -215,6 +249,19 @@ export type Workspace = {
 type New<T, K extends keyof T> = Pick<T, K> & Partial<Omit<T, K | 'id'>>
 type Edit<T extends { id: string }> = Pick<T, 'id'> & Partial<Omit<T, 'id'>>
 type TimeInput = Partial<TimeAssignment> & Pick<TimeEntry, 'date' | 'minutes'>
+type ExpenseBaseInput = {
+  date: string
+  vendor: string
+  category: string
+  description?: string
+  currency?: string
+  clientId?: string | null
+  projectId?: string | null
+  billable?: boolean
+  receiptRef?: string
+}
+export type ExpenseInput = ExpenseBaseInput & ExpensePricingInput
+export type ExpenseUpdateInput = Partial<ExpenseBaseInput> & { pricing?: ExpensePricingInput }
 type InvoiceFields = Partial<Pick<Invoice, 'client' | 'currency' | 'showHours' | 'business' | 'details'>> & {
   design?: Partial<InvoiceDesign>
 }
@@ -232,10 +279,15 @@ export type Action =
   | { op: 'removeTime'; id: string; expectedRevision: number }
   | { op: 'copyWeek'; from: string; to: string; copyMinutes?: boolean }
   | { op: 'setTimer'; timer: ActiveTimer | null }
+  | { op: 'logExpense'; expense: ExpenseInput }
+  | { op: 'updateExpense'; id: string; expectedRevision: number; expense: ExpenseUpdateInput }
+  | { op: 'removeExpense'; id: string; expectedRevision: number }
   | ({
       op: 'draftInvoice'
       clientId: string | null
       entryIds?: string[]
+      expenseIds?: string[]
+      expenseRevisions?: Record<string, number>
       format?: TimeInvoiceFormat
       explicitRateCents?: number
     } & InvoiceFields)
@@ -298,7 +350,7 @@ export type RecurringChange =
   | { op: 'deleteRecurring'; id: string; expectedRevision?: number }
 
 export type InvoiceChange =
-  | ({ op: 'editDraft'; id: string; expectedRevision: number } & InvoiceFields)
+  | ({ op: 'editDraft'; id: string; expectedRevision: number; expenseIds?: string[] } & InvoiceFields)
   | { op: 'discardInvoice' | 'issueInvoice'; id: string; expectedRevision?: number }
   | {
       op: 'recordPayment'
