@@ -11,7 +11,18 @@ import {
 import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
 import { Textarea } from '@ui-sdk/react/textarea'
-import { ArrowLeft, ArrowUp, ArrowDown, Check, LockKeyhole, Pencil, Plus, Trash2, Upload } from 'lucide-react'
+import {
+  ArrowLeft,
+  ArrowUp,
+  ArrowDown,
+  Check,
+  Copy,
+  LockKeyhole,
+  Pencil,
+  Plus,
+  Trash2,
+  Upload,
+} from 'lucide-react'
 import { addDaysIso } from '../lib/date-ranges'
 import { invoiceColumns, invoiceLayout, lineQuantity } from '../lib/documents/layout'
 import {
@@ -714,6 +725,12 @@ function Editor({ invoice, onDone }: { invoice: Invoice; onDone?: () => void }) 
       await navigate({ to: '/invoices', ignoreBlocker: true })
     }
   }
+  async function duplicate() {
+    if (draft && !form.current?.reportValidity()) return
+    if (draft) await save()
+    const { id: copyId } = await run({ op: 'duplicateInvoice', id })
+    await navigate({ to: '/invoices/$invoiceId', params: { invoiceId: copyId }, ignoreBlocker: true })
+  }
   async function cancel() {
     if (
       !draft ||
@@ -764,6 +781,10 @@ function Editor({ invoice, onDone }: { invoice: Invoice; onDone?: () => void }) 
               }}
             >
               Save draft
+            </Button>
+            <Button className="btn" disabled={busy || tooLarge} onClick={() => act(duplicate)}>
+              <Copy size={16} />
+              Duplicate
             </Button>
             <DownloadInvoice
               invoice={live}
@@ -1012,6 +1033,10 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
       await navigate({ to: '/invoices' })
     }
   }
+  async function duplicate() {
+    const { id: copyId } = await run({ op: 'duplicateInvoice', id })
+    await navigate({ to: '/invoices/$invoiceId', params: { invoiceId: copyId } })
+  }
   const actions = !isPaid && (
     <>
       {!sentAt && (
@@ -1033,6 +1058,10 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
             Edit invoice
           </Button>
         )}
+        <Button className="btn" disabled={busy} onClick={() => act(duplicate)}>
+          <Copy size={16} />
+          Duplicate
+        </Button>
         <DownloadInvoice invoice={invoice} today={today} />
         <Button className="btn danger" disabled={busy} onClick={() => act(remove)}>
           Delete invoice

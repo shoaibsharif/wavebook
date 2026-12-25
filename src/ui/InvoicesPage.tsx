@@ -9,7 +9,7 @@ import {
   createConfirm,
 } from '@ui-sdk/react/alert-dialog'
 import { Button } from '@ui-sdk/react/button'
-import { Clock3, Plus, Trash2 } from 'lucide-react'
+import { Clock3, Copy, Plus, Trash2 } from 'lucide-react'
 import {
   buildInitialDesign,
   invoiceDisplayStatus,
@@ -115,11 +115,13 @@ function InvoiceRow({
   invoice: i,
   today,
   busy,
+  onDuplicate,
   onDelete,
 }: {
   invoice: Invoice
   today: string
   busy: boolean
+  onDuplicate: (invoice: Invoice) => void
   onDelete: (invoice: Invoice) => void
 }) {
   const status = invoiceDisplayStatus(i, today)
@@ -163,6 +165,15 @@ function InvoiceRow({
           </Link>
           <DownloadInvoice invoice={i} today={today} compact />
           <Button
+            className="icon"
+            disabled={busy}
+            aria-label={'Duplicate ' + label}
+            title="Duplicate invoice"
+            onClick={() => onDuplicate(i)}
+          >
+            <Copy size={16} />
+          </Button>
+          <Button
             className="icon invoice-delete"
             disabled={busy}
             aria-label={'Delete ' + label}
@@ -191,10 +202,15 @@ export function InvoicesPage({
     run,
     status: { today },
   } = useWorkspace()
+  const navigate = useNavigate()
   const [modal, setModal] = useState<'new' | 'time'>()
   const { act, busy, error } = useTask()
   const [ask] = useState(() => createConfirm<{ action: string; description: string }>())
   const { invoices, billing } = state
+  async function duplicate(invoice: Invoice) {
+    const { id } = await run({ op: 'duplicateInvoice', id: invoice.id })
+    await navigate({ to: '/invoices/$invoiceId', params: { invoiceId: id } })
+  }
   async function remove(invoice: Invoice) {
     const isDraft = invoice.status === 'draft'
     const label = invoice.number ? `invoice ${invoice.number}` : 'this invoice'
@@ -343,6 +359,7 @@ export function InvoicesPage({
                   invoice={i}
                   today={today}
                   busy={busy}
+                  onDuplicate={(inv) => act(() => duplicate(inv))}
                   onDelete={(inv) => act(() => remove(inv))}
                 />
               ))}

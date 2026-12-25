@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   DEFAULT_BILLING,
+  buildDuplicateDesign,
   buildInitialDesign,
   computeInvoiceTotals,
   computeLineCents,
@@ -160,4 +161,40 @@ test('logo accepts bounded base64 PNG and JPEG only', () => {
 test('labels are stable across time zones', () => {
   assert.equal(money(12345, 'USD'), '$123.45')
   assert.equal(monthLabel('2026-12'), 'December 2026')
+})
+
+test('duplicate design assigns fresh line IDs, clears custom number, and recalculates dates', () => {
+  let seq = 0
+  const source = {
+    ...design,
+    customNumber: 'INV-0099',
+    issueDate: '2024-01-01',
+    dueDate: '2024-01-08',
+    discount: { type: 'percent' as const, value: 15, label: 'VIP' },
+    tax: { rate: 10, label: 'VAT', taxNumber: 'EU-1' },
+    notes: 'Repeat project',
+    lineItems: [line, { ...line, id: 'l2', title: 'QA' }],
+  }
+  const duplicated = buildDuplicateDesign(source, {
+    client,
+    billing,
+    today: '2026-06-01',
+    newLineId: () => 'fresh-' + ++seq,
+  })
+  assert.equal(duplicated.customNumber, '')
+  assert.equal(duplicated.issueDate, '2026-06-01')
+  assert.equal(duplicated.dueDate, '2026-06-08')
+  assert.deepEqual(
+    duplicated.lineItems.map((item) => item.id),
+    ['fresh-1', 'fresh-2'],
+  )
+  assert.deepEqual(duplicated.discount, source.discount)
+  assert.deepEqual(duplicated.tax, source.tax)
+  assert.equal(duplicated.notes, 'Repeat project')
+  assert.notEqual(duplicated.discount, source.discount)
+  assert.notEqual(duplicated.tax, source.tax)
+  assert.equal(
+    buildDuplicateDesign(source, { client: null, billing, today: '2026-06-01' }).dueDate,
+    '2026-06-15',
+  )
 })

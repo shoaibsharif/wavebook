@@ -206,7 +206,7 @@ const actionSchema = z.discriminatedUnion('op', [
     note: text.optional(),
   }),
   z.strictObject({ op: z.literal('deletePayment'), id, invoiceId: id.optional() }),
-  z.strictObject({ op: z.enum(['markSent', 'invoiceLink', 'invoiceRevoke']), id }),
+  z.strictObject({ op: z.enum(['markSent', 'invoiceLink', 'invoiceRevoke', 'duplicateInvoice']), id }),
 ])
 
 export const BACKUP_FORMAT = 'wavebook.backup'

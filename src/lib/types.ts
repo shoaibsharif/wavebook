@@ -160,7 +160,7 @@ export type InvoiceChange =
       note?: string
     }
   | { op: 'deletePayment'; id: string; invoiceId?: string }
-  | { op: 'markSent' | 'invoiceLink' | 'invoiceRevoke'; id: string }
+  | { op: 'markSent' | 'invoiceLink' | 'invoiceRevoke' | 'duplicateInvoice'; id: string }
 
 export type Outcome = { id: string; token?: string }
 export type Command = Action & { requestId: string }

@@ -1,5 +1,6 @@
 import { addDaysIso, daysBetweenIso } from '../lib/date-ranges'
 import {
+  buildDuplicateDesign,
   buildInitialDesign,
   computeInvoiceTotals,
   DEFAULT_BILLING,
@@ -694,6 +695,32 @@ export class Store {
       // ON DELETE CASCADE releases claimed time, removes share links, and deletes payments in this transaction.
       this.q('DELETE FROM wb_invoices WHERE id=?', id)
       return { id }
+    }
+    if (a.op === 'duplicateInvoice') {
+      const billing = this.billing()
+      const client = invoice.clientId ? (this.clients(invoice.clientId)[0] ?? null) : null
+      const design = parse(
+        designSchema,
+        buildDuplicateDesign(invoice.design, { client, billing, today: this.today(now), newLineId: newId }),
+        'invoice design',
+      )
+      const copyId = newId()
+      this.insertInvoice({
+        id: copyId,
+        revision: 1,
+        clientId: invoice.clientId,
+        client: invoice.client,
+        status: 'draft',
+        currency: invoice.currency,
+        showHours: invoice.showHours,
+        business: invoice.business,
+        details: invoice.details,
+        design,
+        amountCents: checkedAmount(design),
+        entryIds: [],
+        payments: [],
+      })
+      return { id: copyId }
     }
     if (a.op === 'editDraft') {
       if (invoice.status !== 'draft' && (invoice.sentAt || invoice.payments.length > 0))

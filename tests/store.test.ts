@@ -779,3 +779,76 @@ test('payment dates default locally, replay idempotently, handle zero-balance in
   assert.equal(restored.read().projects[0].budgetType, 'none')
   assert.equal(restored.read().projects[0].budgetValue, 0)
 })
+
+test('duplicateInvoice copies any invoice status into a fresh draft with fresh line IDs and zero claims or payments', async () => {
+  const { store, run, log, clientId } = await setup()
+  await run({ op: 'editClient', id: clientId, paymentTermsDays: 21, currency: 'EUR' })
+  const entryId = await log(90)
+  const { id: sourceId } = await run({ op: 'draftInvoice', clientId, entryIds: [entryId] })
+  await run({
+    op: 'editDraft',
+    id: sourceId,
+    expectedRevision: 1,
+    design: {
+      customNumber: 'ORIG-001',
+      issueDate: '2025-01-01',
+      dueDate: '2025-01-10',
+      discount: { type: 'percent', value: 10, label: 'Partner' },
+      tax: { rate: 5, label: 'VAT', taxNumber: 'DE-9' },
+      notes: 'Carry over this note',
+      template: 'classic',
+    },
+  })
+
+  // Duplicate from draft status
+  const { id: draftCopyId } = await run({ op: 'duplicateInvoice', id: sourceId }, 'dup-draft')
+  assert.deepEqual(await run({ op: 'duplicateInvoice', id: sourceId }, 'dup-draft'), { id: draftCopyId })
+  const draftCopy = store.read().invoices.find((i) => i.id === draftCopyId)!
+  assert.equal(draftCopy.status, 'draft')
+  assert.equal(draftCopy.number, undefined)
+  assert.equal(draftCopy.design.customNumber, '')
+  assert.equal(draftCopy.design.issueDate, store.currentDate())
+  assert.equal(draftCopy.currency, 'EUR')
+  assert.deepEqual(draftCopy.entryIds, [])
+  assert.deepEqual(draftCopy.payments, [])
+
+  // Issue, send, partially pay, then pay in full, and duplicate from paid status
+  await run({ op: 'issueInvoice', id: sourceId, expectedRevision: 2 })
+  await run({ op: 'markSent', id: sourceId })
+  await run({ op: 'recordPayment', invoiceId: sourceId, amountCents: 5000, method: 'bank_transfer' })
+  await run({ op: 'recordPayment', invoiceId: sourceId, method: 'card' })
+  const paidSource = store.read().invoices.find((i) => i.id === sourceId)!
+  assert(paidSource.paidAt)
+
+  const { id: paidCopyId } = await run({ op: 'duplicateInvoice', id: sourceId })
+  const paidCopy = store.read().invoices.find((i) => i.id === paidCopyId)!
+  assert.notEqual(paidCopy.id, paidSource.id)
+  assert.equal(paidCopy.status, 'draft')
+  assert.equal(paidCopy.revision, 1)
+  assert.equal(paidCopy.clientId, paidSource.clientId)
+  assert.equal(paidCopy.client, paidSource.client)
+  assert.equal(paidCopy.currency, paidSource.currency)
+  assert.equal(paidCopy.amountCents, paidSource.amountCents)
+  assert.equal(paidCopy.paidTotalCents, 0)
+  assert.equal(paidCopy.balanceDueCents, paidCopy.amountCents)
+  assert.equal(paidCopy.paidAt, undefined)
+  assert.equal(paidCopy.sentAt, undefined)
+  assert.equal(paidCopy.issuedAt, undefined)
+  assert.equal(paidCopy.number, undefined)
+  assert.deepEqual(paidCopy.entryIds, [])
+  assert.deepEqual(paidCopy.payments, [])
+  assert.equal(paidCopy.design.customNumber, '')
+  assert.equal(paidCopy.design.issueDate, store.currentDate())
+  assert.equal(Date.parse(paidCopy.design.dueDate) - Date.parse(paidCopy.design.issueDate), 21 * 86400000)
+  assert.deepEqual(paidCopy.design.discount, paidSource.design.discount)
+  assert.deepEqual(paidCopy.design.tax, paidSource.design.tax)
+  assert.equal(paidCopy.design.notes, 'Carry over this note')
+  assert.equal(paidCopy.design.template, 'classic')
+  assert.equal(paidCopy.design.lineItems.length, paidSource.design.lineItems.length)
+  assert.notEqual(paidCopy.design.lineItems[0].id, paidSource.design.lineItems[0].id)
+  assert.equal(paidCopy.design.lineItems[0].title, paidSource.design.lineItems[0].title)
+  // Original invoice keeps its claimed time entry and payments intact.
+  assert.deepEqual(store.read().invoices.find((i) => i.id === sourceId)?.entryIds, [entryId])
+  assert.equal(store.read().invoices.find((i) => i.id === sourceId)?.payments.length, 2)
+  await rejects(run({ op: 'duplicateInvoice', id: 'missing' }), /not found/)
+})

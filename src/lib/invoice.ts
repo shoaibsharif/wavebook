@@ -238,6 +238,32 @@ export function buildInitialDesign({
   }
 }
 
+export function buildDuplicateDesign(
+  source: InvoiceDesign,
+  {
+    client,
+    billing,
+    today,
+    newLineId = () => crypto.randomUUID(),
+  }: {
+    client: Client | null
+    billing: BillingProfile
+    today: string
+    newLineId?: () => string
+  },
+): InvoiceDesign {
+  return {
+    ...source,
+    columnLabels: { ...source.columnLabels },
+    discount: { ...source.discount },
+    tax: { ...source.tax },
+    customNumber: '',
+    issueDate: today,
+    dueDate: addDaysIso(today, client?.paymentTermsDays ?? billing.defaultPaymentTermsDays),
+    lineItems: source.lineItems.map((line) => ({ ...line, id: newLineId() })),
+  }
+}
+
 export function resolveInvoiceDesign<T extends Invoice | PublicInvoice>(invoice: T): T['design'] {
   const design = invoice.design
   return {
