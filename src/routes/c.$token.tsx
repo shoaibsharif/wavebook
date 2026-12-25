@@ -1,6 +1,6 @@
 import { createFileRoute, notFound, useRouter } from '@tanstack/react-router'
 import { Button } from '@ui-sdk/react/button'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { PublicClientPortal } from '../lib/types'
 import { ClientPortal } from '../ui/ClientPortal'
 
@@ -60,35 +60,48 @@ function ClientPortalRoute() {
   const loaded = Route.useLoaderData()
   const { token } = Route.useParams()
   const [override, setOverride] = useState<{ token: string; value: PublicClientPortal | null } | null>(null)
+  const seqRef = useRef(0)
   const portal = override && override.token === token ? override.value : loaded
 
   useEffect(() => {
     let cancelled = false
     async function refresh() {
       if (document.hidden) return
+      const seq = ++seqRef.current
       try {
         const response = await fetch(`/api/portal/${token}`, { credentials: 'omit' })
-        if (cancelled) return
+        if (cancelled || seq !== seqRef.current) return
         if (response.status === 404) {
           setOverride({ token, value: null })
           return
         }
         if (!response.ok) return
         const fresh = (await response.json()) as PublicClientPortal
-        if (!cancelled) setOverride({ token, value: fresh })
+        if (!cancelled && seq === seqRef.current) {
+          setOverride({ token, value: fresh })
+        }
       } catch {
         // Ignore transient background refresh errors.
       }
     }
     document.addEventListener('visibilitychange', refresh)
+    window.addEventListener('focus', refresh)
     return () => {
       cancelled = true
       document.removeEventListener('visibilitychange', refresh)
+      window.removeEventListener('focus', refresh)
     }
   }, [token])
 
   if (!portal) return <Unavailable />
   return (
-    <ClientPortal token={token} portal={portal} onPortalUpdated={(value) => setOverride({ token, value })} />
+    <ClientPortal
+      token={token}
+      portal={portal}
+      onPortalUpdated={(value) => {
+        seqRef.current++
+        setOverride({ token, value })
+      }}
+    />
   )
 }

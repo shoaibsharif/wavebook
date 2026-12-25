@@ -1,18 +1,8 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
 import { Textarea } from '@ui-sdk/react/textarea'
-import {
-  Archive,
-  CircleAlert,
-  CircleCheck,
-  ExternalLink,
-  Eye,
-  Info,
-  MessageSquare,
-  Printer,
-  X,
-} from 'lucide-react'
+import { Archive, CircleAlert, CircleCheck, ExternalLink, Eye, Info, MessageSquare, X } from 'lucide-react'
 import {
   estimateDisplayStatus,
   invoiceDisplayStatus,
@@ -128,6 +118,7 @@ function PortalEstimateModal({
   logos,
   today,
   onPortalUpdated,
+  onPortalNotice,
   close,
 }: {
   token: string
@@ -135,6 +126,7 @@ function PortalEstimateModal({
   logos: string[]
   today: string
   onPortalUpdated: (next: PublicClientPortal) => void
+  onPortalNotice: (message: string) => void
   close: () => void
 }) {
   const [mode, setMode] = useState<'idle' | 'accept' | 'other'>('idle')
@@ -144,6 +136,18 @@ function PortalEstimateModal({
   const [note, setNote] = useState('')
   const [feedback, setFeedback] = useState('')
   const [busy, setBusy] = useState(false)
+  const seenRevisionRef = useRef(estimate.revision)
+  const submittingRef = useRef(false)
+
+  // P3-S7: Surface a clear alert if the estimate's revision advances while the modal is open.
+  useEffect(() => {
+    if (estimate.revision !== seenRevisionRef.current) {
+      seenRevisionRef.current = estimate.revision
+      if (!submittingRef.current && mode === 'idle' && estimate.status === 'sent') {
+        setFeedback('This estimate was updated. Please review the latest terms before responding.')
+      }
+    }
+  }, [estimate.revision, estimate.status, mode])
 
   const hydrated = useMemo(() => hydrateEstimate(estimate, logos, today), [estimate, logos, today])
   const expired = estimateDisplayStatus(estimate, today) === 'expired'
@@ -151,6 +155,7 @@ function PortalEstimateModal({
   async function submit(action: 'accept' | 'request_changes' | 'decline') {
     if (busy) return
     setBusy(true)
+    submittingRef.current = true
     setFeedback('')
     try {
       const res = await fetch(`/api/portal/${token}/respond`, {
@@ -170,12 +175,22 @@ function PortalEstimateModal({
         portal?: PublicClientPortal
       }
       if (res.ok && data.client) {
-        onPortalUpdated(data as PublicClientPortal)
+        const nextPortal = data as PublicClientPortal
+        const refreshedEst = nextPortal.estimates.find((e) => e.ref === estimate.ref)
+        if (refreshedEst) seenRevisionRef.current = refreshedEst.revision
+        onPortalUpdated(nextPortal)
         setMode('idle')
         setFeedback('')
         return
       }
       if (res.status === 409 && data.portal) {
+        const refreshedEst = data.portal.estimates.find((e) => e.ref === estimate.ref)
+        if (refreshedEst) {
+          seenRevisionRef.current = refreshedEst.revision
+        } else {
+          // P3-S1: Preserve error visibility if the estimate disappeared from the updated portal.
+          onPortalNotice(data.error ?? 'This estimate is no longer available.')
+        }
         onPortalUpdated(data.portal)
         setMode('idle')
       }
@@ -183,6 +198,7 @@ function PortalEstimateModal({
     } catch {
       setFeedback('Could not submit your response. Check your connection and try again.')
     } finally {
+      submittingRef.current = false
       setBusy(false)
     }
   }
@@ -396,10 +412,6 @@ function PortalInvoiceModal({
           </div>
           <div className="row actions wrap">
             <DownloadInvoice invoice={hydrated} today={today} />
-            <Button className="btn" onClick={() => window.print()}>
-              <Printer size={16} aria-hidden />
-              Print
-            </Button>
           </div>
         </div>
         {showPayButton && (
@@ -413,7 +425,13 @@ function PortalInvoiceModal({
                 {money(summary.balanceDueCents, invoice.currency)}
               </strong>
             </div>
-            <a className="btn primary" href={payHref} target="_blank" rel="noopener noreferrer">
+            <a
+              className="btn primary"
+              href={payHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`Pay invoice ${invoice.number}`}
+            >
               Pay invoice
               <ExternalLink size={16} aria-hidden />
             </a>
@@ -441,11 +459,18 @@ export function ClientPortal({
   onPortalUpdated: (next: PublicClientPortal) => void
 }) {
   const [selectedEstimateRef, setSelectedEstimateRef] = useState<string | null>(null)
-  const [selectedInvoiceKey, setSelectedInvoiceKey] = useState<string | null>(null)
+  const [selectedInvoiceNumber, setSelectedInvoiceNumber] = useState<string | null>(null)
+  const [portalNotice, setPortalNotice] = useState('')
   const [zipBusy, setZipBusy] = useState(false)
   const [zipProgress, setZipProgress] = useState('')
   const [zipMessage, setZipMessage] = useState('')
   const zipAbort = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    return () => {
+      zipAbort.current?.abort()
+    }
+  }, [])
 
   const hydratedInvoices = useMemo(
     () => portal.invoices.map((inv) => hydrateInvoice(inv, portal.logos, portal.today)),
@@ -462,8 +487,8 @@ export function ClientPortal({
   const selectedEstimate = selectedEstimateRef
     ? (portal.estimates.find((e) => e.ref === selectedEstimateRef) ?? null)
     : null
-  const selectedInvoice = selectedInvoiceKey
-    ? (portal.invoices.find((inv, idx) => `${inv.number}-${idx}` === selectedInvoiceKey) ?? null)
+  const selectedInvoice = selectedInvoiceNumber
+    ? (portal.invoices.find((inv) => inv.number === selectedInvoiceNumber) ?? null)
     : null
 
   const businessLogo =
@@ -497,7 +522,9 @@ export function ClientPortal({
       if (result.zip) {
         saveFile(zipFilename(portal.client.name), result.zip, 'application/zip')
       }
-      if (result.failed.length > 0) {
+      if (result.succeeded === 0 && result.failed.length > 0) {
+        setZipMessage(`Could not build invoice PDFs: ${result.failed.map((f) => f.label).join(', ')}.`)
+      } else if (result.failed.length > 0) {
         setZipMessage(
           `Downloaded ${result.succeeded} invoice PDFs. Could not include: ${result.failed.map((f) => f.label).join(', ')}.`,
         )
@@ -536,7 +563,9 @@ export function ClientPortal({
             ) : (
               <Button className="btn" onClick={() => void downloadAllZip()}>
                 <Archive size={16} aria-hidden />
-                Download all PDFs (.zip)
+                {portal.summary.invoicesTruncated
+                  ? 'Download recent PDFs (.zip)'
+                  : 'Download all PDFs (.zip)'}
               </Button>
             ))}
         </div>
@@ -546,6 +575,12 @@ export function ClientPortal({
           <h1>{portal.client.name}</h1>
           {senderLabel && <p className="small">Billing summary from {senderLabel}</p>}
         </div>
+
+        {portalNotice && (
+          <p className="warning no-print" role="alert">
+            {portalNotice}
+          </p>
+        )}
 
         {zipMessage && (
           <p className="summary-box no-print" role="status">
@@ -561,28 +596,28 @@ export function ClientPortal({
                 ? money(0, portal.client.currency)
                 : openBalances.map((c) => money(c.openBalanceCents, c.currency)).join(' · ')}
             </dd>
-            <div className="small">
+            <dd className="small">
               {totalOpenInvoices} open {totalOpenInvoices === 1 ? 'invoice' : 'invoices'}
-            </div>
+            </dd>
           </div>
           <div className={'panel' + (totalOverdue > 0 ? ' portal-kpi-overdue' : '')}>
             <dt>Overdue</dt>
             <dd>{totalOverdue}</dd>
-            <div className="small">
+            <dd className="small">
               {totalOverdue === 0 ? 'All current' : totalOverdue === 1 ? 'Needs attention' : 'Need attention'}
-            </div>
+            </dd>
           </div>
           <div className="panel">
             <dt>Open estimates</dt>
             <dd>{portal.summary.openEstimateCount}</dd>
-            <div className="small">
+            <dd className="small">
               {portal.summary.openEstimateCount === 1 ? 'Awaiting response' : 'Awaiting responses'}
-            </div>
+            </dd>
           </div>
           <div className="panel">
             <dt>Paid invoices</dt>
             <dd>{totalPaidInvoices}</dd>
-            <div className="small">Receipts available</div>
+            <dd className="small">Receipts available</dd>
           </div>
         </dl>
 
@@ -616,7 +651,15 @@ export function ClientPortal({
                     <div className="row actions wrap">
                       <Button
                         className={est.status === 'sent' ? 'btn primary' : 'btn'}
-                        onClick={() => setSelectedEstimateRef(est.ref)}
+                        aria-label={
+                          est.status === 'sent'
+                            ? `Review and respond to estimate ${est.number}`
+                            : `View estimate ${est.number}`
+                        }
+                        onClick={() => {
+                          setPortalNotice('')
+                          setSelectedEstimateRef(est.ref)
+                        }}
                       >
                         {est.status === 'sent' ? 'Review & respond' : 'View'}
                       </Button>
@@ -642,7 +685,6 @@ export function ClientPortal({
             <div className="portal-list">
               {openInvoices.map((inv) => {
                 const idx = portal.invoices.indexOf(inv)
-                const key = `${inv.number}-${idx}`
                 const hydrated = hydratedInvoices[idx]
                 const display = invoiceDisplayStatus(hydrated, portal.today)
                 const summary = invoicePaymentSummary(hydrated)
@@ -650,7 +692,7 @@ export function ClientPortal({
                 const payHost = payHref ? paymentUrlHost(payHref) : ''
                 const showPay = !!payHref && summary.state !== 'paid' && summary.balanceDueCents > 0
                 return (
-                  <div key={key} className="portal-row">
+                  <div key={inv.number} className="portal-row">
                     <div className="portal-row-main">
                       <div className="row wrap">
                         <strong>{inv.number}</strong>
@@ -674,12 +716,25 @@ export function ClientPortal({
                     </div>
                     <div className="row actions wrap">
                       {showPay && (
-                        <a className="btn primary" href={payHref} target="_blank" rel="noopener noreferrer">
+                        <a
+                          className="btn primary"
+                          href={payHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label={`Pay invoice ${inv.number}`}
+                        >
                           Pay invoice
                           <ExternalLink size={15} aria-hidden />
                         </a>
                       )}
-                      <Button className="btn" onClick={() => setSelectedInvoiceKey(key)}>
+                      <Button
+                        className="btn"
+                        aria-label={`View invoice ${inv.number}`}
+                        onClick={() => {
+                          setPortalNotice('')
+                          setSelectedInvoiceNumber(inv.number)
+                        }}
+                      >
                         <Eye size={15} aria-hidden />
                         View
                       </Button>
@@ -700,10 +755,9 @@ export function ClientPortal({
             <div className="portal-list">
               {paidInvoices.map((inv) => {
                 const idx = portal.invoices.indexOf(inv)
-                const key = `${inv.number}-${idx}`
                 const hydrated = hydratedInvoices[idx]
                 return (
-                  <div key={key} className="portal-row">
+                  <div key={inv.number} className="portal-row">
                     <div className="portal-row-main">
                       <div className="row wrap">
                         <strong>{inv.number}</strong>
@@ -718,7 +772,14 @@ export function ClientPortal({
                       <strong>{money(inv.amountCents, inv.currency)}</strong>
                     </div>
                     <div className="row actions wrap">
-                      <Button className="btn" onClick={() => setSelectedInvoiceKey(key)}>
+                      <Button
+                        className="btn"
+                        aria-label={`View invoice ${inv.number}`}
+                        onClick={() => {
+                          setPortalNotice('')
+                          setSelectedInvoiceNumber(inv.number)
+                        }}
+                      >
                         <Eye size={15} aria-hidden />
                         View
                       </Button>
@@ -739,6 +800,7 @@ export function ClientPortal({
           logos={portal.logos}
           today={portal.today}
           onPortalUpdated={onPortalUpdated}
+          onPortalNotice={setPortalNotice}
           close={() => setSelectedEstimateRef(null)}
         />
       )}
@@ -747,7 +809,7 @@ export function ClientPortal({
           invoice={selectedInvoice}
           logos={portal.logos}
           today={portal.today}
-          close={() => setSelectedInvoiceKey(null)}
+          close={() => setSelectedInvoiceNumber(null)}
         />
       )}
     </>

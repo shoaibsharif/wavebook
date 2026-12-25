@@ -207,12 +207,12 @@ export function BillingSettings() {
     let remindersPayload: { enabled: boolean; daysAfterDue: number[]; sendHourLocal: number } | undefined
     if (emailConfigured) {
       const parsedDays = parseReminderDays(reminderDaysText)
-      if (!parsedDays) {
+      if (remindersEnabled && !parsedDays) {
         throw Error('Enter 1 to 3 unique reminder day offsets between 1 and 90, separated by commas.')
       }
       remindersPayload = {
         enabled: remindersEnabled,
-        daysAfterDue: parsedDays,
+        daysAfterDue: parsedDays ?? state.billing.reminders.daysAfterDue,
         sendHourLocal: Number(reminderSendHour),
       }
     }
@@ -495,7 +495,7 @@ export function BillingSettings() {
                       />
                     </div>
                     <p className="small">
-                      {state.billing.reminders.activeFrom
+                      {state.billing.reminders.enabled && state.billing.reminders.activeFrom
                         ? `Active for reminder dates on or after ${state.billing.reminders.activeFrom}. Older overdue invoices are skipped.`
                         : 'Only reminder dates falling on or after today will send so older invoices are never emailed.'}
                     </p>

@@ -952,7 +952,7 @@ textarea.paper-field {
   font-weight: 600;
   color: var(--sub);
 }
-.portal-kpis dd {
+.portal-kpis dd:not(.small) {
   margin-top: 6px;
   font-size: clamp(20px, 2.2vw, 28px);
   font-weight: 700;
@@ -961,10 +961,10 @@ textarea.paper-field {
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
-.portal-kpis .portal-kpi-overdue dd {
+.portal-kpis .portal-kpi-overdue dd:not(.small) {
   color: #aa3432;
 }
-.portal-kpis .small {
+.portal-kpis dd.small {
   margin-top: 4px;
 }
 .portal-list {

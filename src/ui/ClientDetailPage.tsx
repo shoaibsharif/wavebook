@@ -398,7 +398,7 @@ export function ClientDetailPage({ clientId }: { clientId: string }) {
         </div>
       </dl>
 
-      <ClientPortalPanel client={client} />
+      <ClientPortalPanel key={client.id} client={client} />
 
       <section className="panel inset stack">
         <div className="row between wrap">

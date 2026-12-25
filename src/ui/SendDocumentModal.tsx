@@ -10,7 +10,6 @@ import {
   buildMailtoHref,
   formatFromHeader,
   isValidBareEmail,
-  MAX_MAILTO_LENGTH,
 } from '../lib/email'
 import { resolveInvoicePaymentUrl } from '../lib/invoice'
 import type { EmailDelivery, Estimate, Invoice } from '../lib/types'
@@ -103,7 +102,8 @@ export function SendDocumentModal(props: SendDocumentProps) {
   const [body, setBody] = useState(initialDraft.body)
   const [mintedUrl, setMintedUrl] = useState('')
   const [copiedMessage, setCopiedMessage] = useState(false)
-  const [openedMailApp, setOpenedMailApp] = useState(false)
+  const [copyError, setCopyError] = useState('')
+  const [promptMarkSent, setPromptMarkSent] = useState(false)
   const [markedSent, setMarkedSent] = useState(false)
 
   // Direct email state (opt-in Resend)
@@ -118,20 +118,33 @@ export function SendDocumentModal(props: SendDocumentProps) {
   const directReady = emailConfigured && isValidBareEmail(effectiveFrom)
 
   const mailto = useMemo(() => buildMailtoHref({ to: to.trim(), subject, body }), [to, subject, body])
-  const needsMarkSent = props.kind === 'invoice' ? !props.invoice.sentAt : props.estimate.status === 'draft'
+  // P3-N2: Estimates only open SendDocumentModal when already sent; invoices may still be unsent.
+  const needsMarkSent = props.kind === 'invoice' && !props.invoice.sentAt
 
-  function updateField(setter: (v: string) => void, value: string) {
-    setter(value)
+  function resetSendAttempt() {
     setRequestId(crypto.randomUUID())
     setRetryable(false)
     setSendError('')
     setSentNotice('')
   }
 
-  function insertLinkIntoBody(url: string) {
+  function updateField(setter: (v: string) => void, value: string) {
+    setter(value)
+    resetSendAttempt()
+  }
+
+  // P3-S2: Use functional setBody and replace the previously minted link instead of stacking two links.
+  function insertLinkIntoBody(url: string, previousUrl: string) {
     const label = props.kind === 'invoice' ? `View invoice: ${url}` : `Review estimate: ${url}`
-    const next = body.includes(url) ? body : body.replace(/^([^\n]+\n\n)/, `$1${label}\n\n`)
-    updateField(setBody, next === body ? `${label}\n\n${body}` : next)
+    setBody((prev) => {
+      if (previousUrl && prev.includes(previousUrl)) {
+        return prev.replaceAll(previousUrl, url)
+      }
+      if (prev.includes(url)) return prev
+      const replaced = prev.replace(/^([^\n]+\n\n)/, `$1${label}\n\n`)
+      return replaced === prev ? `${label}\n\n${prev}` : replaced
+    })
+    resetSendAttempt()
   }
 
   async function mintAndInsertLink() {
@@ -144,6 +157,7 @@ export function SendDocumentModal(props: SendDocumentProps) {
     ) {
       return
     }
+    const previousUrl = mintedUrl
     const result =
       props.kind === 'invoice'
         ? await run({ op: 'invoiceLink', id: docId })
@@ -151,31 +165,27 @@ export function SendDocumentModal(props: SendDocumentProps) {
     const prefix = props.kind === 'invoice' ? '/i/' : '/e/'
     const url = location.origin + prefix + result.token
     setMintedUrl(url)
-    insertLinkIntoBody(url)
+    insertLinkIntoBody(url, previousUrl)
   }
 
   async function copyMessage() {
     const formatted = `Subject: ${subject}\n\n${body}`
+    setCopyError('')
     try {
       await navigator.clipboard.writeText(formatted)
       setCopiedMessage(true)
+      setPromptMarkSent(true)
       setTimeout(() => setCopiedMessage(false), 2400)
     } catch {
-      // Clipboard may be unavailable in restricted contexts.
+      setCopyError('Could not copy to clipboard. Select and copy the message text manually.')
     }
   }
 
   async function confirmMarkSent() {
     if (props.kind === 'invoice') {
       await run({ op: 'markSent', id: props.invoice.id })
-    } else if (props.estimate.status === 'draft') {
-      await run({
-        op: 'sendEstimate',
-        id: props.estimate.id,
-        expectedRevision: props.estimate.revision,
-      })
+      setMarkedSent(true)
     }
-    setMarkedSent(true)
   }
 
   async function sendDirect() {
@@ -238,6 +248,7 @@ export function SendDocumentModal(props: SendDocumentProps) {
             className="field"
             type="email"
             required
+            disabled={sendBusy}
             placeholder="client@example.com"
             value={to}
             onValueChange={(v) => updateField(setTo, v)}
@@ -278,6 +289,7 @@ export function SendDocumentModal(props: SendDocumentProps) {
           <Input
             className="field"
             maxLength={200}
+            disabled={sendBusy}
             value={subject}
             onValueChange={(v) => updateField(setSubject, v)}
           />
@@ -289,6 +301,7 @@ export function SendDocumentModal(props: SendDocumentProps) {
             className="field"
             rows={7}
             maxLength={20000}
+            disabled={sendBusy}
             value={body}
             onValueChange={(v) => updateField(setBody, v)}
           />
@@ -296,8 +309,8 @@ export function SendDocumentModal(props: SendDocumentProps) {
 
         {mailto.tooLong && (
           <p className="small" role="status">
-            This message is over {MAX_MAILTO_LENGTH} characters, which some email apps truncate in mailto
-            links. Use Copy message to paste it cleanly.
+            This message is too long for some email apps in mailto links. Use Copy message to paste it
+            cleanly.
           </p>
         )}
 
@@ -316,6 +329,11 @@ export function SendDocumentModal(props: SendDocumentProps) {
         )}
 
         {error}
+        {copyError && (
+          <p className="warning" role="alert">
+            {copyError}
+          </p>
+        )}
         {sendError && (
           <p className="warning" role="alert">
             {sendError}
@@ -344,7 +362,7 @@ export function SendDocumentModal(props: SendDocumentProps) {
             <a
               className={directReady ? 'btn' : 'btn primary'}
               href={mailto.href}
-              onClick={() => setOpenedMailApp(true)}
+              onClick={() => setPromptMarkSent(true)}
             >
               <Mail size={16} aria-hidden />
               Open in email app
@@ -366,7 +384,7 @@ export function SendDocumentModal(props: SendDocumentProps) {
           </Button>
         </div>
 
-        {openedMailApp && needsMarkSent && !markedSent && !sentNotice && (
+        {promptMarkSent && needsMarkSent && !markedSent && !sentNotice && (
           <div className="summary-box row between wrap" role="status">
             <span>Did you send it?</span>
             <Button
