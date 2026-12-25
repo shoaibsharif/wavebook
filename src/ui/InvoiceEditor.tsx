@@ -145,6 +145,9 @@ function Editor({ invoice, onDone }: { invoice: Invoice; onDone?: () => void }) 
   const props = { doc: live, update, design, logo }
   async function save() {
     if (!draft) return revision
+    const expenseIdsChanged =
+      current.expenseIds.length !== invoice.expenseIds.length ||
+      current.expenseIds.some((expId, idx) => expId !== invoice.expenseIds[idx])
     await run({
       op: 'editDraft',
       id,
@@ -154,7 +157,7 @@ function Editor({ invoice, onDone }: { invoice: Invoice; onDone?: () => void }) 
       business,
       details,
       design: d,
-      ...(current.expenseIds.length !== invoice.expenseIds.length ? { expenseIds: current.expenseIds } : {}),
+      ...(expenseIdsChanged ? { expenseIds: current.expenseIds } : {}),
     })
     setDraft(undefined)
     return revision + 1
@@ -647,7 +650,11 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
               <p className="small">
                 {expenseIds.length} {expenseIds.length === 1 ? 'expense' : 'expenses'} locked to this invoice.
               </p>
-              <Link className="text-link" to="/expenses" search={{ status: 'billed' }}>
+              <Link
+                className="text-link"
+                to="/expenses"
+                search={{ status: 'billed', ...(invoice.clientId ? { clientId: invoice.clientId } : {}) }}
+              >
                 View billed expenses
               </Link>
             </section>

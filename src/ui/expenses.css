@@ -21,13 +21,12 @@
   gap: 12px;
   align-items: end;
 }
-.expense-locked-select {
-  opacity: 0.65;
-  pointer-events: none;
-}
 .expense-disabled-choice {
   opacity: 0.55;
   cursor: default;
+}
+.expenses-mobile-select {
+  display: none;
 }
 .expense-receipt-link {
   display: inline-flex;
@@ -95,6 +94,11 @@
   .expense-mileage-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+  .expenses-mobile-select {
+    display: flex;
+    padding: 10px 16px;
+    border-top: 1px solid var(--line);
+  }
   .expenses-table {
     min-width: 0;
   }
@@ -104,15 +108,11 @@
     display: block;
   }
   .expenses-table thead {
-    position: absolute;
-    clip-path: inset(50%);
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
+    display: none;
   }
   .expenses-table tbody tr {
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(0, 1fr) fit-content(45%);
     gap: 5px 10px;
     padding: 14px 16px;
     align-items: start;
@@ -131,6 +131,7 @@
     grid-column: 2;
     grid-row: 1;
     width: auto;
+    overflow-wrap: anywhere;
   }
   .expenses-table td.col-amount {
     grid-column: 3;
@@ -147,6 +148,7 @@
     grid-column: 3;
     grid-row: 2;
     text-align: right;
+    overflow-wrap: anywhere;
   }
   .expenses-table td.col-category {
     grid-column: 2;

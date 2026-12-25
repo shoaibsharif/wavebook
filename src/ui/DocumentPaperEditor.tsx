@@ -291,7 +291,7 @@ function LineEditor({
                       {isExpenseLine && (
                         <Button
                           className="text-link line-remove-expense"
-                          aria-label={'Remove expense from invoice (line ' + n + ')'}
+                          aria-label={'Remove from invoice, line ' + n}
                           onClick={() => remove(line)}
                         >
                           Remove from invoice

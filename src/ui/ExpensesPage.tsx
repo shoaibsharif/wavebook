@@ -16,6 +16,7 @@ import {
   canInvoiceExpense,
   EXPENSE_DISPLAY_STATUS_LABELS,
   expenseDisplayStatus,
+  expenseInvoiceLabel,
   expenseLookup,
   expenseStatus,
   filterExpenses,
@@ -181,7 +182,7 @@ export function ExpensesPage({
           csvTextCell(e.mileage ? formatMileageSummary(e.mileage, e.currency) : ''),
           csvTextCell(e.receiptRef),
           csvTextCell(display),
-          csvTextCell(invoice ? invoice.number || invoice.design.customNumber || 'Draft' : ''),
+          csvTextCell(invoice ? expenseInvoiceLabel(invoice) : ''),
           csvTextCell(e.currency),
           csvNumberCell((e.taxCents / 100).toFixed(2)),
           csvNumberCell((e.amountCents / 100).toFixed(2)),
@@ -204,7 +205,7 @@ export function ExpensesPage({
     },
     {
       key: 'billed',
-      label: 'Billed',
+      label: 'On invoice',
       className: 'paid',
       items: baseFiltered.filter((e) => expenseStatus(e) === 'billed'),
     },
@@ -314,7 +315,11 @@ export function ExpensesPage({
                   selected[0].currency,
                 )}
               </strong>
-              {!selectionCheck.ok && <div className="small">{selectionCheck.reason}</div>}
+              {!selectionCheck.ok && (
+                <div id="expense-selection-reason" role="status" className="small">
+                  {selectionCheck.reason}
+                </div>
+              )}
             </div>
             <div className="row actions wrap">
               <Button className="btn" onClick={() => setSelectedIds(new Set())}>
@@ -323,6 +328,7 @@ export function ExpensesPage({
               <Button
                 className="btn primary"
                 disabled={!selectionCheck.ok}
+                aria-describedby={!selectionCheck.ok ? 'expense-selection-reason' : undefined}
                 onClick={() => setInvoicingExpenses(selected)}
               >
                 Generate invoice for selected
@@ -333,10 +339,29 @@ export function ExpensesPage({
 
         {visible.length ? (
           <div className="time-scroll">
-            <table className="time-table expenses-table">
-              <thead>
-                <tr>
-                  <th className="col-select" scope="col">
+            {eligible.length > 0 && (
+              <div className="expenses-mobile-select row between">
+                <label className="choice">
+                  <Checkbox
+                    className="wb-checkbox"
+                    aria-label="Select all eligible billable expenses"
+                    checked={allSelected || (selected.length > 0 ? 'indeterminate' : false)}
+                    onCheckedChange={(next) =>
+                      setSelectedIds(new Set(next === true ? eligible.map((e) => e.id) : []))
+                    }
+                  >
+                    <CheckboxIndicator>
+                      {selected.length > 0 && !allSelected ? <Minus size={15} /> : <Check size={15} />}
+                    </CheckboxIndicator>
+                  </Checkbox>
+                  <span>Select all eligible ({eligible.length})</span>
+                </label>
+              </div>
+            )}
+            <table className="time-table expenses-table" role="table">
+              <thead role="rowgroup">
+                <tr role="row">
+                  <th className="col-select" scope="col" role="columnheader">
                     <Checkbox
                       className="wb-checkbox"
                       aria-label="Select all eligible billable expenses"
@@ -351,31 +376,40 @@ export function ExpensesPage({
                       </CheckboxIndicator>
                     </Checkbox>
                   </th>
-                  <th scope="col">Date</th>
-                  <th scope="col">Vendor / Details</th>
-                  <th scope="col">Category</th>
-                  <th scope="col">Client</th>
-                  <th scope="col">Status</th>
-                  <th scope="col" className="col-amount">
+                  <th scope="col" role="columnheader">
+                    Date
+                  </th>
+                  <th scope="col" role="columnheader">
+                    Vendor / Details
+                  </th>
+                  <th scope="col" role="columnheader">
+                    Category
+                  </th>
+                  <th scope="col" role="columnheader">
+                    Client
+                  </th>
+                  <th scope="col" role="columnheader">
+                    Status
+                  </th>
+                  <th scope="col" className="col-amount" role="columnheader">
                     Amount
                   </th>
-                  <th scope="col" className="col-actions">
+                  <th scope="col" className="col-actions" role="columnheader">
                     Actions
                   </th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody role="rowgroup">
                 {visible.map((expense) => {
                   const { client, project, invoice } = lookup(expense)
                   const display = expenseDisplayStatus(expense, invoiceStatusMap)
-                  const badgeClass =
-                    display === 'billed' ? 'billed' : display === 'on-draft' ? 'on-draft' : display
-                  const invoiceLabel = invoice ? invoice.number || invoice.design.customNumber || 'Draft' : ''
+                  const badgeClass = display
+                  const invoiceLabel = invoice ? expenseInvoiceLabel(invoice) : ''
                   const locked = !!expense.invoiceId
                   const receiptIsUrl = isSafeHttpsUrl(expense.receiptRef)
                   return (
-                    <tr key={expense.id}>
-                      <td className="col-select">
+                    <tr key={expense.id} role="row">
+                      <td className="col-select" role="cell">
                         <Checkbox
                           className="wb-checkbox"
                           aria-label={`Select ${expense.vendor} on ${expense.date}`}
@@ -393,8 +427,10 @@ export function ExpensesPage({
                           </CheckboxIndicator>
                         </Checkbox>
                       </td>
-                      <td className="col-date">{dateLabel(expense.date, dateStyle)}</td>
-                      <td className="col-vendor">
+                      <td className="col-date" role="cell">
+                        {dateLabel(expense.date, dateStyle)}
+                      </td>
+                      <td className="col-vendor" role="cell">
                         <strong>{expense.vendor}</strong>
                         {expense.mileage && (
                           <div className="small">
@@ -419,12 +455,14 @@ export function ExpensesPage({
                           </div>
                         )}
                       </td>
-                      <td className="col-category">{expense.category}</td>
-                      <td className="col-client">
+                      <td className="col-category" role="cell">
+                        {expense.category}
+                      </td>
+                      <td className="col-client" role="cell">
                         <span>{client?.name ?? 'Overhead'}</span>
                         {project && <div className="small">{project.name}</div>}
                       </td>
-                      <td className="col-status">
+                      <td className="col-status" role="cell">
                         <span className={'badge ' + badgeClass}>
                           {EXPENSE_DISPLAY_STATUS_LABELS[display]}
                         </span>
@@ -440,13 +478,13 @@ export function ExpensesPage({
                           </div>
                         )}
                       </td>
-                      <td className="col-amount">
+                      <td className="col-amount" role="cell">
                         <strong>{money(expense.amountCents, expense.currency)}</strong>
                         {expense.taxCents > 0 && (
                           <div className="small">Incl. {money(expense.taxCents, expense.currency)} tax</div>
                         )}
                       </td>
-                      <td className="col-actions">
+                      <td className="col-actions" role="cell">
                         <div className="row actions">
                           {locked && (
                             <span className="small row" title="Billing fields locked while on an invoice">
@@ -455,7 +493,7 @@ export function ExpensesPage({
                           )}
                           <Button
                             className="icon"
-                            aria-label={'Edit ' + expense.vendor}
+                            aria-label={`Edit ${expense.vendor} on ${expense.date}`}
                             title={locked ? 'Edit bookkeeping metadata' : 'Edit expense'}
                             onClick={() => setModal(expense)}
                           >
@@ -464,7 +502,7 @@ export function ExpensesPage({
                           <Button
                             className="icon invoice-delete"
                             disabled={busy || locked}
-                            aria-label={'Delete ' + expense.vendor}
+                            aria-label={`Delete ${expense.vendor} on ${expense.date}`}
                             title={
                               locked ? 'Remove from invoice before deleting this expense' : 'Delete expense'
                             }
@@ -478,16 +516,18 @@ export function ExpensesPage({
                   )
                 })}
               </tbody>
-              <tfoot>
-                <tr>
-                  <th colSpan={6} scope="row">
+              <tfoot role="rowgroup">
+                <tr role="row">
+                  <th colSpan={6} scope="row" role="rowheader">
                     Total ({visible.length} {visible.length === 1 ? 'expense' : 'expenses'})
                     {totalVisibleTax > 0 && (
                       <span className="small"> · Incl. {money(totalVisibleTax, currency)} tax</span>
                     )}
                   </th>
-                  <td className="col-amount">{money(totalVisibleAmount, currency)}</td>
-                  <td />
+                  <td className="col-amount" role="cell">
+                    {money(totalVisibleAmount, currency)}
+                  </td>
+                  <td role="cell" />
                 </tr>
               </tfoot>
             </table>
@@ -527,10 +567,8 @@ export function ExpensesPage({
           selected={[]}
           selectedExpenses={invoicingExpenses}
           lookup={entryLookup(state)}
-          close={() => {
-            setInvoicingExpenses(undefined)
-            setSelectedIds(new Set())
-          }}
+          onCreated={() => setSelectedIds(new Set())}
+          close={() => setInvoicingExpenses(undefined)}
         />
       )}
     </>

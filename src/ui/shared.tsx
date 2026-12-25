@@ -28,17 +28,20 @@ export function Checkbox({
   onChange,
   name,
   required,
+  disabled,
 }: {
   checked?: boolean
   onChange?: (selected: boolean) => void
   name?: string
   required?: boolean
+  disabled?: boolean
 }) {
   return (
     <Control
       className="wb-checkbox"
       name={name}
       required={required}
+      disabled={disabled}
       checked={checked}
       onCheckedChange={(next) => onChange?.(next === true)}
     >

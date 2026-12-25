@@ -74,7 +74,9 @@ export function WorkspaceLayout({ status, state }: { status: Owner; state: Works
         <nav aria-label="Workspace">
           <Link to="/clients">Clients</Link>
           <Link to="/time-tracking" aria-label="Time tracking">
-            Time<span className="nav-tail"> tracking</span>
+            <span>
+              Time<span className="nav-tail"> tracking</span>
+            </span>
           </Link>
           <Link to="/expenses">Expenses</Link>
           <Link to="/invoices">Invoices</Link>
@@ -115,24 +117,27 @@ export function SelectField<T extends string>({
   value,
   options,
   onChange,
+  disabled,
 }: {
   label: string
   value: T
   options: Record<T, string>
   onChange: (value: T) => void
+  disabled?: boolean
 }) {
   const items = (Object.keys(options) as T[]).map((key) => ({ value: key, label: options[key] }))
   return (
     <Select<T>
       items={items}
       value={value}
+      disabled={disabled}
       onValueChange={(next) => {
         if (next !== null) onChange(next)
       }}
     >
       <div className="select-field">
         <SelectLabel>{label}</SelectLabel>
-        <SelectTrigger className="field row between">
+        <SelectTrigger className="field row between" disabled={disabled}>
           <SelectValue />
           <ChevronDown size={17} />
         </SelectTrigger>

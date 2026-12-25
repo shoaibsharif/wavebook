@@ -11,6 +11,7 @@ import {
   expenseStatus,
   expenseToLine,
   filterExpenses,
+  filterReviewExpenses,
   formatMileageDistance,
   formatMileageRate,
   formatMileageSummary,
@@ -19,6 +20,7 @@ import {
   parseMileageDistanceHundredths,
   parseMileageRateMills,
   parseMoneyCents,
+  resolveInvoiceModalClientId,
 } from '../src/lib/expense'
 import type { Expense } from '../src/lib/types'
 import { client, project } from './fixtures'
@@ -209,5 +211,26 @@ test('status, display status, canInvoiceExpense, and filterExpenses work cleanly
   assert.deepEqual(
     filterExpenses(list, lookup, { q: 'cloudflare' }).map((e) => e.id),
     ['exp-ov'],
+  )
+
+  // P5-B1: null-client (Internal) selected time resolves to null (opens Review), NOT undefined (Choose client).
+  assert.equal(resolveInvoiceModalClientId([{ clientId: null }]), null)
+  assert.equal(resolveInvoiceModalClientId([{ clientId: 'c1' }], [{ clientId: 'c2' }]), 'c1')
+  assert.equal(resolveInvoiceModalClientId([], [{ clientId: 'c2' }]), 'c2')
+  assert.equal(resolveInvoiceModalClientId([], []), undefined)
+
+  // P5-B2: preselected expenses stay visible in Review even when user narrows date range.
+  const narrowed = filterReviewExpenses(
+    [
+      { id: 'exp-old', date: '2026-01-15' },
+      { id: 'exp-in', date: '2026-06-15' },
+      { id: 'exp-other-old', date: '2026-01-20' },
+    ],
+    { start: '2026-06-01', end: '2026-06-30' },
+    new Set(['exp-old']),
+  )
+  assert.deepEqual(
+    narrowed.map((e) => e.id),
+    ['exp-old', 'exp-in'],
   )
 })

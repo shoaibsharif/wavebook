@@ -31,14 +31,22 @@ export type ExpenseDisplayStatus = 'unbilled' | 'on-draft' | 'billed' | 'non-bil
 export const EXPENSE_STATUS_LABELS: Record<ExpenseStatus, string> = {
   unbilled: 'Unbilled',
   billed: 'Billed',
-  'non-billable': 'Non-Billable',
+  'non-billable': 'Non-billable',
 }
 
 export const EXPENSE_DISPLAY_STATUS_LABELS: Record<ExpenseDisplayStatus, string> = {
   unbilled: 'Unbilled',
   'on-draft': 'On draft',
   billed: 'Billed',
-  'non-billable': 'Non-Billable',
+  'non-billable': 'Non-billable',
+}
+
+export function expenseInvoiceLabel(
+  invoice?: Pick<Invoice, 'number' | 'design'>,
+  fallback = 'Draft',
+): string {
+  if (!invoice) return fallback
+  return invoice.number || invoice.design.customNumber || fallback
 }
 
 /**
@@ -267,4 +275,23 @@ export function filterExpenses(
       ].some((value) => value?.toLowerCase().includes(query))
     })
     .sort((a, b) => b.date.localeCompare(a.date))
+}
+
+export function resolveInvoiceModalClientId(
+  selected: { clientId: string | null }[],
+  selectedExpenses: { clientId: string | null }[] = [],
+): string | null | undefined {
+  return selected.length ? selected[0].clientId : selectedExpenses[0]?.clientId
+}
+
+export function filterReviewExpenses<T extends Pick<Expense, 'id' | 'date'>>(
+  expenses: T[],
+  range: { start: string; end: string },
+  preselectedExpenseIds?: Set<string>,
+): T[] {
+  return expenses.filter(
+    (e) =>
+      preselectedExpenseIds?.has(e.id) ||
+      ((!range.start || e.date >= range.start) && (!range.end || e.date <= range.end)),
+  )
 }

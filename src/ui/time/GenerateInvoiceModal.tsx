@@ -4,8 +4,20 @@ import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
 import { Radio, RadioGroup, RadioIndicator } from '@ui-sdk/react/radio'
 import { rangePreset } from '../../lib/date-ranges'
-import { buildExpenseInvoiceLines, canInvoiceExpense, formatMileageSummary } from '../../lib/expense'
-import { buildInitialDesign, computeInvoiceBreakdown, computeLineCents, money } from '../../lib/invoice'
+import {
+  buildExpenseInvoiceLines,
+  canInvoiceExpense,
+  filterReviewExpenses,
+  formatMileageSummary,
+  resolveInvoiceModalClientId,
+} from '../../lib/expense'
+import {
+  buildInitialDesign,
+  computeInvoiceBreakdown,
+  computeLineCents,
+  isLineTaxable,
+  money,
+} from '../../lib/invoice'
 import { buildTimeInvoiceLines, formatHMM } from '../../lib/time'
 import type { Client, Expense, TimeEntry, TimeInvoiceFormat } from '../../lib/types'
 import { Modal } from '../Account'
@@ -19,12 +31,13 @@ type Props = {
   selected: TimeEntry[]
   selectedExpenses?: Expense[]
   lookup: Lookup
+  onCreated?: () => void
   close: () => void
 }
 
-export function GenerateInvoiceModal({ selected, selectedExpenses = [], lookup, close }: Props) {
+export function GenerateInvoiceModal({ selected, selectedExpenses = [], lookup, onCreated, close }: Props) {
   const { state } = useWorkspace()
-  const preselectedClientId = selected[0]?.clientId ?? selectedExpenses[0]?.clientId
+  const preselectedClientId = resolveInvoiceModalClientId(selected, selectedExpenses)
   const [clientId, setClientId] = useState<string | null | undefined>(preselectedClientId)
   const [query, setQuery] = useState('')
   const [choice, setChoice] = useState('')
@@ -50,17 +63,14 @@ export function GenerateInvoiceModal({ selected, selectedExpenses = [], lookup, 
       <Modal title="Review unbilled work" onClose={close}>
         <Review
           client={client}
-          entries={
-            hasPreselectedExpenses && !hasPreselectedTime
-              ? eligibleTime.filter((e) => e.clientId === clientId)
-              : eligibleTime.filter((e) => e.clientId === clientId)
-          }
+          entries={eligibleTime.filter((e) => e.clientId === clientId)}
           expenses={matchingExpenses}
           mismatchedExpenses={mismatchedExpenses}
           preselectedTimeOnly={hasPreselectedTime && !hasPreselectedExpenses}
           preselectedExpenseIds={hasPreselectedExpenses ? expenseIds : undefined}
           defaultIncludeTime={hasPreselectedTime || !hasPreselectedExpenses}
           lookup={lookup}
+          onCreated={onCreated}
           close={close}
           back={lockedToSelection ? undefined : () => setClientId(undefined)}
         />
@@ -70,6 +80,7 @@ export function GenerateInvoiceModal({ selected, selectedExpenses = [], lookup, 
 
   const clientCurrencyById = new Map(state.clients.map((c) => [c.id, c.currency]))
   const summaries = new Map<string, { minutes: number; expenseCount: number; cents: number }>()
+  const mismatchedCounts = new Map<string, number>()
   for (const entry of eligibleTime) {
     if (!entry.clientId) continue
     const summary = summaries.get(entry.clientId) ?? { minutes: 0, expenseCount: 0, cents: 0 }
@@ -80,7 +91,10 @@ export function GenerateInvoiceModal({ selected, selectedExpenses = [], lookup, 
   for (const exp of eligibleExpenses) {
     if (!exp.clientId) continue
     const currency = clientCurrencyById.get(exp.clientId)
-    if (currency && exp.currency !== currency) continue
+    if (currency && exp.currency !== currency) {
+      mismatchedCounts.set(exp.clientId, (mismatchedCounts.get(exp.clientId) ?? 0) + 1)
+      continue
+    }
     const summary = summaries.get(exp.clientId) ?? { minutes: 0, expenseCount: 0, cents: 0 }
     summary.expenseCount += 1
     summary.cents += exp.amountCents
@@ -112,6 +126,7 @@ export function GenerateInvoiceModal({ selected, selectedExpenses = [], lookup, 
         >
           {clients.map((client) => {
             const summary = summaries.get(client.id)
+            const mismatched = mismatchedCounts.get(client.id) ?? 0
             const parts: string[] = []
             if (summary?.minutes) parts.push(formatHMM(summary.minutes))
             if (summary?.expenseCount) {
@@ -119,6 +134,9 @@ export function GenerateInvoiceModal({ selected, selectedExpenses = [], lookup, 
             }
             if (!parts.length) parts.push('0:00')
             parts.push(money(summary?.cents ?? 0, client.currency))
+            if (mismatched > 0) {
+              parts.push(`${mismatched} other currency`)
+            }
             return (
               <label className="list" key={client.id}>
                 <Radio className="client-radio" value={client.id} disabled={!summary}>
@@ -170,6 +188,7 @@ function Review({
   preselectedExpenseIds,
   defaultIncludeTime,
   lookup,
+  onCreated,
   close,
   back,
 }: {
@@ -181,6 +200,7 @@ function Review({
   preselectedExpenseIds?: Set<string>
   defaultIncludeTime: boolean
   lookup: Lookup
+  onCreated?: () => void
   close: () => void
   back?: () => void
 }) {
@@ -210,16 +230,17 @@ function Review({
   const inRangeTime = entries.filter(
     (e) => (!range.start || e.date >= range.start) && (!range.end || e.date <= range.end),
   )
-  const inRangeExpenses = expenses.filter(
-    (e) => (!range.start || e.date >= range.start) && (!range.end || e.date <= range.end),
-  )
+  const inRangeExpenses = filterReviewExpenses(expenses, range, preselectedExpenseIds)
   const projects = new Map(inRangeTime.map((e) => [e.projectId, lookup(e).project?.name ?? 'No project']))
   const chosenTime = includeTime ? inRangeTime.filter((e) => !excludedProjects.has(e.projectId)) : []
   const chosenExpenses = inRangeExpenses.filter((e) => selectedExpenses.has(e.id))
 
   const invalidRate =
-    !!rate && (!/^(?:\d+|\d*\.\d{1,2})$/.test(rate) || Number(rate) <= 0 || Number(rate) > 10000000)
-  const explicitRateCents = rate && !invalidRate ? Math.round(Number(rate) * 100) : undefined
+    chosenTime.length > 0 &&
+    !!rate &&
+    (!/^(?:\d+|\d*\.\d{1,2})$/.test(rate) || Number(rate) <= 0 || Number(rate) > 10000000)
+  const explicitRateCents =
+    chosenTime.length > 0 && rate && !invalidRate ? Math.round(Number(rate) * 100) : undefined
 
   const timeLines = buildTimeInvoiceLines(format, chosenTime, { ...state, explicitRateCents })
   const expenseLines = buildExpenseInvoiceLines(chosenExpenses, {
@@ -243,6 +264,7 @@ function Review({
       ...(chosenTime.length ? { entryIds: chosenTime.map((e) => e.id), format, explicitRateCents } : {}),
       ...(chosenExpenses.length ? { expenseIds: chosenExpenses.map((e) => e.id), expenseRevisions } : {}),
     })
+    onCreated?.()
     close()
     await navigate({ to: '/invoices/$invoiceId', params: { invoiceId: id } })
   }
@@ -327,7 +349,7 @@ function Review({
           <div className="expense-checklist">
             {inRangeExpenses.map((exp) => (
               <label className="expense-check-row" key={exp.id}>
-                <div className="row top">
+                <span className="row top">
                   <Checkbox
                     checked={selectedExpenses.has(exp.id)}
                     onChange={(checked) => {
@@ -337,21 +359,21 @@ function Review({
                       setSelectedExpenses(next)
                     }}
                   />
-                  <div>
-                    <div>
+                  <span>
+                    <span style={{ display: 'block' }}>
                       {exp.category}: {exp.vendor}
-                    </div>
-                    <div className="small">
+                    </span>
+                    <span className="small" style={{ display: 'block' }}>
                       {exp.date}
                       {exp.mileage ? ' · ' + formatMileageSummary(exp.mileage, exp.currency) : ''}
-                    </div>
-                  </div>
-                </div>
+                    </span>
+                  </span>
+                </span>
                 <strong>{money(exp.amountCents, exp.currency)}</strong>
               </label>
             ))}
             {mismatchedExpenses.map((exp) => (
-              <div className="expense-check-row disabled" key={exp.id} aria-disabled="true">
+              <div className="expense-check-row disabled" key={exp.id}>
                 <div>
                   <div>
                     {exp.category}: {exp.vendor}
@@ -376,7 +398,9 @@ function Review({
             <div>
               <div>{line.title}</div>
               {line.kind === 'expense' ? (
-                <p className="small">Expense reimbursement{tax.rate > 0 ? ' · Non-taxable' : ''}</p>
+                <p className="small">
+                  Expense reimbursement{tax.rate > 0 && !isLineTaxable(line) ? ' · Non-taxable' : ''}
+                </p>
               ) : (
                 <>
                   {format === 'detailed' && line.description && <p className="small">{line.description}</p>}

@@ -6,6 +6,7 @@ import { LockKeyhole } from 'lucide-react'
 import {
   allExpenseCategories,
   computeMileageCents,
+  expenseInvoiceLabel,
   formatMileageDistance,
   formatMileageRateDecimal,
   formatMileageSummary,
@@ -57,10 +58,11 @@ export function ExpenseModal({ expense, close }: { expense?: Expense; close: () 
   const [unit, setUnit] = useState<MileageUnit>(expense?.mileage?.unit ?? state.billing.defaultMileageUnit)
   const [rateRaw, setRateRaw] = useState(() => {
     if (expense?.mileage) return formatMileageRateDecimal(expense.mileage.rateMills)
-    return state.billing.defaultMileageRateMills !== null
+    return state.billing.defaultMileageRateMills != null
       ? formatMileageRateDecimal(state.billing.defaultMileageRateMills)
       : ''
   })
+  const [rateTouched, setRateTouched] = useState(!!expense)
   const [currency, setCurrency] = useState(expense?.currency ?? state.billing.defaultCurrency)
   const [currencyTouched, setCurrencyTouched] = useState(!!expense)
   const [clientId, setClientId] = useState<string>(expense?.clientId ?? '')
@@ -118,6 +120,18 @@ export function ExpenseModal({ expense, close }: { expense?: Expense; close: () 
     }
   }
 
+  function syncDefaultMileageRate(nextUnit: MileageUnit, nextCurrency: string) {
+    if (rateTouched) return
+    const matchesDefault =
+      nextUnit === state.billing.defaultMileageUnit &&
+      nextCurrency.trim().toUpperCase() === state.billing.defaultCurrency
+    setRateRaw(
+      matchesDefault && state.billing.defaultMileageRateMills != null
+        ? formatMileageRateDecimal(state.billing.defaultMileageRateMills)
+        : '',
+    )
+  }
+
   function handleClientChange(nextClientId: string) {
     setClientId(nextClientId)
     setProjectId('')
@@ -126,7 +140,9 @@ export function ExpenseModal({ expense, close }: { expense?: Expense; close: () 
     }
     if (!currencyTouched) {
       const nextClient = state.clients.find((c) => c.id === nextClientId)
-      setCurrency(nextClient?.currency ?? state.billing.defaultCurrency)
+      const nextCurrency = nextClient?.currency ?? state.billing.defaultCurrency
+      setCurrency(nextCurrency)
+      syncDefaultMileageRate(unit, nextCurrency)
     }
   }
 
@@ -245,9 +261,9 @@ export function ExpenseModal({ expense, close }: { expense?: Expense; close: () 
           <div className="summary-box row top">
             <LockKeyhole size={16} style={{ marginTop: 2 }} />
             <span>
-              Attached to {claimedInvoice?.number || 'a draft invoice'}. You can update the date, vendor,
-              category, description, and receipt reference; billing fields are locked until removed from the
-              invoice.
+              Attached to {expenseInvoiceLabel(claimedInvoice, 'a draft invoice')}. You can update the date,
+              vendor, category, description, and receipt reference; billing fields are locked until removed
+              from the invoice.
             </span>
           </div>
         )}
@@ -366,9 +382,11 @@ export function ExpenseModal({ expense, close }: { expense?: Expense; close: () 
               <SelectField<MileageUnit>
                 label="Unit"
                 value={unit}
+                disabled={claimed}
                 options={{ mi: 'Miles (mi)', km: 'Kilometers (km)' }}
                 onChange={(next) => {
-                  if (!claimed) setUnit(next)
+                  setUnit(next)
+                  syncDefaultMileageRate(next, currency)
                 }}
               />
               <label>
@@ -378,9 +396,12 @@ export function ExpenseModal({ expense, close }: { expense?: Expense; close: () 
                   inputMode="decimal"
                   required
                   disabled={claimed}
-                  placeholder="e.g. 0.725"
+                  placeholder="e.g. 0.500"
                   value={rateRaw}
-                  onValueChange={setRateRaw}
+                  onValueChange={(v) => {
+                    setRateTouched(true)
+                    setRateRaw(v)
+                  }}
                 />
               </label>
               <label>
@@ -393,8 +414,10 @@ export function ExpenseModal({ expense, close }: { expense?: Expense; close: () 
                   disabled={claimed}
                   value={currency}
                   onValueChange={(v) => {
+                    const upper = v.toUpperCase()
                     setCurrencyTouched(true)
-                    setCurrency(v.toUpperCase())
+                    setCurrency(upper)
+                    syncDefaultMileageRate(unit, upper)
                   }}
                 />
               </label>
@@ -421,36 +444,25 @@ export function ExpenseModal({ expense, close }: { expense?: Expense; close: () 
         )}
 
         <div className="expense-grid">
-          <div className={claimed ? 'expense-locked-select' : undefined}>
-            <SelectField
-              label="Client"
-              value={clientId}
-              options={clientOptions}
-              onChange={(next) => {
-                if (!claimed) handleClientChange(next)
-              }}
-            />
-          </div>
-          <div className={!clientId || claimed ? 'expense-locked-select' : undefined}>
-            <SelectField
-              label="Project"
-              value={projectId}
-              options={projectOptions}
-              onChange={(next) => {
-                if (clientId && !claimed) setProjectId(next)
-              }}
-            />
-          </div>
+          <SelectField
+            label="Client"
+            value={clientId}
+            disabled={claimed}
+            options={clientOptions}
+            onChange={handleClientChange}
+          />
+          <SelectField
+            label="Project"
+            value={projectId}
+            disabled={claimed || !clientId}
+            options={projectOptions}
+            onChange={setProjectId}
+          />
         </div>
 
         <div>
           <label className={'choice' + (!clientId || claimed ? ' expense-disabled-choice' : '')}>
-            <Checkbox
-              checked={billable}
-              onChange={(checked) => {
-                if (clientId && !claimed) setBillable(checked)
-              }}
-            />
+            <Checkbox checked={billable} disabled={claimed || !clientId} onChange={setBillable} />
             Billable to client
           </label>
           {!clientId && (

@@ -5,8 +5,8 @@ import { ExpensesPage, type ExpenseSearch } from '../ui/ExpensesPage'
 const statuses = {
   all: 'All',
   unbilled: 'Unbilled',
-  billed: 'Billed',
-  'non-billable': 'Non-Billable',
+  billed: 'On invoice',
+  'non-billable': 'Non-billable',
 } as const
 
 function day(value: unknown) {
@@ -43,7 +43,7 @@ function Page() {
       change={(patch) =>
         void navigate({
           search: (prev) => ({ ...prev, ...patch }),
-          replace: 'q' in patch,
+          replace: Object.keys(patch).length === 1 && 'q' in patch,
           resetScroll: false,
         })
       }

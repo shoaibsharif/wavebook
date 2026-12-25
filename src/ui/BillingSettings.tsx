@@ -102,7 +102,7 @@ function billingFields({
     taxRate: String(defaultTaxRate),
     terms: String(defaultPaymentTermsDays),
     estimateValidDays: String(defaultEstimateValidDays),
-    mileageRate: defaultMileageRateMills === null ? '' : formatMileageRateDecimal(defaultMileageRateMills),
+    mileageRate: defaultMileageRateMills == null ? '' : formatMileageRateDecimal(defaultMileageRateMills),
   }
 }
 
@@ -302,16 +302,16 @@ export function BillingSettings() {
                 label="Default mileage unit"
                 options={{ mi: 'Miles (mi)', km: 'Kilometers (km)' }}
                 value={values.defaultMileageUnit}
-                onChange={(defaultMileageUnit) => change({ defaultMileageUnit })}
+                onChange={(defaultMileageUnit) => change({ defaultMileageUnit, mileageRate: '' })}
               />
               <label>
                 Default mileage rate ({values.defaultCurrency || 'USD'}/{values.defaultMileageUnit})
-                <Input {...field('mileageRate')} inputMode="decimal" placeholder="Unset (e.g. 0.725)" />
+                <Input {...field('mileageRate')} inputMode="decimal" placeholder="Optional (e.g. 0.500)" />
               </label>
             </div>
             <p className="small mt-2">
-              Optional. Enter up to three decimal places (for example 0.725 for 72.5¢/
-              {values.defaultMileageUnit}), or leave blank to enter a rate per trip.
+              Optional. Enter up to three decimal places per {values.defaultMileageUnit}, or leave blank to
+              enter a rate per trip.
             </p>
           </div>
           <div className="billing-section">

@@ -179,6 +179,10 @@ export function ClientDetailPage({ clientId }: { clientId: string }) {
     () => clientExpenses.filter((e) => canInvoiceExpense(e) && (!client || e.currency === client.currency)),
     [clientExpenses, client],
   )
+  const mismatchedUnbilledExpenses = useMemo(
+    () => clientExpenses.filter((e) => canInvoiceExpense(e) && !!client && e.currency !== client.currency),
+    [clientExpenses, client],
+  )
   const clientInvoices = useMemo(
     () => state.invoices.filter((i) => i.clientId === clientId).reverse(),
     [state.invoices, clientId],
@@ -361,6 +365,9 @@ export function ClientDetailPage({ clientId }: { clientId: string }) {
           <div className="row wrap actions">
             <Link className="text-link" to="/expenses" search={{ clientId: client.id }}>
               Expenses{clientExpenses.length > 0 ? ` (${clientExpenses.length})` : ''}
+              {mismatchedUnbilledExpenses.length > 0
+                ? ` · ${mismatchedUnbilledExpenses.length} other currency`
+                : ''}
             </Link>
             <Link className="text-link" to="/invoices/estimates" search={{ clientId: client.id }}>
               Estimates{estimateCount > 0 ? ` (${estimateCount})` : ''}
