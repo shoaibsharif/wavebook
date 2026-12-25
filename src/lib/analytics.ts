@@ -1,4 +1,12 @@
-import { daysBetweenIso } from './date-ranges'
+import { daysBetweenIso, priorDateRange } from './date-ranges'
+import {
+  EXPENSE_DISPLAY_STATUS_LABELS,
+  expenseDisplayStatus,
+  expenseLookup,
+  expenseStatus,
+  formatMileageSummary,
+  normalizeCategory,
+} from './expense'
 import {
   computeInvoiceBreakdown,
   computeInvoiceTotals,
@@ -42,6 +50,18 @@ export const REPORT_CATALOG = [
     description: 'Break down taxable sales and tax collected by rate and tax number.',
   },
   {
+    id: 'profit-and-loss',
+    group: 'Expenses and profit',
+    title: 'Profit & Loss',
+    description: 'Compare collected income against expenses and mileage by category.',
+  },
+  {
+    id: 'expense-details',
+    group: 'Expenses and profit',
+    title: 'Expense Details',
+    description: 'Review expenses, mileage, receipts, tax and billing status.',
+  },
+  {
     id: 'time-entry-details',
     group: 'Time tracking',
     title: 'Time Entry Details',
@@ -69,14 +89,24 @@ export type BusinessReportFilters = {
   currency: string
   status?: string
   billingStatus?: string
+  category?: string
+  compare?: 'prior'
   q?: string
 }
-export type BusinessReportRow = { key: string; cells: string[]; href?: string; invoiceId?: string }
+export type BusinessReportRow = {
+  key: string
+  cells: string[]
+  href?: string
+  invoiceId?: string
+  emphasis?: 'section' | 'subtotal'
+}
 export type BusinessReport = {
   kind: BusinessReportKind
   title: string
   companyName: string
   periodLabel: string
+  subtitleNote?: string
+  footnote?: string
   currency: string
   availableCurrencies: string[]
   summary: { label: string; value: string }[]
@@ -99,7 +129,7 @@ const linkedRow = (invoice: Invoice, cells: string[], key = invoice.id): Busines
   cells,
 })
 
-function inRange(date: string, { from, to }: BusinessReportFilters) {
+function inRange(date: string, { from, to }: { from: string; to: string }) {
   return (!from || date >= from) && (!to || (!!date && date <= to))
 }
 
@@ -110,7 +140,7 @@ function period({ from, to }: BusinessReportFilters) {
   return 'All time'
 }
 
-type Table = Pick<BusinessReport, 'summary' | 'columns' | 'rows' | 'totalsRow'>
+type Table = Pick<BusinessReport, 'summary' | 'columns' | 'rows' | 'totalsRow' | 'subtitleNote' | 'footnote'>
 type Money = (cents: number) => string
 
 function revenue(invoices: Invoice[], money: Money): Table {
@@ -419,6 +449,341 @@ function timeDetails(
   }
 }
 
+type PnlPeriodSummary = {
+  incomeCents: number
+  incomeCount: number
+  categories: Map<string, { label: string; count: number; amountCents: number }>
+  mileageCents: number
+  mileageCount: number
+  totalExpensesCents: number
+  expenseCount: number
+  netProfitCents: number
+}
+
+function summarizePnlPeriod(
+  state: Workspace,
+  currency: string,
+  range: { from: string; to: string },
+  clientId: string,
+  matches: (...values: string[]) => boolean,
+): PnlPeriodSummary {
+  let incomeCents = 0
+  let incomeCount = 0
+  if (clientId !== 'overhead') {
+    for (const invoice of state.invoices) {
+      if (invoice.status !== 'issued' || invoice.currency !== currency) continue
+      if (clientId && invoice.clientId !== clientId) continue
+      const number = invoiceNumber(invoice)
+      const client = clientName(invoice)
+      for (const payment of invoice.payments) {
+        const paidDate = payment.paidAt.slice(0, 10)
+        const method = paymentMethodLabel(payment.method)
+        if (!inRange(paidDate, range)) continue
+        if (!matches(client, number, method, payment.note, 'Collected invoice payments', 'Income')) continue
+        incomeCents += payment.amountCents
+        incomeCount++
+      }
+    }
+  }
+
+  const categories = new Map<string, { label: string; count: number; amountCents: number }>()
+  let mileageCents = 0
+  let mileageCount = 0
+  let totalExpensesCents = 0
+  let expenseCount = 0
+  for (const expense of state.expenses) {
+    if (expense.currency !== currency || !inRange(expense.date, range)) continue
+    if (clientId && (expense.clientId ?? 'overhead') !== clientId) continue
+    if (
+      !matches(
+        expense.vendor,
+        expense.category,
+        expense.description,
+        expense.receiptRef,
+        expense.mileage ? 'Mileage' : '',
+      )
+    )
+      continue
+    totalExpensesCents += expense.amountCents
+    expenseCount++
+    if (expense.mileage) {
+      mileageCents += expense.amountCents
+      mileageCount++
+      continue
+    }
+    const label = normalizeCategory(expense.category) || 'Other'
+    const key = label.toLowerCase()
+    const group = categories.get(key) ?? { label, count: 0, amountCents: 0 }
+    group.count++
+    group.amountCents += expense.amountCents
+    categories.set(key, group)
+  }
+
+  return {
+    incomeCents,
+    incomeCount,
+    categories,
+    mileageCents,
+    mileageCount,
+    totalExpensesCents,
+    expenseCount,
+    netProfitCents: incomeCents - totalExpensesCents,
+  }
+}
+
+function pctOfIncome(amountCents: number, incomeCents: number) {
+  if (incomeCents <= 0) return '—'
+  return ((amountCents / incomeCents) * 100).toFixed(1) + '%'
+}
+
+function changePct(currentCents: number, priorCents: number) {
+  if (priorCents <= 0) return '—'
+  const pct = ((currentCents - priorCents) / priorCents) * 100
+  return (pct > 0 ? '+' : '') + pct.toFixed(1) + '%'
+}
+
+function profitAndLoss(
+  state: Workspace,
+  money: Money,
+  filters: BusinessReportFilters,
+  matches: (...values: string[]) => boolean,
+): Table {
+  const cur = summarizePnlPeriod(
+    state,
+    filters.currency,
+    { from: filters.from, to: filters.to },
+    filters.clientId,
+    matches,
+  )
+  const priorRange = filters.compare === 'prior' ? priorDateRange(filters.from, filters.to) : null
+  const prev = priorRange
+    ? summarizePnlPeriod(
+        state,
+        filters.currency,
+        { from: priorRange.start, to: priorRange.end },
+        filters.clientId,
+        matches,
+      )
+    : null
+
+  const signedMoney = (cents: number) => (cents > 0 ? '+' + money(cents) : money(cents))
+  const margin = cur.incomeCents > 0 ? ((cur.netProfitCents / cur.incomeCents) * 100).toFixed(1) + '%' : '—'
+  const subtitleNote = priorRange
+    ? `Cash basis · amounts including tax · Prior period ${priorRange.start} – ${priorRange.end}`
+    : 'Cash basis · amounts including tax'
+  const hasMileage = cur.mileageCount > 0 || (prev?.mileageCount ?? 0) > 0
+  const footnote = hasMileage ? '* Calculated from logged distance and rate, not a cash receipt.' : undefined
+
+  const summary = [
+    metric('Collected income', money(cur.incomeCents)),
+    metric('Total expenses', money(cur.totalExpensesCents)),
+    metric('Net profit', money(cur.netProfitCents)),
+    metric('Profit margin', margin),
+  ]
+
+  const hasActivity =
+    cur.incomeCount > 0 ||
+    cur.expenseCount > 0 ||
+    (prev !== null && (prev.incomeCount > 0 || prev.expenseCount > 0))
+
+  if (prev) {
+    const columns = [
+      left('Line item'),
+      right('Current'),
+      right('Prior period'),
+      right('Change'),
+      right('Change %'),
+    ]
+    if (!hasActivity) return { columns, summary, rows: [], subtitleNote, footnote }
+    const cmp = (label: string, currentCents: number, priorCents: number) => [
+      label,
+      money(currentCents),
+      money(priorCents),
+      signedMoney(currentCents - priorCents),
+      changePct(currentCents, priorCents),
+    ]
+    const categoryKeys = new Set([...cur.categories.keys(), ...prev.categories.keys()])
+    const sortedCategories = [...categoryKeys]
+      .map((key) => ({
+        key,
+        label: cur.categories.get(key)?.label ?? prev.categories.get(key)!.label,
+        curCents: cur.categories.get(key)?.amountCents ?? 0,
+        prevCents: prev.categories.get(key)?.amountCents ?? 0,
+      }))
+      .sort((a, b) => b.curCents - a.curCents || b.prevCents - a.prevCents || a.label.localeCompare(b.label))
+
+    const rows: BusinessReportRow[] = [
+      { key: 'sec-income', emphasis: 'section', cells: ['Income', '', '', '', ''] },
+      {
+        key: 'income-payments',
+        cells: cmp('Collected invoice payments', cur.incomeCents, prev.incomeCents),
+      },
+      {
+        key: 'sub-income',
+        emphasis: 'subtotal',
+        cells: cmp('Total income', cur.incomeCents, prev.incomeCents),
+      },
+      { key: 'sec-expenses', emphasis: 'section', cells: ['Expenses', '', '', '', ''] },
+      ...sortedCategories.map((c) => ({
+        key: 'cat-' + c.key,
+        cells: cmp(c.label, c.curCents, c.prevCents),
+      })),
+      ...(hasMileage
+        ? [{ key: 'cat-mileage', cells: cmp('Mileage *', cur.mileageCents, prev.mileageCents) }]
+        : []),
+      {
+        key: 'sub-expenses',
+        emphasis: 'subtotal',
+        cells: cmp('Total expenses', cur.totalExpensesCents, prev.totalExpensesCents),
+      },
+    ]
+    return {
+      columns,
+      summary,
+      rows,
+      totalsRow: cmp('Net profit', cur.netProfitCents, prev.netProfitCents),
+      subtitleNote,
+      footnote,
+    }
+  }
+
+  const columns = [left('Line item'), right('Count'), right('Amount'), right('% of income')]
+  if (!hasActivity) return { columns, summary, rows: [], subtitleNote, footnote }
+  const sortedCategories = [...cur.categories.values()].sort(
+    (a, b) => b.amountCents - a.amountCents || a.label.localeCompare(b.label),
+  )
+  const rows: BusinessReportRow[] = [
+    { key: 'sec-income', emphasis: 'section', cells: ['Income', '', '', ''] },
+    {
+      key: 'income-payments',
+      cells: [
+        'Collected invoice payments',
+        String(cur.incomeCount),
+        money(cur.incomeCents),
+        cur.incomeCents > 0 ? '100.0%' : '—',
+      ],
+    },
+    {
+      key: 'sub-income',
+      emphasis: 'subtotal',
+      cells: [
+        'Total income',
+        String(cur.incomeCount),
+        money(cur.incomeCents),
+        cur.incomeCents > 0 ? '100.0%' : '—',
+      ],
+    },
+    { key: 'sec-expenses', emphasis: 'section', cells: ['Expenses', '', '', ''] },
+    ...sortedCategories.map((c) => ({
+      key: 'cat-' + c.label.toLowerCase(),
+      cells: [c.label, String(c.count), money(c.amountCents), pctOfIncome(c.amountCents, cur.incomeCents)],
+    })),
+    ...(hasMileage
+      ? [
+          {
+            key: 'cat-mileage',
+            cells: [
+              'Mileage *',
+              String(cur.mileageCount),
+              money(cur.mileageCents),
+              pctOfIncome(cur.mileageCents, cur.incomeCents),
+            ],
+          },
+        ]
+      : []),
+    {
+      key: 'sub-expenses',
+      emphasis: 'subtotal',
+      cells: [
+        'Total expenses',
+        String(cur.expenseCount),
+        money(cur.totalExpensesCents),
+        pctOfIncome(cur.totalExpensesCents, cur.incomeCents),
+      ],
+    },
+  ]
+  return {
+    columns,
+    summary,
+    rows,
+    totalsRow: ['Net profit', '', money(cur.netProfitCents), margin],
+    subtitleNote,
+    footnote,
+  }
+}
+
+function expenseDetails(
+  state: Workspace,
+  money: Money,
+  filters: BusinessReportFilters,
+  matches: (...values: string[]) => boolean,
+): Table {
+  const lookup = expenseLookup(state)
+  const invoiceStatusMap = new Map(state.invoices.map((i) => [i.id, { status: i.status }]))
+  const categoryKey = filters.category ? normalizeCategory(filters.category).toLowerCase() : ''
+  const rows: BusinessReportRow[] = []
+  let totalAmount = 0
+  let totalTax = 0
+  let unbilledAmount = 0
+  let billedAmount = 0
+  for (const e of state.expenses) {
+    if (e.currency !== filters.currency || !inRange(e.date, filters)) continue
+    if (filters.clientId && (e.clientId ?? 'overhead') !== filters.clientId) continue
+    if (categoryKey && normalizeCategory(e.category).toLowerCase() !== categoryKey) continue
+    const status = expenseStatus(e)
+    if (filters.billingStatus && filters.billingStatus !== 'all' && filters.billingStatus !== status) continue
+    const { client, project, invoice } = lookup(e)
+    const clientLabel = client ? (project ? `${client.name} · ${project.name}` : client.name) : 'Overhead'
+    const invNum = invoice ? invoiceNumber(invoice) : ''
+    const desc = [e.mileage ? formatMileageSummary(e.mileage, e.currency) : '', e.description]
+      .filter(Boolean)
+      .join(' · ')
+    if (!matches(e.vendor, e.category, clientLabel, desc, e.receiptRef, invNum)) continue
+    const display = EXPENSE_DISPLAY_STATUS_LABELS[expenseDisplayStatus(e, invoiceStatusMap)]
+    totalAmount += e.amountCents
+    totalTax += e.taxCents
+    if (status === 'unbilled') unbilledAmount += e.amountCents
+    if (status === 'billed') billedAmount += e.amountCents
+    const cells = [
+      e.date,
+      e.vendor,
+      e.category,
+      clientLabel,
+      desc,
+      display,
+      invNum,
+      money(e.taxCents),
+      money(e.amountCents),
+    ]
+    rows.push(
+      invoice
+        ? { key: e.id, href: '/invoices/' + invoice.id, invoiceId: invoice.id, cells }
+        : { key: e.id, cells },
+    )
+  }
+  return {
+    columns: [
+      left('Date'),
+      left('Vendor'),
+      left('Category'),
+      left('Client'),
+      left('Description'),
+      left('Status'),
+      left('Invoice #'),
+      right('Tax'),
+      right('Amount'),
+    ],
+    summary: [
+      metric('Total expenses', money(totalAmount)),
+      metric('Unbilled billable', money(unbilledAmount)),
+      metric('Billed', money(billedAmount)),
+      metric('Tax included', money(totalTax)),
+    ],
+    rows,
+    totalsRow: ['Total', '', '', '', '', '', '', money(totalTax), money(totalAmount)],
+  }
+}
+
 export function buildBusinessReport(
   kind: BusinessReportKind,
   state: Workspace,
@@ -431,6 +796,11 @@ export function buildBusinessReport(
   if (kind === 'time-entry-details') {
     for (const c of state.clients) clients.set(c.id, c)
     for (const e of state.entries) currencies.add(clients.get(e.clientId ?? '')?.currency ?? defaultCurrency)
+  } else if (kind === 'expense-details') {
+    for (const e of state.expenses) currencies.add(e.currency)
+  } else if (kind === 'profit-and-loss') {
+    for (const invoice of state.invoices) if (invoice.status === 'issued') currencies.add(invoice.currency)
+    for (const e of state.expenses) currencies.add(e.currency)
   } else {
     for (const invoice of state.invoices) currencies.add(invoice.currency)
   }
@@ -453,6 +823,10 @@ export function buildBusinessReport(
   }
   if (kind === 'time-entry-details')
     return { ...base, ...timeDetails(state, clients, money, { ...filters, currency }, matches) }
+  if (kind === 'profit-and-loss')
+    return { ...base, ...profitAndLoss(state, money, { ...filters, currency }, matches) }
+  if (kind === 'expense-details')
+    return { ...base, ...expenseDetails(state, money, { ...filters, currency }, matches) }
   const invoices = state.invoices.filter((i) => {
     if (i.currency !== currency || (filters.clientId && filters.clientId !== i.clientId)) return false
     if (kind !== 'invoice-details' && i.status !== 'issued') return false

@@ -1,5 +1,6 @@
 import { rgb, type PDFDocument, type PDFFont } from 'pdf-lib'
 import type { BusinessReport, BusinessReportKind } from '../analytics'
+import { drawMixedText, japaneseFont, measureTextWidth } from './text'
 
 type Kit = { doc: PDFDocument; selectFont: (text: string, strong: boolean) => PDFFont }
 const widths: Record<BusinessReportKind, number[]> = {
@@ -9,6 +10,8 @@ const widths: Record<BusinessReportKind, number[]> = {
   'payments-collected': [13, 15, 22, 13, 22, 15],
   'time-entry-details': [10, 13, 13, 11, 16, 11, 8, 9, 9],
   'tax-summary': [23, 10, 19, 11, 19, 18],
+  'profit-and-loss': [46, 12, 24, 18],
+  'expense-details': [10, 14, 12, 12, 16, 10, 8, 9, 9],
 }
 const ink = rgb(0.09, 0.15, 0.23)
 const muted = rgb(0.32, 0.38, 0.45)
@@ -20,10 +23,16 @@ const margin = 36,
 const size = 9,
   leading = 12,
   padding = 6
+const EXPENSE_DETAILS_MAX_CELL = 400
+
+function columnWidths(report: BusinessReport) {
+  if (report.kind === 'profit-and-loss' && report.columns.length === 5) return [34, 18, 18, 17, 13]
+  return widths[report.kind]
+}
 
 function wrap(value: string, font: PDFFont, max: number, fontSize: number) {
   const lines: string[] = []
-  const fits = (text: string) => font.widthOfTextAtSize(text, fontSize) <= max
+  const fits = (text: string) => measureTextWidth(text, font, fontSize) <= max
   for (const paragraph of value.split('\n')) {
     let current = ''
     for (const word of paragraph.split(/ +/)) {
@@ -39,7 +48,7 @@ function wrap(value: string, font: PDFFont, max: number, fontSize: number) {
       }
       current = ''
       for (const char of word) {
-        if (!fits(current + char)) {
+        if (current && !fits(current + char)) {
           lines.push(current)
           current = ''
         }
@@ -55,7 +64,9 @@ export function drawBusinessReport({ doc, selectFont }: Kit, report: BusinessRep
   const addPage = () => doc.addPage([792, 612])
   let page = addPage(),
     y = 576
-  const columns = widths[report.kind].map((percent) => (width * percent) / 100)
+  let cjk: ReturnType<typeof japaneseFont> | undefined
+  const getCjk = () => (cjk ??= japaneseFont(doc))
+  const columns = columnWidths(report).map((percent) => (width * percent) / 100)
   const clean = (value: string) =>
     value
       .replace(/\r\n?/g, '\n')
@@ -72,8 +83,8 @@ export function drawBusinessReport({ doc, selectFont }: Kit, report: BusinessRep
   ) {
     if (!text) return
     const font = selectFont(text, strong)
-    if (right) x -= font.widthOfTextAtSize(text, fontSize)
-    page.drawText(text, { x, y: top - fontSize, size: fontSize, font, color })
+    if (right) x -= measureTextWidth(text, font, fontSize)
+    drawMixedText({ page, text, x, baseline: top - fontSize, font, size: fontSize, color, getCjk })
   }
   function lines(value: string, max: number, fontSize: number, strong = false) {
     const text = clean(value)
@@ -87,20 +98,27 @@ export function drawBusinessReport({ doc, selectFont }: Kit, report: BusinessRep
     write(text, margin, y, 10, false, muted)
     y -= 14
   }
-  y -= 16
+  if (report.subtitleNote) {
+    for (const text of lines(report.subtitleNote, width, 9)) {
+      write(text, margin, y, 9, false, muted)
+      y -= 12
+    }
+  }
+  y -= 14
   const step = (width + 10) / report.summary.length
   report.summary.forEach(({ label, value }, index) => {
     const x = margin + step * index
     page.drawRectangle({ x, y: y - 52, width: step - 10, height: 52, borderColor: line, borderWidth: 0.7 })
     write(label, x + 12, y - 9, 9, false, muted)
-    const valueSize = Math.min(15, (step - 34) / selectFont(value, true).widthOfTextAtSize(value, 1))
+    const unitWidth = Math.max(measureTextWidth(value, selectFont(value, true), 1), 0.1)
+    const valueSize = Math.min(15, (step - 34) / unitWidth)
     write(value, x + 12, y - 24, valueSize, true)
   })
   y -= 70
 
-  function drawBlock(cells: string[][], start: number, count: number, strong: boolean) {
+  function drawBlock(cells: string[][], start: number, count: number, strong: boolean, shaded: boolean) {
     const height = count * leading + padding * 2
-    if (strong) page.drawRectangle({ x: margin, y: y - height, width, height, color: tint })
+    if (shaded) page.drawRectangle({ x: margin, y: y - height, width, height, color: tint })
     let x = margin
     cells.forEach((cell, index) => {
       const right = report.columns[index].align === 'right'
@@ -112,8 +130,12 @@ export function drawBusinessReport({ doc, selectFont }: Kit, report: BusinessRep
     y -= height
     page.drawLine({ start: { x: margin, y }, end: { x: margin + width, y }, thickness: 0.6, color: line })
   }
+  const boundCell = (text: string) =>
+    report.kind === 'expense-details' && text.length > EXPENSE_DETAILS_MAX_CELL
+      ? text.slice(0, EXPENSE_DETAILS_MAX_CELL - 1) + '…'
+      : text
   const split = (cells: string[], strong: boolean) =>
-    cells.map((text, i) => lines(text, columns[i] - padding * 2, size, strong))
+    cells.map((text, i) => lines(boundCell(text), columns[i] - padding * 2, size, strong))
   const header = split(
     report.columns.map((c) => c.label),
     true,
@@ -121,9 +143,9 @@ export function drawBusinessReport({ doc, selectFont }: Kit, report: BusinessRep
   const heightInLines = (cells: string[][]) => Math.max(...cells.map((c) => c.length))
   const headerLines = heightInLines(header)
   const capacity = () => Math.floor((y - bottom - padding * 2) / leading)
-  drawBlock(header, 0, headerLines, true)
+  drawBlock(header, 0, headerLines, true, true)
   const fullPageLines = Math.floor((576 - bottom - padding * 4) / leading) - headerLines
-  function row(values: string[], strong = false) {
+  function row(values: string[], strong = false, shaded = strong) {
     const cells = split(values, strong)
     const length = heightInLines(cells)
     let offset = 0
@@ -132,15 +154,32 @@ export function drawBusinessReport({ doc, selectFont }: Kit, report: BusinessRep
       if (capacity() < 1 || (length <= fullPageLines && length > capacity())) {
         page = addPage()
         y = 576
-        drawBlock(header, 0, headerLines, true)
+        drawBlock(header, 0, headerLines, true, true)
       }
       const count = Math.min(length - offset, capacity())
-      drawBlock(cells, offset, count, strong)
+      drawBlock(cells, offset, count, strong, shaded)
       offset += count
     }
   }
-  for (const { cells } of report.rows) row(cells)
-  if (report.totalsRow) row(report.totalsRow, true)
+  for (const { cells, emphasis } of report.rows) {
+    if (emphasis === 'section') row(cells, true, false)
+    else if (emphasis === 'subtotal') row(cells, true, true)
+    else row(cells, false, false)
+  }
+  if (report.totalsRow) row(report.totalsRow, true, true)
+  if (report.footnote) {
+    const noteLines = lines(report.footnote, width, 8.5)
+    const needed = 10 + noteLines.length * 11
+    if (y - needed < bottom) {
+      page = addPage()
+      y = 576
+    }
+    y -= 10
+    for (const text of noteLines) {
+      write(text, margin, y, 8.5, false, muted)
+      y -= 11
+    }
+  }
   const footer = [company, report.title, report.periodLabel].filter(Boolean).join(' · ')
   const footerLines = lines(footer, width - 95, 8)
   const pages = doc.getPages()

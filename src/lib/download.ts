@@ -136,13 +136,27 @@ export async function businessReportPdf(report: BusinessReport): Promise<Uint8Ar
   return doc.save()
 }
 
-function csvCell(value: string) {
-  const safe = /^(?:[\t\r\n]|\s*[=+@-])/.test(value) ? "'" + value : value
+const SAFE_NUMERIC_CELL =
+  /^[+-]?(?:[^\d=+\-@\t\r\n()]{0,5}\s*)?\d[\d,\s]*(?:\.\d+)?(?:\s*[^\d=+\-@\t\r\n()]{0,5}|%)?$/
+
+function csvCell(value: string, align: 'left' | 'right' = 'left') {
+  const safe =
+    align === 'right' && SAFE_NUMERIC_CELL.test(value)
+      ? value
+      : /^(?:[\t\r\n]|\s*[=+@-])/.test(value)
+        ? "'" + value
+        : value
   return '"' + safe.replaceAll('"', '""').replace(/\r\n?|\n/g, '\r\n') + '"'
 }
 
 export function businessReportCsv(report: BusinessReport) {
-  const rows = [report.columns.map((c) => c.label), ...report.rows.map((r) => r.cells)]
-  if (report.totalsRow) rows.push(report.totalsRow)
-  return '\ufeff' + rows.map((row) => row.map(csvCell).join(',')).join('\r\n') + '\r\n'
+  const header = report.columns.map((c) => csvCell(c.label, 'left')).join(',')
+  const body = report.rows.map((r) =>
+    r.cells.map((cell, i) => csvCell(cell, report.columns[i]?.align ?? 'left')).join(','),
+  )
+  const lines = [header, ...body]
+  if (report.totalsRow) {
+    lines.push(report.totalsRow.map((cell, i) => csvCell(cell, report.columns[i]?.align ?? 'left')).join(','))
+  }
+  return '\ufeff' + lines.join('\r\n') + '\r\n'
 }

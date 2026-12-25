@@ -5,6 +5,7 @@ import {
   daysBetweenIso,
   isValidRange,
   monthCalendarCells,
+  priorDateRange,
   rangePreset,
   weekDaysOf,
   type RangePresetKey,
@@ -63,4 +64,74 @@ test('UTC day differences, real dates, ordering and all-time sentinel', () => {
     ['1', '2'],
   ])
     assert(!isValidRange(a, b))
+})
+
+test('priorDateRange resolves calendar years, quarters, months, to-date clamped bounds, and custom spans', () => {
+  // Open or invalid ranges return null
+  assert.equal(priorDateRange('', ''), null)
+  assert.equal(priorDateRange('2026-01-01', ''), null)
+  assert.equal(priorDateRange('', '2026-12-31'), null)
+  assert.equal(priorDateRange('2026-12-31', '2026-01-01'), null)
+
+  // Whole calendar year
+  assert.deepEqual(priorDateRange('2026-01-01', '2026-12-31'), {
+    start: '2025-01-01',
+    end: '2025-12-31',
+  })
+
+  // Whole quarters
+  assert.deepEqual(priorDateRange('2026-01-01', '2026-03-31'), {
+    start: '2025-10-01',
+    end: '2025-12-31',
+  })
+  assert.deepEqual(priorDateRange('2026-04-01', '2026-06-30'), {
+    start: '2026-01-01',
+    end: '2026-03-31',
+  })
+
+  // Whole calendar months across leap and non-leap February
+  assert.deepEqual(priorDateRange('2026-03-01', '2026-03-31'), {
+    start: '2026-02-01',
+    end: '2026-02-28',
+  })
+  assert.deepEqual(priorDateRange('2024-03-01', '2024-03-31'), {
+    start: '2024-02-01',
+    end: '2024-02-29',
+  })
+
+  // Year-to-date (Jan 1 .. Dec 24 -> prior Jan 1 .. Dec 24)
+  assert.deepEqual(priorDateRange('2026-01-01', '2026-12-24'), {
+    start: '2025-01-01',
+    end: '2025-12-24',
+  })
+
+  // Month-to-date including day clamping
+  assert.deepEqual(priorDateRange('2026-03-01', '2026-03-15'), {
+    start: '2026-02-01',
+    end: '2026-02-15',
+  })
+  assert.deepEqual(priorDateRange('2026-03-01', '2026-03-30'), {
+    start: '2026-02-01',
+    end: '2026-02-28',
+  })
+  assert.deepEqual(priorDateRange('2024-03-01', '2024-03-30'), {
+    start: '2024-02-01',
+    end: '2024-02-29',
+  })
+
+  // Quarter-to-date
+  assert.deepEqual(priorDateRange('2026-04-01', '2026-05-15'), {
+    start: '2026-01-01',
+    end: '2026-02-15',
+  })
+
+  // Custom spans (week and single day)
+  assert.deepEqual(priorDateRange('2026-03-08', '2026-03-14'), {
+    start: '2026-03-01',
+    end: '2026-03-07',
+  })
+  assert.deepEqual(priorDateRange('2026-03-10', '2026-03-10'), {
+    start: '2026-03-09',
+    end: '2026-03-09',
+  })
 })

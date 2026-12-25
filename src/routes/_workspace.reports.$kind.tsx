@@ -24,6 +24,8 @@ export const Route = createFileRoute('/_workspace/reports/$kind')({
     currency,
     status,
     billingStatus,
+    category,
+    compare,
     q,
   }): Partial<BusinessReportFilters> => ({
     from: day(from),
@@ -35,6 +37,11 @@ export const Route = createFileRoute('/_workspace/reports/$kind')({
       typeof billingStatus === 'string' && Object.hasOwn(billingStatuses, billingStatus)
         ? billingStatus
         : undefined,
+    category:
+      typeof category === 'string' && category.trim().length > 0 && category.length <= 100
+        ? category.trim()
+        : undefined,
+    compare: compare === 'prior' ? 'prior' : undefined,
     q: typeof q === 'string' ? q : undefined,
   }),
   component: Page,

@@ -857,6 +857,21 @@ label > .field {
 .report-table .text-link {
   font-weight: 600;
 }
+.report-row-section td {
+  font-weight: 700;
+  color: var(--ink);
+  padding-top: 16px;
+}
+.report-row-subtotal td {
+  font-weight: 600;
+  background: #f6f8fb;
+}
+.report-footnote {
+  margin-top: 10px;
+}
+.report-compare-note {
+  padding: 0 18px 14px;
+}
 @media (max-width: 760px) {
   .report-card .row {
     margin-bottom: 12px;

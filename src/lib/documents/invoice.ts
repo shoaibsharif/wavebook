@@ -1,14 +1,4 @@
-import {
-  degrees,
-  drawText,
-  PDFHexString,
-  PDFString,
-  rgb,
-  type PDFDocument,
-  type PDFFont,
-  type PDFPage,
-  type RGB,
-} from 'pdf-lib'
+import { rgb, type PDFDocument, type PDFFont, type PDFPage, type RGB } from 'pdf-lib'
 import { computeLineCents, isLineTaxable, money } from '../invoice'
 import {
   accentInk,
@@ -22,6 +12,7 @@ import {
   type DocumentLayout,
   type PrintableDocument,
 } from './layout'
+import { drawMixedText, japaneseFont, measureTextWidth } from './text'
 
 const PAGE: [number, number] = [612, 792]
 const left = 40,
@@ -30,40 +21,10 @@ const left = 40,
 const ink = rgb(0.12, 0.15, 0.19),
   muted = rgb(0.32, 0.37, 0.43),
   hairline = rgb(0.82, 0.84, 0.87)
-const japanese = /([\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff]+)/u
 const tintRgb = ({ red, green, blue }: RGB) => rgb(0.93 + 0.07 * red, 0.93 + 0.07 * green, 0.93 + 0.07 * blue)
 
-// Bundled Noto Sans covers Latin, Greek and Cyrillic, but has no Han or kana glyphs.
-// Use the PDF Japanese character collection for those runs, with viewer font substitution.
-function japaneseFont(doc: PDFDocument) {
-  const ctx = doc.context
-  const cid = ctx.register(
-    ctx.obj({
-      Type: 'Font',
-      Subtype: 'CIDFontType0',
-      BaseFont: 'HeiseiKakuGo-W5',
-      CIDSystemInfo: { Registry: PDFString.of('Adobe'), Ordering: PDFString.of('Japan1'), Supplement: 6 },
-      DW: 1000,
-    }),
-  )
-  return ctx.register(
-    ctx.obj({
-      Type: 'Font',
-      Subtype: 'Type0',
-      BaseFont: 'HeiseiKakuGo-W5-UniJIS-UTF16-H',
-      Encoding: 'UniJIS-UTF16-H',
-      DescendantFonts: [cid],
-    }),
-  )
-}
-
 type Line = { text: string; font: PDFFont; size: number; color: RGB; width: number }
-function width(text: string, font: PDFFont, size: number) {
-  if (!japanese.test(text)) return font.widthOfTextAtSize(text, size)
-  return text
-    .split(japanese)
-    .reduce((sum, part, i) => sum + (i % 2 ? part.length * size : font.widthOfTextAtSize(part, size)), 0)
-}
+const width = measureTextWidth
 
 // Split long unbroken words at code point boundaries without repeatedly measuring their entire suffix.
 function wrap(text: string, font: PDFFont, size: number, max: number) {
@@ -162,31 +123,15 @@ export async function drawDocument(
     if (!line?.text) return
     const { text, font, size, color } = line
     if (alignRight) x -= line.width
-    const baseline = y - size
-    if (!japanese.test(text)) {
-      page.drawText(text, { x, y: baseline, font, size, color })
-      return
-    }
-    text.split(japanese).forEach((part, i) => {
-      if (!part) return
-      if (i % 2) {
-        cjk ??= japaneseFont(doc)
-        const name = page.node.newFontDictionary('Japanese', cjk)
-        const chars = PDFHexString.of(PDFHexString.fromText(part).asString().slice(4))
-        page.pushOperators(
-          ...drawText(chars, {
-            x,
-            y: baseline,
-            font: name,
-            size,
-            color,
-            rotate: degrees(0),
-            xSkew: degrees(0),
-            ySkew: degrees(0),
-          }),
-        )
-      } else page.drawText(part, { x, y: baseline, font, size, color })
-      x += width(part, font, size)
+    drawMixedText({
+      page,
+      text,
+      x,
+      baseline: y - size,
+      font,
+      size,
+      color,
+      getCjk: () => (cjk ??= japaneseFont(doc)),
     })
   }
   function rule(color = hairline, thickness = 0.55, x = left) {

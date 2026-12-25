@@ -37,6 +37,67 @@ export function daysBetweenIso(from: string, to: string) {
   return (Date.parse(to) - Date.parse(from)) / DAY
 }
 
+function daysInUtcMonth(year: number, month: number) {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate()
+}
+
+function isoYmd(year: number, month: number, day: number) {
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+}
+
+function shiftMonthsClamped(year: number, month: number, day: number, deltaMonths: number) {
+  const total = year * 12 + (month - 1) + deltaMonths
+  const nextYear = Math.floor(total / 12)
+  const nextMonth = (((total % 12) + 12) % 12) + 1
+  const nextDay = Math.min(day, daysInUtcMonth(nextYear, nextMonth))
+  return isoYmd(nextYear, nextMonth, nextDay)
+}
+
+export function priorDateRange(from: string, to: string): DateRange | null {
+  if (!from || !to || !isIsoDay(from) || !isIsoDay(to) || from > to) return null
+  const [fy, fm, fd] = from.split('-').map(Number)
+  const [ty, tm, td] = to.split('-').map(Number)
+
+  // Whole calendar year(s): Jan 1 .. Dec 31 -> preceding equal span of years.
+  if (fm === 1 && fd === 1 && tm === 12 && td === 31) {
+    const years = ty - fy + 1
+    return { start: isoYmd(fy - years, 1, 1), end: isoYmd(ty - years, 12, 31) }
+  }
+
+  // Whole calendar month(s) (includes full months and full quarters).
+  if (fd === 1 && td === daysInUtcMonth(ty, tm)) {
+    const months = (ty - fy) * 12 + (tm - fm) + 1
+    return { start: shiftMonthsClamped(fy, fm, 1, -months), end: addDaysIso(from, -1) }
+  }
+
+  // Boundary-start to-date ranges within a single year: MTD, QTD, YTD.
+  if (fy === ty && fd === 1) {
+    if (fm === tm) {
+      return {
+        start: shiftMonthsClamped(fy, fm, 1, -1),
+        end: shiftMonthsClamped(ty, tm, td, -1),
+      }
+    }
+    if (fm === 1) {
+      return {
+        start: shiftMonthsClamped(fy, 1, 1, -12),
+        end: shiftMonthsClamped(ty, tm, td, -12),
+      }
+    }
+    if ((fm === 4 || fm === 7 || fm === 10) && tm - fm >= 1 && tm - fm <= 2) {
+      return {
+        start: shiftMonthsClamped(fy, fm, 1, -3),
+        end: shiftMonthsClamped(ty, tm, td, -3),
+      }
+    }
+  }
+
+  // Custom ranges (including weeks and arbitrary spans): equal-day preceding window.
+  const spanDays = daysBetweenIso(from, to)
+  const end = addDaysIso(from, -1)
+  return { start: addDaysIso(end, -spanDays), end }
+}
+
 function startOfWeek(anchor: string, weekStart: number) {
   const back = (new Date(anchor).getUTCDay() - weekStart + 7) % 7
   return addDaysIso(anchor, -back)

@@ -10,58 +10,64 @@ import {
   type BusinessReportKind,
 } from '../lib/analytics'
 import { rangePreset } from '../lib/date-ranges'
+import { allExpenseCategories } from '../lib/expense'
 import { FilterBar } from './FilterBar'
 import { saveFile, useTask } from './shared'
 import { SelectField, useWorkspace } from './Workspace'
 
 function ReportTable({ report }: { report: BusinessReport }) {
-  const { columns, rows, totalsRow } = report
+  const { columns, rows, totalsRow, footnote } = report
   if (!rows.length) return <p className="panel inset">No records match these filters.</p>
   return (
-    <div className="panel report-paper" role="region" aria-label={report.title} tabIndex={0}>
-      <table className="time-table report-table" aria-label={report.title}>
-        <thead>
-          <tr>
-            {columns.map(({ label, align }) => (
-              <th key={label} scope="col" data-align={align}>
-                {label}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row) => (
-            <tr key={row.key}>
-              {columns.map(({ label, align }, i) => (
-                <td key={label} data-align={align}>
-                  {row.invoiceId && label === 'Invoice #' ? (
-                    <Link
-                      className="text-link"
-                      to="/invoices/$invoiceId"
-                      params={{ invoiceId: row.invoiceId }}
-                    >
-                      {row.cells[i]}
-                    </Link>
-                  ) : (
-                    row.cells[i] || '—'
-                  )}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-        {totalsRow && (
-          <tfoot>
+    <div>
+      <div className="panel report-paper" role="region" aria-label={report.title} tabIndex={0}>
+        <table className="time-table report-table" aria-label={report.title}>
+          <thead>
             <tr>
-              {columns.map(({ label, align }, i) => (
-                <td key={label} data-align={align}>
-                  {totalsRow[i]}
-                </td>
+              {columns.map(({ label, align }) => (
+                <th key={label} scope="col" data-align={align}>
+                  {label}
+                </th>
               ))}
             </tr>
-          </tfoot>
-        )}
-      </table>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.key} className={row.emphasis ? 'report-row-' + row.emphasis : undefined}>
+                {columns.map(({ label, align }, i) => (
+                  <td key={label} data-align={align}>
+                    {row.invoiceId && label === 'Invoice #' ? (
+                      <Link
+                        className="text-link"
+                        to="/invoices/$invoiceId"
+                        params={{ invoiceId: row.invoiceId }}
+                      >
+                        {row.cells[i]}
+                      </Link>
+                    ) : row.emphasis === 'section' ? (
+                      row.cells[i]
+                    ) : (
+                      row.cells[i] || '—'
+                    )}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+          {totalsRow && (
+            <tfoot>
+              <tr>
+                {columns.map(({ label, align }, i) => (
+                  <td key={label} data-align={align}>
+                    {totalsRow[i]}
+                  </td>
+                ))}
+              </tr>
+            </tfoot>
+          )}
+        </table>
+      </div>
+      {footnote && <p className="small report-footnote">{footnote}</p>}
     </div>
   )
 }
@@ -82,11 +88,13 @@ export function AnalyticsReport({
   } = useWorkspace()
   const { act, error, busy } = useTask()
   const time = kind === 'time-entry-details'
+  const pnl = kind === 'profit-and-loss'
+  const exp = kind === 'expense-details'
   const defaults = rangePreset(kind === 'accounts-aging' ? 'allTime' : 'thisYear', today)
   const useDefault = search.from === undefined && search.to === undefined
   const from = useDefault ? defaults.start : (search.from ?? '')
   const to = useDefault ? defaults.end : (search.to ?? '')
-  const { clientId = '', q = '' } = search
+  const { clientId = '', q = '', category = '', compare } = search
   const report = buildBusinessReport(kind, state, today, {
     ...search,
     from,
@@ -95,8 +103,10 @@ export function AnalyticsReport({
     currency: search.currency ?? '',
   })
   const currencies = new Set([...report.availableCurrencies, report.currency])
-  const statuses = time ? billingStatuses : kind === 'invoice-details' ? invoiceStatuses : undefined
-  const status = (time ? search.billingStatus : search.status) ?? 'all'
+  const statuses = time || exp ? billingStatuses : kind === 'invoice-details' ? invoiceStatuses : undefined
+  const status = (time || exp ? search.billingStatus : search.status) ?? 'all'
+  const categories = exp ? allExpenseCategories(state.expenses) : []
+  const openCompare = pnl && compare === 'prior' && (!from || !to)
   const filename = kind + '-' + report.currency
   async function download(format: 'pdf' | 'csv') {
     const { businessReportCsv, businessReportPdf } = await import('../lib/download')
@@ -115,6 +125,7 @@ export function AnalyticsReport({
           <p className="small">
             {report.periodLabel} · {report.currency}
           </p>
+          {report.subtitleNote && <p className="small">{report.subtitleNote}</p>}
         </div>
         <div className="row wrap">
           <Button className="btn" disabled={busy} onClick={() => act(() => download('csv'))}>
@@ -140,11 +151,20 @@ export function AnalyticsReport({
             placeholder={
               time
                 ? 'Search time entries'
-                : kind === 'tax-summary'
-                  ? 'Search taxes or clients'
-                  : 'Search clients or invoices'
+                : exp
+                  ? 'Search vendor, category, note or receipt'
+                  : pnl
+                    ? 'Search categories, vendors or clients'
+                    : kind === 'tax-summary'
+                      ? 'Search taxes or clients'
+                      : 'Search clients or invoices'
             }
-            activeFilters={Number(!!clientId) + Number(!!statuses && status !== 'all')}
+            activeFilters={
+              Number(!!clientId) +
+              Number(!!statuses && status !== 'all') +
+              Number(!!category) +
+              Number(compare === 'prior')
+            }
             onClear={() =>
               change({
                 from: '',
@@ -153,6 +173,8 @@ export function AnalyticsReport({
                 q: undefined,
                 status: undefined,
                 billingStatus: undefined,
+                category: undefined,
+                compare: undefined,
               })
             }
             filters={
@@ -163,16 +185,33 @@ export function AnalyticsReport({
                   options={{
                     '': 'All clients',
                     ...(time ? { internal: 'Internal' } : {}),
+                    ...(exp || pnl ? { overhead: 'Business overhead' } : {}),
                     ...Object.fromEntries(state.clients.map((c) => [c.id, c.name])),
                   }}
                   onChange={(value) => change({ clientId: value || undefined })}
                 />
+                {exp && (
+                  <SelectField
+                    label="Category"
+                    value={category}
+                    options={{ '': 'All categories', ...Object.fromEntries(categories.map((c) => [c, c])) }}
+                    onChange={(value) => change({ category: value || undefined })}
+                  />
+                )}
                 {statuses && (
                   <SelectField
                     label="Status"
                     value={status}
                     options={statuses}
-                    onChange={(value) => change(time ? { billingStatus: value } : { status: value })}
+                    onChange={(value) => change(time || exp ? { billingStatus: value } : { status: value })}
+                  />
+                )}
+                {pnl && (
+                  <SelectField
+                    label="Compare"
+                    value={compare ?? ''}
+                    options={{ '': 'No comparison', prior: 'Prior period' }}
+                    onChange={(value) => change({ compare: value === 'prior' ? 'prior' : undefined })}
                   />
                 )}
                 {currencies.size > 1 && (
@@ -186,6 +225,11 @@ export function AnalyticsReport({
               </>
             }
           />
+          {openCompare && (
+            <p className="small report-compare-note">
+              Select a start and end date to compare against the prior period.
+            </p>
+          )}
         </div>
         <dl className="report-metrics">
           {report.summary.map(({ label, value }) => (

@@ -551,3 +551,194 @@ test('invoice PDF with non-taxable expense line shows (Non-taxable), Taxable sub
     assert(text.includes(needle), needle)
   }
 })
+
+test('Profit & Loss PDF renders 4-col and 5-col comparison modes with subtitleNote and mileage footnote', async () => {
+  const paidInv: Invoice = {
+    ...shared,
+    design,
+    id: 'inv-pnl-1',
+    revision: 1,
+    clientId: client.id,
+    entryIds: [],
+    expenseIds: [],
+    activeLink: false,
+    paidTotalCents: 100000,
+    balanceDueCents: 0,
+    amountCents: 100000,
+    payments: [
+      {
+        id: 'pay-1',
+        invoiceId: 'inv-pnl-1',
+        amountCents: 100000,
+        paidAt: '2026-06-15',
+        method: 'bank_transfer',
+        note: '',
+      },
+    ],
+  }
+  const prevInv: Invoice = {
+    ...paidInv,
+    id: 'inv-pnl-2',
+    payments: [
+      {
+        id: 'pay-2',
+        invoiceId: 'inv-pnl-2',
+        amountCents: 80000,
+        paidAt: '2025-06-15',
+        method: 'bank_transfer',
+        note: '',
+      },
+    ],
+  }
+  const ws = {
+    clients: [client],
+    projects: [project],
+    services: [service],
+    entries: [],
+    timer: null,
+    invoices: [paidInv, prevInv],
+    estimates: [],
+    recurringSchedules: [],
+    revision: 1,
+    billing: { ...billing, businessName: 'Northwind' },
+    expenses: [
+      {
+        id: 'exp-1',
+        revision: 1,
+        date: '2026-04-01',
+        vendor: 'Cloudflare',
+        category: 'Software & Hosting',
+        description: '',
+        amountCents: 20000,
+        taxCents: 0,
+        currency: 'USD',
+        clientId: null,
+        projectId: null,
+        billable: false,
+        invoiceId: null,
+        mileage: null,
+        receiptRef: '',
+      },
+      {
+        id: 'exp-2',
+        revision: 1,
+        date: '2026-05-01',
+        vendor: 'Onsite visit',
+        category: 'Mileage',
+        description: '',
+        amountCents: 8700,
+        taxCents: 0,
+        currency: 'USD',
+        clientId: null,
+        projectId: null,
+        billable: false,
+        invoiceId: null,
+        mileage: { distanceHundredths: 12000, unit: 'mi' as const, rateMills: 725 },
+        receiptRef: '',
+      },
+    ],
+  }
+
+  const single = buildBusinessReport('profit-and-loss', ws, today, {
+    from: '2026-01-01',
+    to: '2026-12-31',
+    clientId: '',
+    currency: 'USD',
+  })
+  const r1 = await render(single)
+  for (const needle of [
+    'Profit & Loss',
+    'Cash basis · amounts including tax',
+    'Collected invoice payments',
+    'Software & Hosting',
+    'Mileage *',
+    'Net profit',
+    '$713.00',
+    '* Calculated from logged distance and rate, not a cash receipt.',
+  ]) {
+    assert(r1.text.includes(needle), needle)
+  }
+
+  const compared = buildBusinessReport('profit-and-loss', ws, today, {
+    from: '2026-01-01',
+    to: '2026-12-31',
+    clientId: '',
+    currency: 'USD',
+    compare: 'prior',
+  })
+  const r2 = await render(compared)
+  for (const needle of ['Current', 'Prior period', 'Change', 'Change %', '+$200.00', '+25.0%', '-$87.00']) {
+    assert(r2.text.includes(needle), needle)
+  }
+})
+
+test('Expense Details PDF wraps and caps long descriptions, repeats headers, and supports non-Latin vendors', async () => {
+  const longDesc = 'Detailed receipt breakdown '.repeat(40) + 'TAIL_BEYOND_CAP'
+  const expenses = [
+    {
+      id: 'exp-intl',
+      revision: 1,
+      date: '2026-11-10',
+      vendor: 'Ångström 東京 Сервис Αθήνα',
+      category: 'Travel',
+      description: longDesc,
+      amountCents: 14500,
+      taxCents: 1500,
+      currency: 'USD',
+      clientId: client.id,
+      projectId: project.id,
+      billable: true,
+      invoiceId: null,
+      mileage: null,
+      receiptRef: '',
+    },
+    ...Array.from({ length: 45 }, (_, i) => ({
+      id: `exp-row-${i}`,
+      revision: 1,
+      date: '2026-11-01',
+      vendor: `Vendor ${i + 1}`,
+      category: 'Software & Hosting',
+      description: 'Monthly seat',
+      amountCents: 1000,
+      taxCents: 0,
+      currency: 'USD',
+      clientId: null,
+      projectId: null,
+      billable: false,
+      invoiceId: null,
+      mileage: null,
+      receiptRef: '',
+    })),
+  ]
+  const report = buildBusinessReport(
+    'expense-details',
+    {
+      clients: [client],
+      projects: [project],
+      services: [service],
+      entries: [],
+      expenses,
+      timer: null,
+      invoices: [],
+      estimates: [],
+      recurringSchedules: [],
+      revision: 1,
+      billing: { ...billing, businessName: 'Northwind' },
+    },
+    today,
+    { from: '', to: '', clientId: '', currency: 'USD' },
+  )
+  const { text, pages, content, resources } = await render(report)
+  assert(pages >= 2, 'expected multi-page Expense Details PDF')
+  assert.match(resources, /NotoSans/)
+  assert.match(text, /Ångström/)
+  assert.match(text, /Сервис/)
+  assert.match(text, /Αθήνα/)
+  assert.match(content, /<67714EAC> Tj/i, 'expected CJK hex run for 東京')
+  assert(!text.includes('TAIL_BEYOND_CAP'), 'expected long PDF description to be capped with ellipsis')
+  assert(text.includes('…'), 'expected ellipsis on capped PDF cell')
+  assert.equal(
+    text.match(/Date Vendor Category Client Description Status Invoice # Tax Amount/g)?.length,
+    pages,
+  )
+})

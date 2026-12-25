@@ -1,5 +1,15 @@
 import { Link } from '@tanstack/react-router'
-import { ArrowRight, ChartColumn, CalendarClock, Clock3, FileText, ReceiptText, Wallet } from 'lucide-react'
+import {
+  ArrowRight,
+  CalendarClock,
+  ChartColumn,
+  Clock3,
+  FileText,
+  Receipt,
+  ReceiptText,
+  TrendingUp,
+  Wallet,
+} from 'lucide-react'
 import { REPORT_CATALOG } from '../lib/analytics'
 
 const icons = {
@@ -8,6 +18,8 @@ const icons = {
   'accounts-aging': CalendarClock,
   'payments-collected': Wallet,
   'tax-summary': ReceiptText,
+  'profit-and-loss': TrendingUp,
+  'expense-details': Receipt,
   'time-entry-details': Clock3,
 }
 
@@ -15,7 +27,7 @@ export function ReportsHub() {
   return (
     <>
       <h1 className="page-head">Reports</h1>
-      {['Billing and payments', 'Time tracking'].map((group) => (
+      {['Billing and payments', 'Expenses and profit', 'Time tracking'].map((group) => (
         <section key={group} className="stack report-group">
           <h2>{group}</h2>
           <div className="report-grid">
