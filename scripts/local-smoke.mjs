@@ -575,7 +575,8 @@ for (let i = 0; i < runs; i++) {
 }
 await refreshed.close()
 await call('/api/disconnect', { id: client_id })
-await run({ op: 'updateBilling', billing: original })
+const { activeFrom: _af, ...originalReminders } = original.reminders
+await run({ op: 'updateBilling', billing: { ...original, reminders: originalReminders } })
 const mean = (drafts + lists) / runs
 console.log(
   `Streamable HTTP, ${runs} runs: draft_invoice ${(drafts / runs).toFixed(2)} ms, list_invoices ${(lists / runs).toFixed(2)} ms, pair mean ${mean.toFixed(2)} ms (range ${Math.min(...pairs).toFixed(2)}–${Math.max(...pairs).toFixed(2)} ms)`,

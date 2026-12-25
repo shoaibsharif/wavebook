@@ -13,7 +13,8 @@ WaveBook is an open-source, self-hosted time tracker and invoicing app for freel
 - **Clients, projects, and services** with per-client currency, billing address, payment terms, project billing methods (client rate, project rate, service rate, or flat rate), and reusable billable services.
 - **Time tracking** across `Day`, `Week` (blur-save timesheet grid with copy previous week and copy rows), `Month` calendar, and `All` views, plus a persistent live timer, URL-persisted date-range filters, and CSV export.
 - **Customizable invoices** generated directly from unbilled time (`Grouped`, `Detailed`, or `Simple` lines) or created manually. Edit drafts and unsent issued invoices directly on the invoice sheet with `Plain`, `Modern`, and `Classic` templates, `Sans`/`Serif`/`Mono` fonts, custom accent colors, logo upload, discounts, taxes, and editable labels. Sent and paid invoices lock from editing; any invoice can be deleted to release billed time and revoke its share link.
-- **Plain client portal and PDFs** at `/i/:token` with no sign-in, Print and Download PDF controls, overdue or paid banners, payment instructions, live revocation, and zero WaveBook branding or metadata.
+- **Plain client portal, share links, and PDFs** at `/i/:token` (single invoice), `/e/:token` (estimate review/accept), and `/c/:token` (passwordless per-client portal with balance summary, inline estimate review, open/paid invoices, optional `Pay invoice` link, single PDF, and bulk ZIP download) with live revocation and zero WaveBook branding or internal metadata.
+- **Zero-config sending & opt-in email automation** with a prefilled **Send** modal (`mailto:` + copy message) out of the box, plus optional Resend integration (`RESEND_API_KEY`) for 1-click direct email delivery, delivery history, and idempotent overdue invoice reminders.
 - **Six live business reports** under `/reports`: Revenue by Client, Invoice Details, Accounts Aging, Payments Collected, Time Entry Details, and Sales Tax Summary, each with URL-persisted filters, formula-safe CSV export, and plain landscape PDF export.
 - **OAuth MCP server** at `/api/mcp` for reading clients, projects, services, time, invoices, and billing defaults, logging or updating time (including blank hours), and drafting invoices.
 
@@ -46,6 +47,7 @@ WaveBook needs only a Cloudflare account (Workers and SQLite-backed Durable Obje
    - `BETTER_AUTH_SECRET`: a random secret of at least 32 characters (`openssl rand -hex 32`; save a copy)
    - `WAVEBOOK_SETUP_KEY`: a random setup key (`openssl rand -hex 32`) used once to create your owner account
    - `WAVEBOOK_TIMEZONE` (optional): an IANA time zone such as `America/Chicago` (defaults to `UTC`)
+   - `RESEND_API_KEY` and `WAVEBOOK_EMAIL_FROM` (optional): add later only if you want direct email sending and automated overdue invoice reminders
 3. Open your Worker URL, enter `WAVEBOOK_SETUP_KEY`, and create your owner account.
 
 Future pushes to your cloned repository's `main` branch deploy automatically through Workers Builds. See [Self-host on Cloudflare](docs/self-hosting.md) for custom domains, MCP behind Bot Fight Mode, backups, and password recovery.

@@ -2,3 +2,6 @@ WAVEBOOK_ORIGIN=http://127.0.0.1:5173
 WAVEBOOK_TIMEZONE=UTC
 WAVEBOOK_SETUP_KEY=
 BETTER_AUTH_SECRET=
+# Optional: add RESEND_API_KEY (and optionally WAVEBOOK_EMAIL_FROM) to unlock direct email delivery & overdue reminders
+# RESEND_API_KEY=
+# WAVEBOOK_EMAIL_FROM=

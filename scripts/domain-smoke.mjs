@@ -57,6 +57,20 @@ async function sharedEstimate(origin, token, expected = 200) {
   return data
 }
 
+async function sharedPortal(origin, token, expected = 200) {
+  const response = await fetch(origin + '/api/portal/' + token)
+  assert.equal(response.status, expected)
+  assertSecurityHeaders(response)
+  const data = await response.json()
+  if (expected === 200) {
+    assert.doesNotMatch(
+      JSON.stringify(data),
+      /"(?:id|invoiceId|clientId|entryIds|expenseIds|expenseId|paymentNote|activeLink|activePortalLink|emailDeliveries)":/,
+    )
+  }
+  return data
+}
+
 export async function verifyInvoice(api, origin) {
   const run = (action, status) => api('run', { ...action, requestId: randomUUID() }, status)
   const before = await api('backup')
@@ -368,7 +382,113 @@ export async function verifyInvoice(api, origin) {
     'expenses (standard + mileage), non-taxable claim, double-billing 409, partial lock, duplicate ok',
   )
 
-  // Recurring schedule create, activate, early run, and backup v6 round-trip.
+  // Milestone 4: Payment link modes, client portal /api/portal/:token headers/redaction/respond, and restore safety.
+  await run({ op: 'updateBilling', billing: { defaultPaymentUrl: 'javascript:alert(1)' } }, 409)
+  await run({ op: 'updateBilling', billing: { defaultPaymentUrl: 'https://buy.stripe.com/domain_default' } })
+  assert.equal((await shared(origin, liveInvToken)).paymentUrl, 'https://buy.stripe.com/domain_default')
+  await run({
+    op: 'setInvoicePaymentLink',
+    id: liveInvId,
+    paymentLinkMode: 'custom',
+    paymentUrl: 'https://pay.wise.com/custom_domain',
+  })
+  assert.equal((await shared(origin, liveInvToken)).paymentUrl, 'https://pay.wise.com/custom_domain')
+  await run({ op: 'setInvoicePaymentLink', id: liveInvId, paymentLinkMode: 'none', paymentUrl: '' })
+  assert.equal((await shared(origin, liveInvToken)).paymentUrl, undefined)
+  await run({ op: 'setInvoicePaymentLink', id: liveInvId, paymentLinkMode: 'inherit', paymentUrl: '' })
+  assert.equal((await shared(origin, liveInvToken)).paymentUrl, 'https://buy.stripe.com/domain_default')
+
+  const { token: portalToken } = await run({ op: 'clientPortalLink', id: clientId })
+  const portal = await sharedPortal(origin, portalToken)
+  assert.equal(portal.client.name, 'Studio')
+  assert.equal(portal.summary.openEstimateCount, 1)
+  assert(
+    portal.invoices.some(
+      (i) => i.number === expectedLiveInv && i.paymentUrl === 'https://buy.stripe.com/domain_default',
+    ),
+  )
+  assert(portal.invoices.some((i) => i.number === expectedFirstInv && i.paymentUrl === undefined))
+  assert(!JSON.stringify(portal).includes(clientId))
+  assert(!JSON.stringify(portal).includes(liveInvId))
+  assert(!JSON.stringify(portal).includes(portalToken))
+  assert(!JSON.stringify(portal).includes('private deposit reference'))
+
+  // Portal respond abuse guards & stale 409 -> 200 accept.
+  const portalRespondUrl = origin + '/api/portal/' + portalToken + '/respond'
+  const portalEst = portal.estimates.find((e) => e.number === expectedLiveEst)
+  assert(portalEst)
+  for (const [label, url, headers, body, expectedStatus] of [
+    [
+      'portal foreign origin',
+      portalRespondUrl,
+      { origin: 'https://evil.example', 'Content-Type': 'application/json' },
+      JSON.stringify({ ref: portalEst.ref, revision: portalEst.revision, action: 'decline' }),
+      403,
+    ],
+    [
+      'portal missing origin',
+      portalRespondUrl,
+      { 'Content-Type': 'application/json' },
+      JSON.stringify({ ref: portalEst.ref, revision: portalEst.revision, action: 'decline' }),
+      403,
+    ],
+    [
+      'portal oversized body',
+      portalRespondUrl,
+      { origin, 'Content-Type': 'application/json' },
+      JSON.stringify({
+        ref: portalEst.ref,
+        revision: portalEst.revision,
+        action: 'decline',
+        note: 'x'.repeat(9000),
+      }),
+      413,
+    ],
+    [
+      'portal malformed token',
+      origin + '/api/portal/bad-token/respond',
+      { origin, 'Content-Type': 'application/json' },
+      JSON.stringify({ ref: portalEst.ref, revision: portalEst.revision, action: 'decline' }),
+      404,
+    ],
+  ]) {
+    const res = await fetch(url, { method: 'POST', headers, body })
+    assert.equal(res.status, expectedStatus, `abuse guard failed for ${label}`)
+    assertSecurityHeaders(res)
+  }
+
+  const portalStale = await fetch(portalRespondUrl, {
+    method: 'POST',
+    headers: { origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ref: portalEst.ref,
+      revision: portalEst.revision + 99,
+      action: 'accept',
+      signerName: 'Portal Buyer',
+    }),
+  })
+  assert.equal(portalStale.status, 409)
+  assertSecurityHeaders(portalStale)
+  const portalStaleData = await portalStale.json()
+  assert(portalStaleData.portal)
+
+  const portalAccept = await fetch(portalRespondUrl, {
+    method: 'POST',
+    headers: { origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ref: portalEst.ref,
+      revision: portalEst.revision,
+      action: 'accept',
+      signerName: 'Portal Buyer',
+    }),
+  })
+  assert.equal(portalAccept.status, 200)
+  assertSecurityHeaders(portalAccept)
+  const portalAccepted = await portalAccept.json()
+  assert.equal(portalAccepted.summary.openEstimateCount, 0)
+  console.log('clientPortalLink, payment URL modes, /api/portal/:token headers/redaction/guards/respond ok')
+
+  // Recurring schedule create, activate, early run, and backup v7 round-trip.
   const { id: scheduleId } = await run({
     op: 'createRecurring',
     clientId,
@@ -387,25 +507,27 @@ export async function verifyInvoice(api, origin) {
   console.log('createRecurring, setRecurringActive, runRecurringNow 200 ok')
 
   const backup = await api('backup')
-  assert.equal(backup.version, 6)
+  assert.equal(backup.version, 7)
   assert.equal(backup.expenses.length, before.expenses.length + 2)
   const backupJson = JSON.stringify(backup)
-  for (const secret of [token, estToken, liveInvToken, liveEstToken]) {
+  for (const secret of [token, estToken, liveInvToken, liveEstToken, portalToken]) {
     assert(!backupJson.includes(secret), 'share token leaked in backup JSON')
   }
-  assert.doesNotMatch(backupJson, /"(?:digest|token|links|invoiceLinks|estimateLinks)":/)
+  assert.doesNotMatch(backupJson, /"(?:digest|token|links|invoiceLinks|estimateLinks|clientLinks)":/)
   const runRow = backup.recurringRuns.find((r) => r.scheduleId === scheduleId)
   assert(runRow, 'expected recurringRuns row in backup')
   assert.equal(runRow.runDate, '2099-05-01')
   assert.equal(runRow.invoiceId, recurringInvId)
   return {
     backup,
+    clientId,
     token,
     estToken,
     liveInvId,
     liveInvToken,
     liveEstId,
     liveEstToken,
+    portalToken,
     draft,
     expDraftCmd,
     expCashId,
@@ -427,12 +549,20 @@ export async function verifyRestore(api, origin, saved) {
   await sharedEstimate(origin, saved.estToken, 404)
   await shared(origin, saved.liveInvToken, 404)
   await sharedEstimate(origin, saved.liveEstToken, 404)
+  await sharedPortal(origin, saved.portalToken, 404)
   const expectedBackup = {
     ...saved.backup,
+    billing: {
+      ...saved.backup.billing,
+      reminders: { ...saved.backup.billing.reminders, enabled: false },
+    },
     recurringSchedules: saved.backup.recurringSchedules.map((s) => ({ ...s, active: false })),
   }
   assert.deepEqual(await api('backup'), expectedBackup)
   const state = await api('workspace')
+  assert.equal(state.clients.find((c) => c.id === saved.clientId).activePortalLink, false)
+  assert.equal(state.billing.reminders.enabled, false)
+  assert.equal(state.billing.defaultPaymentUrl, 'https://buy.stripe.com/domain_default')
   const invoice = state.invoices.find((i) => i.id === saved.id)
   assert.equal(invoice.amountCents, 13500)
   assert.equal(invoice.paidTotalCents, 13500)
@@ -464,7 +594,7 @@ export async function verifyRestore(api, origin, saved) {
   assert.match((await api('run', { ...saved.expDraftCmd, requestId: randomUUID() }, 409)).error, /billed/)
   await api('restore', saved.backup, 409)
   console.log(
-    'Backup v6 restored on second Worker, expenses/claims/estimates/recurring paused invariants preserved, nonempty restore 409',
+    'Backup v7 restored on second Worker, portal links revoked, reminders disabled, expenses/claims/estimates/recurring paused invariants preserved, nonempty restore 409',
   )
   return expectedBackup
 }

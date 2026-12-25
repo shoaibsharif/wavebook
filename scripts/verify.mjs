@@ -1,7 +1,9 @@
 import './init.mjs'
 import { verifyInvoice, verifyRestore } from './domain-smoke.mjs'
+import { verifyResendFixture } from './resend-smoke.mjs'
 import { chromium } from '@playwright/test'
 import { createServer } from 'vite'
+import { createServer as createHttpServer } from 'node:http'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -28,7 +30,53 @@ const config = {
 }
 const envDir = mkdtempSync(join(tmpdir(), 'wavebook-verify-'))
 const login = { email: 'fixture@example.org', password: 'Temporary-test-password-43' }
-async function fixture(fn) {
+async function startMockResendServer() {
+  const requests = []
+  let nextStatus = 200
+  let nextPayload = { id: 're_mock_default' }
+  const httpServer = createHttpServer((req, res) => {
+    const chunks = []
+    req.on('data', (chunk) => chunks.push(chunk))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      let body = {}
+      try {
+        body = JSON.parse(raw)
+      } catch {
+        // Ignore malformed test body.
+      }
+      requests.push({
+        method: req.method,
+        url: req.url,
+        auth: req.headers.authorization || '',
+        idempotencyKey: req.headers['idempotency-key'] || '',
+        body,
+      })
+      res.writeHead(nextStatus, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(nextPayload))
+    })
+  })
+  httpServer.listen(0, '127.0.0.1')
+  await once(httpServer, 'listening')
+  const { port: mockPort } = httpServer.address()
+  return {
+    url: 'http://127.0.0.1:' + mockPort,
+    requests,
+    setNextResponse(status, payload) {
+      nextStatus = status
+      nextPayload = payload
+    },
+    close: () => new Promise((resolve) => httpServer.close(resolve)),
+  }
+}
+
+async function fixture(fn, extraEnv = {}) {
+  const prevEnv = {}
+  for (const key of ['RESEND_API_KEY', 'WAVEBOOK_EMAIL_FROM', 'WAVEBOOK_RESEND_URL']) {
+    prevEnv[key] = process.env[key]
+    if (extraEnv[key] === undefined) delete process.env[key]
+    else process.env[key] = extraEnv[key]
+  }
   process.env.WAVEBOOK_TEST = randomUUID()
   const server = await createServer({
     envDir,
@@ -89,6 +137,10 @@ async function fixture(fn) {
     return await fn(api)
   } finally {
     await server.close()
+    for (const [key, val] of Object.entries(prevEnv)) {
+      if (val === undefined) delete process.env[key]
+      else process.env[key] = val
+    }
   }
 }
 try {
@@ -106,7 +158,7 @@ try {
       try {
         const r = await promisify(execFile)(process.execPath, ['scripts/' + script + '.mjs'], {
           env: { ...process.env, ORIGIN: origin },
-          timeout: 100000,
+          timeout: 150000,
         })
         process.stdout.write(r.stdout)
         if (r.stderr) process.stderr.write(r.stderr)
@@ -119,6 +171,16 @@ try {
   })
   const restoredBackup = await fixture((api) => verifyRestore(api, origin, saved))
   await verifyPasswords({ origin, login, config, backup: restoredBackup })
+  const mockResend = await startMockResendServer()
+  try {
+    await fixture((api) => verifyResendFixture({ origin, api, login, mockResend }), {
+      RESEND_API_KEY: 're_mock_test_key',
+      WAVEBOOK_EMAIL_FROM: 'billing@mock-studio.example',
+      WAVEBOOK_RESEND_URL: mockResend.url,
+    })
+  } finally {
+    await mockResend.close()
+  }
 } finally {
   rmSync(envDir, { recursive: true, force: true })
 }

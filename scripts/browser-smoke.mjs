@@ -1237,6 +1237,7 @@ try {
   // Discard the expense draft and verify claim release.
   await page.goto(expenseDraftUrl)
   await confirm('Discard draft')
+  await expect(page).toHaveURL(origin + '/invoices')
   await nav('Expenses').click()
   await expect(deltaRow).toContainText('Unbilled')
   await expect(mileRow).toContainText('Unbilled')
@@ -1309,9 +1310,218 @@ try {
     'Profit & Loss (exact figures, prior comparison, 320/360/390px, mileage footnote) and Expense Details CSV/PDF ok',
   )
 
-  // Leave the shared test workspace at the original zero tax rate for the domain smoke fixture.
+  // ---- Milestone 4: Zero-config Settings, Send modal (mailto + no auto-mark-sent), Pay invoice button, and /c/:token Client Portal ----
+  async function assertModalFits(tab, label) {
+    const dlg = tab.getByRole('dialog')
+    await expect(dlg).toBeVisible()
+    for (const width of [320, 360, 390]) {
+      await tab.setViewportSize({ width, height: 844 })
+      const fit = await dlg.evaluate((el) => {
+        const rect = el.getBoundingClientRect()
+        return {
+          ok: el.scrollWidth <= el.clientWidth + 1 && rect.left >= -1 && rect.right <= window.innerWidth + 1,
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          left: rect.left,
+          right: rect.right,
+          innerWidth: window.innerWidth,
+        }
+      })
+      assert(fit.ok, `${label} modal overflows at ${width}px: ${JSON.stringify(fit)}`)
+    }
+    await tab.setViewportSize({ width: 1360, height: 960 })
+  }
+
+  // 1. Settings zero-config progressive disclosure + Default payment link + 320/360/390px layout check.
+  await nav('Settings').click()
+  await expect(page.getByText(/Direct email sending and gentle overdue reminders are off/)).toBeVisible()
+  await expect(page.getByLabel('From email')).toHaveCount(0)
+  await expect(page.getByRole('checkbox', { name: /Send gentle overdue invoice reminders/ })).toHaveCount(0)
+  await field('Default payment link (optional)').fill('https://buy.stripe.com/test_smoke_pay')
+  await button('Save billing defaults').click()
+  await expect(page.getByRole('status')).toHaveText('Billing defaults saved.')
+  for (const width of [320, 360, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    assert(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      `settings overflows at ${width}px`,
+    )
+  }
+  await page.setViewportSize({ width: 1360, height: 960 })
+
+  // 2. Send modal on unpaid issued invoice TIME-0043: zero Resend button, /i/ link helper, mailto: does NOT auto-mark sent, Pay invoice on /i/:token.
+  await nav('Invoices').click()
+  await page
+    .locator('.invoices-table tbody tr')
+    .filter({ hasText: 'TIME-0043' })
+    .getByRole('link', { name: 'View' })
+    .click()
+  await expect(page.getByRole('heading', { name: 'Invoice TIME-0043' })).toBeVisible()
+  await button('Send invoice').click()
+  await expect(dialog.getByRole('button', { name: 'Send email', exact: true })).toHaveCount(0)
+  await assertModalFits(page, 'Send invoice')
+  const mailtoAnchor = dialog.getByRole('link', { name: 'Open in email app', exact: true })
+  const initialMailtoHref = await mailtoAnchor.getAttribute('href')
+  assert(
+    initialMailtoHref && initialMailtoHref.startsWith('mailto:billing@example.org?subject='),
+    'bad mailto href: ' + initialMailtoHref,
+  )
+  assert(initialMailtoHref.includes('%0D%0A'), 'mailto missing %0D%0A encoding')
+  assert(!initialMailtoHref.includes('+'), 'mailto should not use + for spaces')
+  // Prevent external mailto handler launch in headless Chromium while testing click state.
+  await mailtoAnchor.evaluate((a) => a.addEventListener('click', (e) => e.preventDefault(), { once: true }))
+  await mailtoAnchor.click()
+  // Clicking mailto: must NEVER auto-mark sent; it shows explicit confirmation first.
+  await expect(dialog.getByText('Did you send it?')).toBeVisible()
+  await dialog.getByRole('button', { name: 'Mark as sent', exact: true }).click()
+  await expect(dialog.getByText('Marked as sent.')).toBeVisible()
+  // Create /i/ link inside Send modal and verify it inserts into the message body & mailto href.
+  await dialog.getByRole('button', { name: 'Create link & insert', exact: true }).click()
+  await expect(dialog.getByLabel('Link')).toHaveValue(/^http:\/\/127\.0\.0\.1:\d+\/i\/[\w-]+$/)
+  const timeInvShareUrl = await dialog.getByLabel('Link').inputValue()
+  const mailtoWithLink = await mailtoAnchor.getAttribute('href')
+  assert(
+    mailtoWithLink && mailtoWithLink.includes(encodeURIComponent(timeInvShareUrl)),
+    'mailto missing share link',
+  )
+  await dialog.getByRole('button', { name: 'Done', exact: true }).click()
+  await expect(page.locator('.invoice-lock')).toContainText('Sent and locked')
+
+  // Verify Pay invoice button on unpaid /i/:token (shows exact balance + hostname).
+  const anonPay = await browser.newContext()
+  const payVisitor = await anonPay.newPage()
+  await payVisitor.goto(timeInvShareUrl)
+  const payLink = payVisitor.getByRole('link', { name: 'Pay invoice' })
+  await expect(payLink).toHaveAttribute('href', 'https://buy.stripe.com/test_smoke_pay')
+  await expect(payLink).toHaveAttribute('target', '_blank')
+  await expect(payLink).toHaveAttribute('rel', 'noopener noreferrer')
+  await expect(payVisitor.locator('.public-pay-action')).toContainText('Opens buy.stripe.com')
+  await expect(payVisitor.locator('.public-pay-action')).toContainText('$2,121.70')
+  await anonPay.close()
+
+  // Revoke TIME-0043's individual /i/:token link to verify revoking /i/ does NOT hide it from /c/:token.
+  await confirm('Revoke link')
+
+  // 3. Create an open sent estimate EST-0002 so the client portal exercises inline estimate review + stale 409 + accept.
+  await page.goto(origin + '/invoices/estimates')
+  await button('New estimate').click()
+  await dialog.getByRole('combobox', { name: 'Client' }).click()
+  await page.getByRole('option', { name, exact: true }).click()
+  await button('Create draft estimate').click()
+  await expect(page).toHaveURL(/\/invoices\/estimates\/[\w-]+$/)
+  const portalEstEditUrl = page.url()
+  await field('Line 1 title').fill('Portal Phase 2')
+  await field('Line 1 rate').fill('400')
+  await button('Save draft').click()
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible()
+  await confirm('Mark as sent')
+  await expect(page.getByRole('heading', { name: 'Estimate EST-0002' })).toBeVisible()
+
+  // 4. Create Client Portal link on /clients/$clientId and verify anonymous /c/:token end-to-end.
+  await page.goto(clientDetailUrl)
+  await button('Create portal link').click()
+  await expect(field('Link')).toHaveValue(/^http:\/\/127\.0\.0\.1:\d+\/c\/[\w-]+$/)
+  const portalUrl = await field('Link').inputValue()
+  const portalToken = new URL(portalUrl).pathname.split('/').at(-1)
+  await page.reload()
+  await expect(page.getByText(/An active portal link exists/)).toBeVisible()
+
+  const anonPortal = await browser.newContext()
+  const portalPage = await anonPortal.newPage()
+  const portalPageResp = await portalPage.goto(portalUrl)
+  assert.equal(portalPageResp.headers()['content-security-policy'], "frame-ancestors 'none'")
+  assert.equal(portalPageResp.headers()['x-robots-tag'], 'noindex, nofollow')
+  assert.equal(portalPageResp.headers()['cache-control'], 'no-store')
+  assert.equal(portalPageResp.headers()['referrer-policy'], 'no-referrer')
+  await expect(portalPage).toHaveTitle('Client Portal')
+  await expect(portalPage.getByRole('heading', { name, exact: true })).toBeVisible()
+  await expect(portalPage.locator('.portal-kpis')).toContainText('$2,933.58')
+  await expect(portalPage.locator('.portal-kpis')).toContainText('2 open invoices')
+  // Zero WaveBook branding and zero internal UUIDs on /c/:token.
+  const portalText = await portalPage.locator('body').innerText()
+  assert.doesNotMatch(
+    portalText,
+    /WaveBook|Deposit wire note|ACH transfer|[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/i,
+  )
+  assert(!portalText.includes(portalToken))
+  // TIME-0043 is visible even though its /i/ link was revoked, and shows Pay invoice; INV-0042 (paid) has NO Pay invoice button!
+  const openSection = portalPage.locator('section.panel').filter({ hasText: 'Open invoices' })
+  const timePortalRow = openSection.locator('.portal-row').filter({ hasText: 'TIME-0043' })
+  await expect(timePortalRow).toBeVisible()
+  await expect(timePortalRow.getByRole('link', { name: 'Pay invoice' })).toHaveAttribute(
+    'href',
+    'https://buy.stripe.com/test_smoke_pay',
+  )
+  const paidSection = portalPage.locator('section.panel').filter({ hasText: 'Paid invoices' })
+  await expect(paidSection).toContainText('INV-0042')
+  await expect(paidSection.getByRole('link', { name: 'Pay invoice' })).toHaveCount(0)
+
+  // Client-side bulk ZIP download from /c/:token contains both issued invoices and passes unzip -t.
+  const portalZipEvent = portalPage.waitForEvent('download')
+  await portalPage.getByRole('button', { name: 'Download all PDFs (.zip)' }).click()
+  const portalZip = await portalZipEvent
+  const portalZipPath = await portalZip.path()
+  assert.match(execFileSync('unzip', ['-t', portalZipPath], { encoding: 'utf8' }), /No errors detected/)
+  const portalZipList = execFileSync('unzip', ['-l', portalZipPath], { encoding: 'utf8' })
+  assert.match(portalZipList, /INV-0042-.*\.pdf/)
+  assert.match(portalZipList, /TIME-0043-.*\.pdf/)
+
+  // Inline estimate review + stale 409 conflict + accept in /c/:token.
+  await portalPage
+    .locator('.portal-row')
+    .filter({ hasText: 'EST-0002' })
+    .getByRole('button', { name: 'Review & respond' })
+    .click()
+  await assertModalFits(portalPage, 'Portal estimate review')
+  await portalPage.getByRole('dialog').getByRole('button', { name: 'Accept estimate', exact: true }).click()
+  await portalPage.getByRole('dialog').getByLabel('Your name').fill('Sam Portal')
+
+  // Owner updates EST-0002 price before client clicks Confirm acceptance -> triggers 409 + fresh portal!
+  await page.goto(portalEstEditUrl)
+  await button('Edit estimate').click()
+  await field('Line 1 rate').fill('450')
+  await button('Save changes').click()
+
+  await portalPage
+    .getByRole('dialog')
+    .getByRole('button', { name: 'Confirm acceptance', exact: true })
+    .click()
+  await expect(portalPage.getByRole('dialog').getByRole('alert')).toContainText('This estimate was updated')
+  await expect(portalPage.getByRole('dialog')).toContainText('$487.13')
+
+  // Accept updated estimate cleanly via portal.
+  await portalPage.getByRole('dialog').getByRole('button', { name: 'Accept estimate', exact: true }).click()
+  await portalPage.getByRole('dialog').getByLabel('Your name').fill('Sam Portal')
+  await portalPage
+    .getByRole('dialog')
+    .getByRole('button', { name: 'Confirm acceptance', exact: true })
+    .click()
+  await expect(portalPage.getByRole('dialog').getByRole('status')).toContainText('Accepted')
+  await portalPage.getByRole('dialog').getByRole('button', { name: 'Close' }).click()
+
+  // Mobile 320px/360px/390px overflow check on /c/:token.
+  for (const width of [320, 360, 390]) {
+    await portalPage.setViewportSize({ width, height: 844 })
+    assert(
+      await portalPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      `client portal overflows at ${width}px`,
+    )
+  }
+
+  // Owner revokes portal link -> anonymous visitor immediately gets 404 unavailable message!
+  await page.goto(clientDetailUrl)
+  await confirm('Revoke portal link')
+  await portalPage.reload()
+  await expect(portalPage.getByRole('alert')).toHaveText('This client portal is no longer available.')
+  await anonPortal.close()
+  console.log(
+    'Zero-config Settings, Send modal (mailto + confirmation), Pay invoice, and /c/:token portal (redaction, ZIP, inline estimate 409/accept, 320/360/390px, revoke) ok',
+  )
+
+  // Leave the shared test workspace at the original zero tax rate and blank default payment link for domain smoke.
   await nav('Settings').click()
   await field('Tax rate (%)').fill('0')
+  await field('Default payment link (optional)').fill('')
   await button('Save billing defaults').click()
   await expect(page.getByRole('status')).toHaveText('Billing defaults saved.')
   console.log(

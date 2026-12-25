@@ -549,77 +549,91 @@ function ShareInvoice({ invoice }: { invoice: Invoice }) {
 function PaymentLinkCard({ invoice }: { invoice: Invoice }) {
   const { state, run } = useWorkspace()
   const { act, busy, error } = useTask()
+  const [editing, setEditing] = useState(false)
   const [mode, setMode] = useState<PaymentLinkMode>(invoice.paymentLinkMode)
   const [url, setUrl] = useState(invoice.paymentUrl)
-  const [saved, setSaved] = useState(false)
-  const effectiveUrl = resolveInvoicePaymentUrl(
+  const currentEffectiveUrl = resolveInvoicePaymentUrl(invoice, state.billing)
+  const previewEffectiveUrl = resolveInvoicePaymentUrl(
     { ...invoice, paymentLinkMode: mode, paymentUrl: mode === 'custom' ? url : '' },
     state.billing,
   )
-  const dirty = mode !== invoice.paymentLinkMode || (mode === 'custom' && url.trim() !== invoice.paymentUrl)
   return (
     <section className="panel inset stack">
       <h3>Payment link</h3>
-      <form
-        className="stack"
-        onSubmit={(e) => {
-          e.preventDefault()
-          setSaved(false)
-          act(async () => {
-            await run({
-              op: 'setInvoicePaymentLink',
-              id: invoice.id,
-              paymentLinkMode: mode,
-              paymentUrl: mode === 'custom' ? url.trim() : '',
-            })
-            setSaved(true)
-          })
-        }}
-      >
-        <SelectField<PaymentLinkMode>
-          label="Pay invoice button"
-          options={paymentLinkModes}
-          value={mode}
-          onChange={(next) => {
-            setSaved(false)
-            setMode(next)
-            if (next !== 'custom') setUrl('')
+      <p className="small">
+        {currentEffectiveUrl
+          ? `Unpaid view shows Pay invoice (${paymentUrlHost(currentEffectiveUrl)}).`
+          : 'Pay invoice button is hidden for this invoice.'}
+      </p>
+      <div>
+        <Button
+          className="btn"
+          onClick={() => {
+            setMode(invoice.paymentLinkMode)
+            setUrl(invoice.paymentUrl)
+            setEditing(true)
           }}
-        />
-        {mode === 'custom' && (
-          <label>
-            Custom payment URL
-            <Input
-              className="field"
-              type="url"
-              required
-              maxLength={2048}
-              placeholder="https://buy.stripe.com/..."
-              value={url}
-              onValueChange={(v) => {
-                setSaved(false)
-                setUrl(v)
+        >
+          Edit payment link
+        </Button>
+      </div>
+      {editing && (
+        <Modal title="Invoice payment link" onClose={() => setEditing(false)}>
+          <form
+            className="stack"
+            onSubmit={(e) => {
+              e.preventDefault()
+              act(async () => {
+                await run({
+                  op: 'setInvoicePaymentLink',
+                  id: invoice.id,
+                  paymentLinkMode: mode,
+                  paymentUrl: mode === 'custom' ? url.trim() : '',
+                })
+                setEditing(false)
+              })
+            }}
+          >
+            <SelectField<PaymentLinkMode>
+              label="Pay invoice button"
+              options={paymentLinkModes}
+              value={mode}
+              onChange={(next) => {
+                setMode(next)
+                if (next !== 'custom') setUrl('')
               }}
             />
-          </label>
-        )}
-        <p className="small">
-          {effectiveUrl
-            ? `Unpaid view shows Pay invoice (${paymentUrlHost(effectiveUrl)}).`
-            : 'Pay invoice button is hidden for this invoice.'}
-        </p>
-        {error}
-        <div className="row actions wrap">
-          <Button type="submit" className="btn" disabled={busy || !dirty}>
-            Save payment link
-          </Button>
-          {saved && (
-            <span className="small" role="status">
-              Saved.
-            </span>
-          )}
-        </div>
-      </form>
+            {mode === 'custom' && (
+              <label>
+                Custom payment URL
+                <Input
+                  className="field"
+                  type="url"
+                  required
+                  maxLength={2048}
+                  placeholder="https://buy.stripe.com/..."
+                  value={url}
+                  onValueChange={setUrl}
+                />
+              </label>
+            )}
+            <p className="small">
+              {previewEffectiveUrl
+                ? `Unpaid view will show Pay invoice (${paymentUrlHost(previewEffectiveUrl)}).`
+                : 'Pay invoice button will stay hidden.'}
+            </p>
+            {error}
+            <div className="row between">
+              <Button type="button" className="btn" onClick={() => setEditing(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" className="btn primary" disabled={busy}>
+                Save payment link
+              </Button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </section>
   )
 }

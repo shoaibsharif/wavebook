@@ -1,6 +1,6 @@
 # Self-host WaveBook on Cloudflare
 
-Use one installation per business. A single Cloudflare Worker serves the web app, public invoice links (`/i/:token`), and the MCP endpoint (`/api/mcp`). A SQLite-backed Durable Object (`WorkspaceObject`) stores your workspace. You do not need a separate database, R2 bucket, or email service.
+Use one installation per business. A single Cloudflare Worker serves the web app, public invoice links (`/i/:token`), estimate links (`/e/:token`), passwordless client portals (`/c/:token`), and the MCP endpoint (`/api/mcp`). A SQLite-backed Durable Object (`WorkspaceObject`) stores your workspace. You do not need a separate database, R2 bucket, or email service.
 
 ## One-click deploy (Deploy to Cloudflare button)
 
@@ -10,12 +10,14 @@ Click the **Deploy to Cloudflare** button in the [README](../README.md):
 2. Wait for the initial build and deploy to complete. Cloudflare creates the Worker and provisions the SQLite-backed `WorkspaceObject` Durable Object automatically.
 3. In the Cloudflare dashboard, open your Worker → **Settings → Variables and Secrets** and add these **Secrets**:
 
-| Name                 | Required | Value                                                                                                       |
-| -------------------- | -------- | ----------------------------------------------------------------------------------------------------------- |
-| `WAVEBOOK_ORIGIN`    | Yes      | Exact HTTPS origin such as `https://wavebook.your-subdomain.workers.dev`. Omit the path and trailing slash. |
-| `BETTER_AUTH_SECRET` | Yes      | A stable random value of at least 32 characters (`openssl rand -hex 32`). Keep a copy in a password manager |
-| `WAVEBOOK_SETUP_KEY` | Yes      | A separate random value (`openssl rand -hex 32`) used once to create the owner account                      |
-| `WAVEBOOK_TIMEZONE`  | Optional | IANA time zone such as `America/Chicago` (defaults to `UTC`). Controls today's date in the app              |
+| Name                  | Required | Value                                                                                                                                 |
+| --------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `WAVEBOOK_ORIGIN`     | Yes      | Exact HTTPS origin such as `https://wavebook.your-subdomain.workers.dev`. Omit the path and trailing slash.                           |
+| `BETTER_AUTH_SECRET`  | Yes      | A stable random value of at least 32 characters (`openssl rand -hex 32`). Keep a copy in a password manager                           |
+| `WAVEBOOK_SETUP_KEY`  | Yes      | A separate random value (`openssl rand -hex 32`) used once to create the owner account                                                |
+| `WAVEBOOK_TIMEZONE`   | Optional | IANA time zone such as `America/Chicago` (defaults to `UTC`). Controls today's date, recurring runs, and reminder hours               |
+| `RESEND_API_KEY`      | Optional | Resend API key to unlock 1-click direct email sending and gentle overdue invoice reminders. Omit for zero-config `mailto:` sending    |
+| `WAVEBOOK_EMAIL_FROM` | Optional | Default sender email (such as `billing@yourdomain.com`) on a domain verified in Resend. Can also be set or overridden in **Settings** |
 
 4. Open your Worker's HTTPS URL. Enter `WAVEBOOK_SETUP_KEY` and create your owner account.
 5. Sign out, then sign back in. Open **Settings** to configure your business details, invoice defaults, and services.
@@ -94,7 +96,7 @@ Recovery signs out all browsers and revokes MCP grants while keeping all workspa
 3. Open **Settings → Restore backup**, select the JSON file, and confirm.
 4. Verify your clients, time entries, invoices, and next invoice number before retiring the original installation.
 
-Backups (v3) include clients, projects, services, billing defaults, time entries, the active timer, invoices (including designs, line items, payments, and claimed entries), and sequence numbers. They exclude passwords, sessions, OAuth grants, share tokens, and retry receipts. Restore refuses to overwrite a populated workspace.
+Backups (v7) include clients, projects, services, billing defaults (including optional payment link and email preferences), time entries, expenses, the active timer, invoices (including designs, line items, payments, payment link mode, consumed reminder steps, and claimed time/expenses), estimates, recurring schedules and runs, and sequence numbers. They exclude passwords, sessions, OAuth grants, invoice/estimate/portal share tokens, email delivery logs, and retry receipts. Restoring imports recurring schedules paused and overdue reminders disabled, and refuses to overwrite a populated workspace.
 
 ## Local development
 
