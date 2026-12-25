@@ -90,7 +90,7 @@ Review unbilled time with `list_time` and billable expenses with `list_expenses`
 
 When invoicing time, use `format` set to `detailed` (one line per entry), `grouped` (one per project and service, the default), or `simple` (one per project), and optional `explicitRateCents` to override hourly rates. Billable expense lines default to `taxable: false` so tax-inclusive reimbursements are not taxed a second time when an invoice has tax configured. Each line item supports an optional `taxable` boolean.
 
-Sending `lineItems` on `update_invoice_draft` replaces the entire line list while preserving existing claims unless a subset `expenseIds` array is also supplied. Passing a subset `expenseIds` without `lineItems` automatically removes the released expense lines.
+Sending `lineItems` on `update_invoice_draft` replaces the line list; when the draft has claimed expenses, keep the `id` of each retained expense line (from `get_invoice`) or release that expense in `expenseIds` in the same call. Passing a subset `expenseIds` without `lineItems` automatically removes the released expense lines.
 
 To filter `list_invoices`, set `status` to `all`, `draft`, `issued`, `sent`, `partial` (includes overdue partial invoices), `overdue`, `outstanding`, or `paid`. Draft summaries report `balanceDueCents: 0`.
 

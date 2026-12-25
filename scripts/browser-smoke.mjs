@@ -1204,17 +1204,18 @@ try {
   const expenseDraftUrl = page.url()
   // Tax rate default is still 8.25%, yet both expense lines default to non-taxable so total stays $537.00!
   await expect(paper.locator('.paper-total')).toContainText('$537.00')
-  // Verify toggling Taxable ON for an expense line sets explicit taxable: true and adds tax, then toggling OFF restores $537.00.
+  // Verify toggling Taxable ON for an expense line sets explicit taxable: true and adds exact 8.25% tax, then OFF restores $537.00.
+  const line1Title = await field('Line 1 title').inputValue()
+  const expectedTaxedTotal = line1Title.includes('Delta Air') ? '$574.13' : '$544.18'
   const firstTaxToggle = paper
     .locator('.line-tax-toggle input[type="checkbox"], .line-tax-toggle [role="checkbox"]')
     .first()
   await firstTaxToggle.click()
-  await expect(paper.locator('.paper-total')).not.toContainText('$537.00')
+  await expect(paper.locator('.paper-total')).toContainText(expectedTaxedTotal)
   await firstTaxToggle.click()
   await expect(paper.locator('.paper-total')).toContainText('$537.00')
   await expect(field('Currency')).toBeDisabled()
   // Release specifically Delta Air via WCAG 2.5.3 "Remove from invoice, line N" and assert exact $87.00 remaining total.
-  const line1Title = await field('Line 1 title').inputValue()
   const deltaLineNum = line1Title.includes('Delta Air') ? 1 : 2
   await page.getByRole('button', { name: `Remove from invoice, line ${deltaLineNum}` }).click()
   await button('Save draft').click()

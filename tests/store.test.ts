@@ -2679,12 +2679,26 @@ test('expenses support mileage rateMills, category normalization, partial locks,
     expectedRevision: 1,
     template: { notes: 'Still 501 recurring lines' },
   })
+  // S-1: Resubmitting all 501 lines with an edit succeeds while growing to 502 is rejected.
+  await bigStore.run({
+    op: 'updateRecurring',
+    requestId: 'big-rec-edit-lines-ok',
+    id: 'rec-big',
+    expectedRevision: 2,
+    template: {
+      lineItems: bigLines.map((item, idx) => (idx === 0 ? { ...item, title: 'Renamed Item 1' } : item)),
+    },
+  })
+  assert.equal(
+    bigStore.read().recurringSchedules.find((s) => s.id === 'rec-big')?.template.lineItems[0].title,
+    'Renamed Item 1',
+  )
   await rejects(
     bigStore.run({
       op: 'updateRecurring',
       requestId: 'big-rec-edit-grow',
       id: 'rec-big',
-      expectedRevision: 2,
+      expectedRevision: 3,
       template: {
         lineItems: [
           ...bigLines,
@@ -2698,7 +2712,7 @@ test('expenses support mileage rateMills, category normalization, partial locks,
     op: 'runRecurringNow',
     requestId: 'big-rec-run',
     id: 'rec-big',
-    expectedRevision: 2,
+    expectedRevision: 3,
   })
   assert.equal(bigStore.read().invoices.find((i) => i.id === bigRunInvId)?.design.lineItems.length, 501)
 

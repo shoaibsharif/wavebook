@@ -812,30 +812,23 @@ export async function tools(request: Request, store: Store, write: boolean, cons
         if (invoice.status !== 'draft') return { error: 'Only draft invoices can be edited.' }
         const changes = invoiceFields(fields, invoice.design)
         if (fields.lineItems && changes.design.lineItems) {
-          const effectiveExpenseIds = new Set(expenseIds ?? invoice.expenseIds)
+          const retained = new Set(expenseIds ?? invoice.expenseIds)
           const existingExpenseLines = new Map<string, string>()
           for (const item of invoice.design.lineItems) {
-            if (item.kind === 'expense' && item.expenseId && effectiveExpenseIds.has(item.expenseId)) {
+            if (item.kind === 'expense' && item.expenseId) {
               existingExpenseLines.set(item.id, item.expenseId)
             }
           }
-          if (!v2 && existingExpenseLines.size > 0) {
-            const matched = new Set<string>()
-            for (const item of fields.lineItems) {
-              if (item.id && existingExpenseLines.has(item.id)) {
-                if (matched.has(item.id)) {
-                  return {
-                    error:
-                      'Reconnect this client in Settings to edit line items on drafts with claimed expenses.',
-                  }
-                }
-                matched.add(item.id)
-              }
-            }
-            if (matched.size !== existingExpenseLines.size) {
+          const required = [...existingExpenseLines]
+            .filter(([, expId]) => retained.has(expId))
+            .map(([lineId]) => lineId)
+          if (required.length > 0) {
+            const supplied = fields.lineItems.map((l) => l.id).filter((x): x is string => x !== undefined)
+            if (required.some((lineId) => supplied.filter((s) => s === lineId).length !== 1)) {
               return {
-                error:
-                  'Reconnect this client in Settings to edit line items on drafts with claimed expenses.',
+                error: v2
+                  ? 'Keep the id of each claimed expense line, or release the expense with expenseIds.'
+                  : 'Keep the id of each expense line, or reconnect this client in Settings to manage expenses.',
               }
             }
           }
@@ -861,7 +854,7 @@ export async function tools(request: Request, store: Store, write: boolean, cons
         'update_invoice_draft',
         {
           description:
-            'Patch a draft at its current revision. Omitted fields are preserved. Supplying lineItems replaces all lines. Supplying a subset of expenseIds releases omitted expense claims.',
+            'Patch a draft at its current revision. Omitted fields are preserved. When supplying lineItems on a draft with claimed expenses, keep the id of each retained expense line or release it with a subset expenseIds array.',
           inputSchema: editDraftSchema,
         },
         handleEditDraft,
@@ -871,7 +864,7 @@ export async function tools(request: Request, store: Store, write: boolean, cons
         'update_invoice_draft',
         {
           description:
-            'Patch a draft at its current revision. Omitted fields are preserved. Supplying lineItems replaces all lines.',
+            'Patch a draft at its current revision. Omitted fields are preserved. When supplying lineItems, keep the id of any existing expense lines.',
           inputSchema: z.strictObject(editDraftBase),
         },
         handleEditDraft,

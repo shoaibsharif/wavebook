@@ -216,7 +216,7 @@ test('MCP consent version fails closed to v1 and isolates all expense/estimate/r
     { write: true, consentVersion: 1 },
   )
   assert.equal(v1MissingId.isError, true)
-  assert.match(String(v1MissingId.data.error), /Reconnect/)
+  assert.match(String(v1MissingId.data.error), /reconnect/i)
 
   const v1KeepExpLine = await callTool(
     store,
@@ -250,6 +250,69 @@ test('MCP consent version fails closed to v1 and isolates all expense/estimate/r
   const afterRelease = store.read().invoices.find((i) => i.id === invId)!
   assert.equal(afterRelease.design.lineItems.length, 1)
   assert.equal(afterRelease.design.lineItems[0].title, 'Consulting fee')
+
+  // A-1b: v2 update_invoice_draft also prevents unlinking or silently dropping claimed expense lines.
+  const v2DraftRes = await callTool(store, 'draft_invoice', {
+    clientId,
+    expenseIds: [freeExpId],
+    requestId: 'a1b-v2-draft',
+  })
+  assert.equal(v2DraftRes.isError, false)
+  const v2InvId = String(v2DraftRes.data.id)
+  const v2Full = await callTool(store, 'get_invoice', { id: v2InvId })
+  const v2ExpLine = (v2Full.data.design as { lineItems: Record<string, unknown>[] }).lineItems[0]
+
+  // 1) Missing id on claimed expense line -> rejected.
+  const v2NoId = await callTool(store, 'update_invoice_draft', {
+    id: v2InvId,
+    expectedRevision: 1,
+    lineItems: [
+      { title: 'Consulting', quantity: 1, rateCents: 20000 },
+      { title: String(v2ExpLine.title), quantity: 1, rateCents: Number(v2ExpLine.rateCents), taxable: false },
+    ],
+  })
+  assert.equal(v2NoId.isError, true)
+  assert.match(String(v2NoId.data.error), /Keep the id of each claimed expense line/)
+
+  // 2) Omitting claimed expense line without releasing expenseIds -> rejected.
+  const v2Omitted = await callTool(store, 'update_invoice_draft', {
+    id: v2InvId,
+    expectedRevision: 1,
+    lineItems: [{ id: 'custom_only', title: 'Consulting', quantity: 1, rateCents: 20000 }],
+  })
+  assert.equal(v2Omitted.isError, true)
+  assert.match(String(v2Omitted.data.error), /Keep the id of each claimed expense line/)
+
+  // 3) Keeping expense line id while releasing expenseIds in the same call -> rejected (no double billing).
+  const v2KeepAndRelease = await callTool(store, 'update_invoice_draft', {
+    id: v2InvId,
+    expectedRevision: 1,
+    expenseIds: [],
+    lineItems: [
+      { id: 'custom_only', title: 'Consulting', quantity: 1, rateCents: 20000 },
+      {
+        id: String(v2ExpLine.id),
+        title: String(v2ExpLine.title),
+        quantity: 1,
+        rateCents: Number(v2ExpLine.rateCents),
+        taxable: false,
+      },
+    ],
+  })
+  assert.equal(v2KeepAndRelease.isError, true)
+  assert.match(String(v2KeepAndRelease.data.error), /unclaimed expense/)
+  assert.equal(store.read().expenses.find((e) => e.id === freeExpId)?.invoiceId, v2InvId)
+
+  // 4) Dropping the expense line AND releasing it together succeeds cleanly.
+  const v2DropAndRelease = await callTool(store, 'update_invoice_draft', {
+    id: v2InvId,
+    expectedRevision: 1,
+    expenseIds: [],
+    lineItems: [{ id: 'custom_only', title: 'Consulting', quantity: 1, rateCents: 20000 }],
+  })
+  assert.equal(v2DropAndRelease.isError, false)
+  assert.deepEqual(v2DropAndRelease.data.expenseIds, [])
+  assert.equal(store.read().expenses.find((e) => e.id === freeExpId)?.invoiceId, null)
 })
 
 test('MCP draft_invoice enforces the full S20 truth table and P3-B1 raw-argument idempotency', async (t) => {
