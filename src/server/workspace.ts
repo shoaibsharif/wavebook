@@ -54,6 +54,7 @@ const authRoutes = new Set([
   'oauth2/revoke',
   'oauth2/public-client',
 ])
+const MAX_SAFE_ALARM_MS = Date.UTC(2150, 0, 1)
 const rearmOps = new Set([
   'createRecurring',
   'updateRecurring',
@@ -84,11 +85,19 @@ export class WorkspaceObject extends DurableObject<Env> {
     this.store = new Store(storage, this.timeZone)
     this.auth = authFor(env, storage)
     // Re-arm active alarms if the deployed workspace timezone changed.
-    const savedTz = this.store.alarmTimeZone()
-    if (savedTz !== this.timeZone && this.store.nextWakeAt(Date.now()) !== null) {
-      void this.ctx.blockConcurrencyWhile(async () => {
-        await this.rearm()
-      })
+    try {
+      const savedTz = this.store.alarmTimeZone()
+      if (savedTz !== this.timeZone && this.store.nextWakeAt(Date.now()) !== null) {
+        void this.ctx.blockConcurrencyWhile(async () => {
+          try {
+            await this.rearm()
+          } catch (err) {
+            console.error('Workspace alarm init failed', err instanceof Error ? err.message : err)
+          }
+        })
+      }
+    } catch (err) {
+      console.error('Workspace alarm check failed', err instanceof Error ? err.message : err)
     }
   }
 
@@ -114,16 +123,29 @@ export class WorkspaceObject extends DurableObject<Env> {
   }
 
   /** Single call site managing the Durable Object's alarm across all scheduled job sources. */
-  private async rearm(options?: { zeroWorkGuard?: boolean }) {
+  private async rearm(options?: { zeroWorkGuard?: boolean; skipGetAlarm?: boolean }) {
     const nowMs = Date.now()
     const wakeAt = this.store.nextWakeAt(nowMs)
+    if (options?.skipGetAlarm) {
+      if (wakeAt === null) {
+        await this.ctx.storage.deleteAlarm()
+        return
+      }
+      const floor = options.zeroWorkGuard && wakeAt <= nowMs ? nowMs + 60_000 : nowMs + 1_000
+      const desiredMs = Math.min(Math.max(wakeAt, floor), MAX_SAFE_ALARM_MS)
+      if (this.store.alarmTimeZone() !== this.timeZone) {
+        this.store.setAlarmTimeZone(this.timeZone)
+      }
+      await this.ctx.storage.setAlarm(desiredMs)
+      return
+    }
     const current = await this.ctx.storage.getAlarm()
     if (wakeAt === null) {
       if (current !== null) await this.ctx.storage.deleteAlarm()
       return
     }
     const floor = options?.zeroWorkGuard && wakeAt <= nowMs ? nowMs + 60_000 : nowMs + 1_000
-    const desiredMs = Math.max(wakeAt, floor)
+    const desiredMs = Math.min(Math.max(wakeAt, floor), MAX_SAFE_ALARM_MS)
     if (current === null || Math.abs(current - desiredMs) > 1_000) {
       await this.ctx.storage.setAlarm(desiredMs)
     }
@@ -133,13 +155,17 @@ export class WorkspaceObject extends DurableObject<Env> {
   }
 
   private async repairAlarmIfNeeded() {
-    const nowMs = Date.now()
-    const wakeAt = this.store.nextWakeAt(nowMs)
-    if (wakeAt === null) return
-    const current = await this.ctx.storage.getAlarm()
-    const target = Math.max(wakeAt, nowMs + 1_000)
-    if (current === null || current > target + 1_000) {
-      await this.rearm()
+    try {
+      const nowMs = Date.now()
+      const wakeAt = this.store.nextWakeAt(nowMs)
+      if (wakeAt === null) return
+      const current = await this.ctx.storage.getAlarm()
+      const target = Math.min(Math.max(wakeAt, nowMs + 1_000), MAX_SAFE_ALARM_MS)
+      if (current === null || current > target + 1_000) {
+        await this.rearm()
+      }
+    } catch (err) {
+      console.error('Workspace alarm repair failed', err instanceof Error ? err.message : err)
     }
   }
 
@@ -311,13 +337,13 @@ export class WorkspaceObject extends DurableObject<Env> {
         const command = (await req.json()) as { op?: string } & Record<string, unknown>
         const outcome = await this.store.run(command as never)
         if (typeof command?.op === 'string' && rearmOps.has(command.op)) {
-          await this.rearm()
+          await this.rearm({ skipGetAlarm: true })
         }
         return Response.json(outcome)
       }
       if (path === '/api/restore') {
         this.store.restore(await req.json())
-        await this.rearm()
+        await this.rearm({ skipGetAlarm: true })
         return Response.json({ ok: true })
       }
       if (path === '/api/disconnect') {

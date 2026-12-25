@@ -12,6 +12,7 @@ export class InputError extends Error {
 
 export function sanitizeSingleLine(value: string) {
   return value
+    .replace(/\p{Cf}+/gu, '')
     .replace(/\p{Cc}+/gu, ' ')
     .replace(/ +/g, ' ')
     .trim()
@@ -28,6 +29,10 @@ const unique = (xs: string[]) => new Set(xs).size === xs.length
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,100}$/, 'must be a valid id')
 const requestIdSchema = z.string().regex(/^[A-Za-z0-9_.:-]{1,200}$/, 'must be a valid request id')
 const date = z.iso.date()
+const recurringDate = date.refine(
+  (d) => d >= '2000-01-01' && d <= '2100-12-31',
+  'must be between 2000-01-01 and 2100-12-31',
+)
 const timestamp = z.iso.datetime({ offset: true })
 const currency = z.string().regex(/^[A-Z]{3}$/, 'must be a 3-letter ISO currency code')
 const integer = z.int().nonnegative()
@@ -199,7 +204,7 @@ const recurringMode = z.enum(['auto_draft', 'auto_issue'])
 const recurringEndCondition = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('never') }),
   z.strictObject({ type: z.literal('after_count'), maxRuns: z.int().min(1).max(10_000) }),
-  z.strictObject({ type: z.literal('on_date'), endDate: date }),
+  z.strictObject({ type: z.literal('on_date'), endDate: recurringDate }),
 ])
 const recurringPaymentTerms = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('default') }),
@@ -208,7 +213,7 @@ const recurringPaymentTerms = z.discriminatedUnion('type', [
 ])
 const recurringConfigInput = {
   cadence: recurringCadence.optional(),
-  nextRunDate: date.optional(),
+  nextRunDate: recurringDate.optional(),
   endCondition: recurringEndCondition.optional(),
   mode: recurringMode.optional(),
   paymentTerms: recurringPaymentTerms.optional(),
@@ -240,7 +245,7 @@ export const publicEstimateRespondSchema = z
     note: sanitizeMultiline(input.note ?? ''),
   }))
   .superRefine((input, ctx) => {
-    if (input.action === 'accept' && !input.signerName) {
+    if (input.action === 'accept' && (!input.signerName || !/[\p{L}\p{N}]/u.test(input.signerName))) {
       ctx.addIssue({
         code: 'custom',
         path: ['signerName'],
@@ -330,7 +335,7 @@ const actionSchema = z.discriminatedUnion('op', [
     id,
     expectedRevision,
     active: z.boolean(),
-    nextRunDate: date.optional(),
+    nextRunDate: recurringDate.optional(),
     missed: z.enum(['skip', 'run']).optional(),
   }),
   z.strictObject({ op: z.literal('runRecurringNow'), id, expectedRevision }),
@@ -373,7 +378,7 @@ const backupRecurringSchedule = z.strictObject({
   client: label,
   cadence: recurringCadence,
   anchorDay: z.int().min(1).max(31).nullable(),
-  nextRunDate: date,
+  nextRunDate: recurringDate,
   endCondition: recurringEndCondition,
   mode: recurringMode,
   paymentTerms: recurringPaymentTerms,

@@ -5,6 +5,7 @@ import {
   buildInitialEstimateDesign,
   buildInvoiceFromEstimateDesign,
   computeInvoiceTotals,
+  computeLineCents,
   DEFAULT_BILLING,
   invoicePaymentSummary,
 } from '../lib/invoice'
@@ -45,6 +46,7 @@ import type {
   RecurringPaymentTerms,
   RecurringRun,
   RecurringSchedule,
+  RecurringTemplate,
   Service,
   TimeEntry,
   Workspace,
@@ -238,6 +240,7 @@ function toEstimate(row: EstimateRow): Estimate {
 }
 
 function toPublicEstimate(estimate: Estimate, today: string): PublicEstimate {
+  const clientResponse = estimate.responseSource === 'client'
   return {
     revision: estimate.revision,
     client: estimate.client,
@@ -245,9 +248,9 @@ function toPublicEstimate(estimate: Estimate, today: string): PublicEstimate {
     number: estimate.number!,
     sentAt: estimate.sentAt!,
     ...(estimate.respondedAt && { respondedAt: estimate.respondedAt }),
-    ...(estimate.responderName && { responderName: estimate.responderName }),
+    ...(clientResponse && estimate.responderName && { responderName: estimate.responderName }),
     ...(estimate.responseSource && { responseSource: estimate.responseSource }),
-    ...(estimate.responseNote && { responseNote: estimate.responseNote }),
+    ...(clientResponse && estimate.responseNote && { responseNote: estimate.responseNote }),
     currency: estimate.currency,
     showHours: estimate.showHours,
     business: estimate.business,
@@ -348,6 +351,22 @@ function isScheduleExhausted(endCondition: RecurringEndCondition, runCount: numb
   if (endCondition.type === 'after_count') return runCount >= endCondition.maxRuns
   if (endCondition.type === 'on_date') return nextRunDate > endCondition.endDate
   return false
+}
+
+const MIN_RECURRING_DATE = '2000-01-01'
+const MAX_RECURRING_DATE = '2100-12-31'
+
+function isValidRecurringDate(isoDate: string) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(isoDate) && isoDate >= MIN_RECURRING_DATE && isoDate <= MAX_RECURRING_DATE
+}
+
+function hasAutoIssueContent(template: RecurringTemplate) {
+  return (
+    template.lineItems.length > 0 &&
+    template.lineItems.some(
+      (l) => l.title.trim().length > 0 || l.description.trim().length > 0 || computeLineCents(l) > 0,
+    )
+  )
 }
 
 export class Store {
@@ -674,7 +693,11 @@ export class Store {
     const today = this.today(now)
     const cleanName = sanitizeSingleLine(input.signerName ?? '')
     const cleanNote = sanitizeMultiline(input.note ?? '')
-    if (input.source === 'client' && input.action === 'accept' && !cleanName) {
+    if (
+      input.source === 'client' &&
+      input.action === 'accept' &&
+      (!cleanName || !/[\p{L}\p{N}]/u.test(cleanName))
+    ) {
       return { status: 400, error: 'Please enter your name to accept this estimate.' }
     }
     if (input.action === 'request_changes' && !cleanNote) {
@@ -757,15 +780,27 @@ export class Store {
   }
 
   private nextRecurringWakeAt(): number | null {
-    const rows = this.q<{ nextRunDate: string; retryAtMs: number | null }>(
-      `SELECT next_run_date AS nextRunDate, retry_at_ms AS retryAtMs
+    const rows = this.q<{ id: string; nextRunDate: string; retryAtMs: number | null }>(
+      `SELECT id, next_run_date AS nextRunDate, retry_at_ms AS retryAtMs
        FROM wb_recurring_schedules WHERE active = 1`,
     )
     let earliest: number | null = null
     for (const row of rows) {
-      const runMs = localDateAlarmEpochMs(row.nextRunDate, this.timeZone)
-      const wakeMs = row.retryAtMs !== null ? Math.max(runMs, row.retryAtMs) : runMs
-      if (earliest === null || wakeMs < earliest) earliest = wakeMs
+      if (!isValidRecurringDate(row.nextRunDate)) {
+        console.error('Skipping recurring schedule with out-of-range next_run_date', row.id, row.nextRunDate)
+        continue
+      }
+      try {
+        const runMs = localDateAlarmEpochMs(row.nextRunDate, this.timeZone)
+        const wakeMs = row.retryAtMs !== null ? Math.max(runMs, row.retryAtMs) : runMs
+        if (earliest === null || wakeMs < earliest) earliest = wakeMs
+      } catch (err) {
+        console.error(
+          'Skipping recurring schedule with invalid alarm date',
+          row.id,
+          err instanceof Error ? err.message : err,
+        )
+      }
     }
     return earliest
   }
@@ -806,6 +841,7 @@ export class Store {
         if (result.invoiceId && !result.alreadyRan) createdInvoiceIds.push(result.invoiceId)
       } catch (err) {
         failed++
+        console.error('Recurring alarm failed', due.id, err instanceof Error ? err.message : err)
         // Record backoff or auto-pause in a separate transaction after rollback; never throw from alarm().
         this.storage.transactionSync(() => {
           const row = this.one<{ attemptCount: number }>(
@@ -1374,7 +1410,7 @@ export class Store {
         const design = parse(designSchema, { ...estimate.design, ...a.design }, 'estimate design')
         let number = estimate.number ?? null
         if (estimate.status !== 'draft') {
-          design.issueDate ||= estimate.sentAt?.slice(0, 10) || today
+          design.issueDate ||= estimate.sentAt ? this.today(estimate.sentAt) : today
           const requested = design.customNumber.trim()
           if (requested && requested !== estimate.number) {
             if (this.one('SELECT 1 FROM wb_estimates WHERE number=? AND id<>?', requested, id))
@@ -1605,6 +1641,10 @@ export class Store {
 
     if (a.op === 'runRecurringNow') {
       checkRevision(schedule, a.expectedRevision)
+      if (schedule.clientId) {
+        const client = this.clients(schedule.clientId)[0]
+        if (client?.archived) throw new InputError('Cannot run a recurring schedule for an archived client')
+      }
       const result = this.executeOccurrenceInTx(id, nowMs, { bumpMeta: false })
       if (!result.invoiceId) throw new InputError('Schedule has already completed all occurrences')
       return { id: result.invoiceId }
@@ -1625,6 +1665,11 @@ export class Store {
         const client = this.clients(schedule.clientId)[0]
         if (client?.archived)
           throw new InputError('Cannot activate a recurring schedule for an archived client')
+      }
+      if (schedule.mode === 'auto_issue' && !hasAutoIssueContent(schedule.template)) {
+        throw new InputError(
+          'Add at least one line item with a title, description, or amount before activating an auto-issue schedule',
+        )
       }
       let effectiveNext = a.nextRunDate ?? schedule.nextRunDate
       if (schedule.lastRunDate && effectiveNext <= schedule.lastRunDate) {
@@ -1675,6 +1720,10 @@ export class Store {
     checkRevision(schedule, a.expectedRevision)
     const cadence = a.cadence ?? schedule.cadence
     const nextRunDate = a.nextRunDate ?? schedule.nextRunDate
+    const nextChanged = a.nextRunDate !== undefined && a.nextRunDate !== schedule.nextRunDate
+    if (nextChanged && nextRunDate < today) {
+      throw new InputError('Next run date cannot be in the past')
+    }
     if (schedule.lastRunDate && nextRunDate <= schedule.lastRunDate) {
       throw new InputError(`Next run date must be after the last run date (${schedule.lastRunDate})`)
     }
@@ -1685,7 +1734,6 @@ export class Store {
     if (schedule.active && endCondition.type === 'after_count' && endCondition.maxRuns <= schedule.runCount) {
       throw new InputError('Total occurrences must exceed runs already completed')
     }
-    const nextChanged = a.nextRunDate !== undefined && a.nextRunDate !== schedule.nextRunDate
     const anchorDay = cadenceUsesAnchorDay(cadence)
       ? nextChanged || schedule.anchorDay === null
         ? dayOfIsoDate(nextRunDate)
@@ -1699,6 +1747,11 @@ export class Store {
       'recurring template',
     )
     checkedAmount(template)
+    if (schedule.active && mode === 'auto_issue' && !hasAutoIssueContent(template)) {
+      throw new InputError(
+        'Active auto-issue schedules require at least one line item with a title, description, or amount',
+      )
+    }
     const client = a.client ?? schedule.client
     const currency = a.currency ?? schedule.currency
     const showHours = a.showHours ?? schedule.showHours
@@ -1711,7 +1764,8 @@ export class Store {
     this.q(
       `UPDATE wb_recurring_schedules
        SET client_name=?, cadence=?, anchor_day=?, next_run_date=?, end_type=?, end_max_runs=?, end_date=?,
-       mode=?, payment_terms_mode=?, payment_terms_days=?, currency=?, show_hours=?,
+       mode=?, payment_terms_mode=?, payment_terms_days=?, retry_at_ms=NULL, attempt_count=0, last_error='',
+       currency=?, show_hours=?,
        business_name_override=?, business_override=?, details_override=?, bill_to_override=?,
        template=?, revision=revision+1
        WHERE id=?`,
@@ -2196,15 +2250,23 @@ function verifyBackup(b: Backup) {
   }
 
   const scheduleIds = new Set(b.recurringSchedules.map((s) => s.id))
+  const maxRunDateBySchedule = new Map<string, string>()
+  for (const run of b.recurringRuns) {
+    if (!scheduleIds.has(run.scheduleId)) fail('unknown recurring run schedule')
+    if (run.invoiceId !== null && !invoiceIds.has(run.invoiceId)) fail('unknown recurring run invoice')
+    const prev = maxRunDateBySchedule.get(run.scheduleId)
+    if (!prev || run.runDate > prev) maxRunDateBySchedule.set(run.scheduleId, run.runDate)
+  }
   for (const sched of b.recurringSchedules) {
     if (sched.clientId && !clients.has(sched.clientId)) fail('unknown recurring schedule client')
+    if (!isValidRecurringDate(sched.nextRunDate)) fail('recurring nextRunDate out of range')
+    if (sched.endCondition.type === 'on_date' && !isValidRecurringDate(sched.endCondition.endDate))
+      fail('recurring endDate out of range')
+    const maxRunDate = maxRunDateBySchedule.get(sched.id)
+    if (maxRunDate && sched.nextRunDate <= maxRunDate) fail('recurring nextRunDate must be after last run')
     checkedAmount(sched.template)
     const usesAnchor = cadenceUsesAnchorDay(sched.cadence)
     if (usesAnchor && sched.anchorDay === null) fail('missing recurring anchorDay')
     if (!usesAnchor && sched.anchorDay !== null) fail('unexpected recurring anchorDay')
-  }
-  for (const run of b.recurringRuns) {
-    if (!scheduleIds.has(run.scheduleId)) fail('unknown recurring run schedule')
-    if (run.invoiceId !== null && !invoiceIds.has(run.invoiceId)) fail('unknown recurring run invoice')
   }
 }

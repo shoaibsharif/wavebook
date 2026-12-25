@@ -28,23 +28,24 @@ export function crc32(data: Uint8Array): number {
 }
 
 function dosDateTime(date: Date): { time: number; dosDate: number } {
-  const year = Math.min(2107, Math.max(1980, date.getUTCFullYear()))
-  const month = date.getUTCMonth() + 1
-  const day = date.getUTCDate()
-  const hours = date.getUTCHours()
-  const minutes = date.getUTCMinutes()
-  const seconds = Math.floor(date.getUTCSeconds() / 2)
+  const year = Math.min(2107, Math.max(1980, date.getFullYear()))
+  const month = date.getMonth() + 1
+  const day = date.getDate()
+  const hours = date.getHours()
+  const minutes = date.getMinutes()
+  const seconds = Math.floor(date.getSeconds() / 2)
   return {
     time: (hours << 11) | (minutes << 5) | seconds,
     dosDate: ((year - 1980) << 9) | (month << 5) | day,
   }
 }
 
-const WINDOWS_RESERVED = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i
+const WINDOWS_RESERVED = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i
 
 export function sanitizeFilenameSegment(raw: string): string {
   return raw
-    .replace(/\p{Cc}+/gu, '')
+    .normalize('NFC')
+    .replace(/\p{Cc}+/gu, ' ')
     .replace(/[/\\:*?"<>|]+/g, '-')
     .replace(/\s+/g, '-')
     .replace(/-+/g, '-')
@@ -56,11 +57,14 @@ export function safePdfFilename(
   usedLower: Set<string>,
   fallbackPrefix = 'invoice',
 ): string {
-  const cleaned = parts
+  const joined = parts
     .map((p) => (p ? sanitizeFilenameSegment(p) : ''))
     .filter(Boolean)
     .join('-')
+    .normalize('NFC')
+  const cleaned = Array.from(joined)
     .slice(0, 80)
+    .join('')
     .replace(/^[.-]+|[.-]+$/g, '')
   let stem = cleaned || fallbackPrefix
   if (WINDOWS_RESERVED.test(stem)) stem = `${fallbackPrefix}-${stem}`
@@ -79,12 +83,15 @@ const MAX_ZIP32_SIZE = 0xffffffff
 const MAX_ZIP32_ENTRIES = 0xffff
 
 export function createZip(entries: ZipEntry[]): Uint8Array {
-  if (entries.length > MAX_ZIP32_ENTRIES) {
+  if (entries.length >= MAX_ZIP32_ENTRIES) {
     throw new Error('Too many files for a single ZIP archive.')
   }
   const encoder = new TextEncoder()
   const prepared = entries.map((entry) => {
-    const cleanName = entry.name.replace(/^\/+/, '').replaceAll('\\', '/')
+    const cleanName = entry.name.replaceAll('\\', '/').replace(/^\/+/, '')
+    if (!cleanName || cleanName.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) {
+      throw new Error(`Invalid ZIP entry name: ${entry.name}`)
+    }
     const nameBytes = encoder.encode(cleanName)
     const crc = crc32(entry.data)
     const { time, dosDate } = dosDateTime(entry.modifiedAt ?? new Date())
@@ -99,7 +106,7 @@ export function createZip(entries: ZipEntry[]): Uint8Array {
     centralSize += 46 + item.nameBytes.length
   }
   const totalSize = offset + centralSize + 22
-  if (totalSize > MAX_ZIP32_SIZE) {
+  if (totalSize >= MAX_ZIP32_SIZE) {
     throw new Error('ZIP archive exceeds 4 GiB limit.')
   }
 
