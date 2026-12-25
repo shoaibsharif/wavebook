@@ -4,10 +4,13 @@ import {
   addDaysIso,
   daysBetweenIso,
   isValidRange,
+  localDateTimeParts,
+  localDayStartUtcMs,
   monthCalendarCells,
   priorDateRange,
   rangePreset,
   weekDaysOf,
+  zonedLocalHourToUtcMs,
   type RangePresetKey,
 } from '../src/lib/date-ranges'
 
@@ -162,4 +165,37 @@ test('priorDateRange resolves calendar years, quarters, months, to-date clamped 
     start: '2026-03-09',
     end: '2026-03-09',
   })
+})
+
+test('zonedLocalHourToUtcMs handles UTC, DST spring-forward, fall-back, and fractional offsets', () => {
+  // Plain UTC
+  assert.equal(zonedLocalHourToUtcMs('2026-06-15', 9, 'UTC'), Date.UTC(2026, 5, 15, 9, 0, 0))
+  assert.equal(localDayStartUtcMs('2026-06-15', 'UTC'), Date.UTC(2026, 5, 15, 0, 0, 0))
+
+  // America/New_York spring forward on 2026-03-08 (02:00 does not exist; clocks jump 01:59 EST -> 03:00 EDT = 07:00Z).
+  const springForward = zonedLocalHourToUtcMs('2026-03-08', 2, 'America/New_York')
+  assert.equal(springForward, Date.UTC(2026, 2, 8, 7, 0, 0))
+  const springParts = localDateTimeParts(springForward, 'America/New_York')
+  assert.deepEqual(
+    { date: springParts.date, hour: springParts.hour, minute: springParts.minute },
+    { date: '2026-03-08', hour: 3, minute: 0 },
+  )
+
+  // America/New_York fall back on 2026-11-01 (01:00 occurs twice: 05:00Z EDT and 06:00Z EST; pick first occurrence).
+  const fallBack = zonedLocalHourToUtcMs('2026-11-01', 1, 'America/New_York')
+  assert.equal(fallBack, Date.UTC(2026, 10, 1, 5, 0, 0))
+  const fallParts = localDateTimeParts(fallBack, 'America/New_York')
+  assert.deepEqual(
+    { date: fallParts.date, hour: fallParts.hour, minute: fallParts.minute },
+    { date: '2026-11-01', hour: 1, minute: 0 },
+  )
+
+  // Normal daytime in America/New_York (EDT = UTC-4 in June, EST = UTC-5 in January)
+  assert.equal(zonedLocalHourToUtcMs('2026-06-15', 9, 'America/New_York'), Date.UTC(2026, 5, 15, 13, 0, 0))
+  assert.equal(zonedLocalHourToUtcMs('2026-01-15', 9, 'America/New_York'), Date.UTC(2026, 0, 15, 14, 0, 0))
+
+  // Half-hour and 45-minute offset zones (Asia/Kolkata UTC+5:30, Asia/Kathmandu UTC+5:45)
+  assert.equal(zonedLocalHourToUtcMs('2026-06-15', 9, 'Asia/Kolkata'), Date.UTC(2026, 5, 15, 3, 30, 0))
+  assert.equal(zonedLocalHourToUtcMs('2026-06-15', 9, 'Asia/Kathmandu'), Date.UTC(2026, 5, 15, 3, 15, 0))
+  assert.equal(localDayStartUtcMs('2026-06-15', 'Asia/Kolkata'), Date.UTC(2026, 5, 14, 18, 30, 0))
 })

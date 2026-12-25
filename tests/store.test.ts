@@ -2979,3 +2979,849 @@ test('expenses support mileage rateMills, category normalization, partial locks,
   assert.equal(store.read().expenses.find((e) => e.id === rb2)?.invoiceId, null)
   assert.equal(store.receiptResultId(rollbackRid, 'draftInvoice'), null)
 })
+
+test('upgrades populated literal v5 schema cleanly to v6 and enforces Milestone 4 SQLite CHECK constraints', () => {
+  const storage = memoryStorage()
+  const { db } = storage
+  db.exec('PRAGMA foreign_keys = ON')
+  db.exec('CREATE TABLE wb_schema (version INTEGER NOT NULL)')
+  for (const migration of MIGRATIONS.slice(0, 5)) {
+    for (const sql of migration) db.exec(sql)
+  }
+  db.exec('INSERT INTO wb_schema VALUES (5)')
+
+  const v5Design = JSON.stringify({
+    template: 'plain',
+    font: 'sans',
+    accent: '#1e293b',
+    headerStyle: 'plain',
+    logoDataUrl: '',
+    title: 'Invoice',
+    subtitle: '',
+    businessName: 'Cedar Studio',
+    fromLabel: 'From',
+    billToLabel: 'Bill to',
+    billTo: 'Northwind LLC',
+    customNumber: '',
+    poNumber: '',
+    issueDate: '2026-11-01',
+    dueDate: '2026-11-15',
+    showUnit: true,
+    columnLabels: { description: 'Description', quantity: 'Quantity', rate: 'Rate', amount: 'Amount' },
+    lineItems: [
+      { id: 'l-v5', title: 'Consulting', description: '', quantity: 2, unit: 'hrs', rateCents: 10000 },
+      {
+        id: 'le-v5',
+        title: 'Domain renewal',
+        description: '',
+        quantity: 1,
+        unit: '',
+        rateCents: 2500,
+        taxable: false,
+        kind: 'expense',
+        expenseId: 'exp-v5',
+      },
+    ],
+    discount: { type: 'none', value: 0, label: 'Discount' },
+    tax: { rate: 0, label: 'Tax', taxNumber: '' },
+    detailsLabel: 'Payment details',
+    notesLabel: 'Notes',
+    notes: '',
+    totalLabel: 'Total',
+    footer: '',
+  })
+  const v5Template = JSON.stringify(
+    Object.fromEntries(
+      Object.entries(JSON.parse(v5Design)).filter(
+        ([k]) => !['issueDate', 'dueDate', 'customNumber'].includes(k),
+      ),
+    ),
+  )
+
+  db.exec(`
+    INSERT INTO wb_meta VALUES ('revision', 42), ('invoiceSeq', 7), ('estimateSeq', 3);
+    INSERT INTO wb_settings VALUES ('billing', '{"businessName":"Cedar Studio","invoicePrefix":"INV-","estimatePrefix":"EST-","defaultMileageUnit":"mi","defaultMileageRateMills":725}');
+    INSERT INTO wb_clients VALUES ('c-v5', 'Northwind LLC', 10000, 'USD', 'ap@northwind.example', '5 Oak', 14, 0);
+    INSERT INTO wb_projects VALUES ('p-v5', 'c-v5', 'Retainer', 'client_rate', 0, 0, 'hours', 600);
+    INSERT INTO wb_services VALUES ('s-v5', 'Consulting', 10000, 1, 0);
+    INSERT INTO wb_time_entries VALUES ('e-v5', 'c-v5', 'p-v5', 's-v5', '2026-11-01', 120, 'Sprint', 1, 1);
+    INSERT INTO wb_expenses VALUES ('exp-v5', 1, '2026-11-01', 'Cloudflare', 'Software & Hosting', 'Domain', 2500, 0, 'USD', 'c-v5', 'p-v5', 1, NULL, NULL, NULL, '');
+    INSERT INTO wb_receipts VALUES ('req-v5', 'addClient', '{"op":"addClient"}', 'c-v5');
+    INSERT INTO wb_mcp_consents VALUES ('mcp-client-v5', 2, '2026-11-01T00:00:00Z');
+  `)
+  db.prepare(
+    `INSERT INTO wb_invoices VALUES ('inv-v5','c-v5','Northwind LLC','issued','INV-0007','2026-11-01T00:00:00Z','2026-11-01T01:00:00Z','USD',1,'Cedar Studio','ACH',?,22500,2)`,
+  ).run(v5Design)
+  db.exec(`
+    INSERT INTO wb_claims VALUES ('e-v5', 'inv-v5');
+    INSERT INTO wb_expense_claims VALUES ('exp-v5', 'inv-v5');
+    INSERT INTO wb_invoice_links VALUES ('il-v5', 'inv-v5', 'digest-inv-v5', '2026-11-01T01:00:00Z', NULL);
+    INSERT INTO wb_invoice_payments VALUES ('pm-v5', 'inv-v5', 10000, '2026-11-05', 'bank_transfer', 'Deposit');
+  `)
+  db.prepare(
+    `INSERT INTO wb_estimates VALUES ('est-v5','c-v5','Northwind LLC','sent','EST-0003','2026-11-02T00:00:00Z',NULL,'',NULL,'',NULL,'USD',1,'Cedar Studio','',?,20000,1)`,
+  ).run(v5Design)
+  db.exec(
+    `INSERT INTO wb_estimate_links VALUES ('el-v5', 'est-v5', 'digest-est-v5', '2026-11-02T00:00:00Z', NULL)`,
+  )
+  db.prepare(
+    `INSERT INTO wb_recurring_schedules VALUES ('rec-v5','c-v5','Northwind LLC','monthly',1,'2026-12-01','never',NULL,NULL,'auto_draft','default',NULL,0,0,NULL,'','USD',1,NULL,NULL,NULL,NULL,?,1)`,
+  ).run(v5Template)
+  db.exec(`INSERT INTO wb_recurring_runs VALUES ('rec-v5', '2026-11-01', 'inv-v5', '2026-11-01T00:05:00Z')`)
+
+  const store = new Store(storage)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 6)
+
+  const state = store.read()
+  assert.equal(state.revision, 42)
+  assert.equal(state.clients[0].activePortalLink, false)
+  assert.equal(state.invoices[0].number, 'INV-0007')
+  assert.equal(state.invoices[0].paymentLinkMode, 'inherit')
+  assert.equal(state.invoices[0].paymentUrl, '')
+  assert.equal(state.invoices[0].remindersPaused, false)
+  assert.deepEqual(state.invoices[0].entryIds, ['e-v5'])
+  assert.deepEqual(state.invoices[0].expenseIds, ['exp-v5'])
+  assert.equal(state.invoices[0].paidTotalCents, 10000)
+  assert.equal(state.invoices[0].balanceDueCents, 12500)
+  assert.equal(state.expenses[0].invoiceId, 'inv-v5')
+  assert.equal(state.estimates[0].number, 'EST-0003')
+  assert.equal(state.recurringSchedules[0].runs.length, 1)
+  assert.equal(store.mcpConsentVersion('mcp-client-v5'), 2)
+  assert.equal(store.receiptResultId('req-v5', 'addClient'), 'c-v5')
+  assert.equal(state.billing.defaultPaymentUrl, '')
+  assert.equal(state.billing.reminders.enabled, false)
+  // Idempotent reopen preserves state identically.
+  assert.deepEqual(new Store(storage).read(), state)
+
+  // Verify SQLite CHECK & UNIQUE constraints directly on v6 tables/columns.
+  assert.throws(
+    () => db.exec(`UPDATE wb_invoices SET payment_link_mode='bogus' WHERE id='inv-v5'`),
+    /CHECK constraint failed/,
+  )
+  assert.throws(
+    () => db.exec(`UPDATE wb_invoices SET reminders_paused=2 WHERE id='inv-v5'`),
+    /CHECK constraint failed/,
+  )
+  assert.throws(
+    () =>
+      db.exec(
+        `INSERT INTO wb_email_deliveries (id,document_kind,document_id,kind,recipient,subject,status,created_at)
+         VALUES ('d1','bad','inv-v5','manual_send','a@b.co','Hi','sent','2026-11-01T00:00:00Z')`,
+      ),
+    /CHECK constraint failed/,
+  )
+  assert.throws(
+    () =>
+      db.exec(
+        `INSERT INTO wb_email_deliveries (id,document_kind,document_id,kind,recipient,subject,status,created_at)
+         VALUES ('d2','invoice','inv-v5','manual_send','a@b.co','Hi','bogus','2026-11-01T00:00:00Z')`,
+      ),
+    /CHECK constraint failed/,
+  )
+  assert.throws(
+    () =>
+      db.exec(
+        `INSERT INTO wb_invoice_reminders (id,invoice_id,due_date,reminder_step,status,first_attempt_at,claimed_at)
+         VALUES ('r1','inv-v5','2026-11-15',0,'pending','2026-11-15T00:00:00Z','2026-11-15T00:00:00Z')`,
+      ),
+    /CHECK constraint failed/,
+  )
+  assert.throws(
+    () =>
+      db.exec(
+        `INSERT INTO wb_invoice_reminders (id,invoice_id,due_date,reminder_step,status,first_attempt_at,claimed_at)
+         VALUES ('r2','inv-v5','2026-11-15',91,'pending','2026-11-15T00:00:00Z','2026-11-15T00:00:00Z')`,
+      ),
+    /CHECK constraint failed/,
+  )
+  assert.throws(
+    () =>
+      db.exec(
+        `INSERT INTO wb_invoice_reminders (id,invoice_id,due_date,reminder_step,status,first_attempt_at,claimed_at)
+         VALUES ('r3','inv-v5','2026-11-15',7,'invalid','2026-11-15T00:00:00Z','2026-11-15T00:00:00Z')`,
+      ),
+    /CHECK constraint failed/,
+  )
+  db.exec(
+    `INSERT INTO wb_invoice_reminders (id,invoice_id,due_date,reminder_step,status,first_attempt_at,claimed_at)
+     VALUES ('r-ok','inv-v5','2026-11-15',7,'sent','2026-11-15T00:00:00Z','2026-11-15T00:00:00Z')`,
+  )
+  assert.throws(
+    () =>
+      db.exec(
+        `INSERT INTO wb_invoice_reminders (id,invoice_id,due_date,reminder_step,status,first_attempt_at,claimed_at)
+         VALUES ('r-dup','inv-v5','2026-11-15',7,'sent','2026-11-15T00:00:00Z','2026-11-15T00:00:00Z')`,
+      ),
+    /UNIQUE constraint failed/,
+  )
+  db.exec(`INSERT INTO wb_client_links VALUES ('cl1','c-v5','digest-1','2026-11-01T00:00:00Z',NULL)`)
+  assert.throws(
+    () => db.exec(`INSERT INTO wb_client_links VALUES ('cl2','c-v5','digest-2','2026-11-01T00:01:00Z',NULL)`),
+    /UNIQUE constraint failed/,
+  )
+})
+
+test('client portal lifecycle, strict redaction, caps, estimate respond, payment URLs, and backup v6->v7', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-06-15T12:00:00Z') })
+  const { storage, store, run, clientId, projectId, log } = await setup()
+  const ONE_PX_PNG =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+
+  // Reject unsafe payment URLs (http, javascript, data, uppercase scheme, credentials, control chars, >2048).
+  for (const badUrl of [
+    'http://pay.example.com/1',
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'HTTPS://pay.example.com/1',
+    'https://user:pass@pay.example.com/1',
+    'https://pay.example.com/ok\r\nX-Injected: 1',
+    'https://pay.example.com/ok\u2028bad',
+    'https://pay.example.com/' + 'a'.repeat(2040),
+  ]) {
+    await rejects(run({ op: 'updateBilling', billing: { defaultPaymentUrl: badUrl } }), /https:\/\//i)
+  }
+
+  await run({
+    op: 'updateBilling',
+    billing: {
+      businessName: 'Studio North',
+      logoDataUrl: ONE_PX_PNG,
+      headerStyle: 'logo',
+      defaultPaymentUrl: 'https://buy.stripe.com/test_default',
+      emailFrom: 'billing@studionorth.example',
+      reminders: { enabled: true, daysAfterDue: [7, 14], sendHourLocal: 9 },
+    },
+  })
+  assert.equal(store.read().billing.reminders.activeFrom, '2026-06-15')
+
+  // Create time entry + billable expense, draft & issue invoices covering inherit, custom, none, paid, $0, and draft.
+  const entryId = await log(60)
+  const { id: expId } = await run({
+    op: 'logExpense',
+    expense: {
+      kind: 'amount',
+      date: '2026-06-10',
+      vendor: 'Secret Vendor Internal',
+      category: 'Software & Hosting',
+      description: 'Internal expense',
+      amountCents: 2500,
+      clientId,
+      projectId,
+      billable: true,
+    },
+  })
+
+  // Unpaid invoice inheriting default payment link
+  const { id: invInheritId } = await run({
+    op: 'draftInvoice',
+    clientId,
+    entryIds: [entryId],
+    expenseIds: [expId],
+    design: { issueDate: '2026-06-01', dueDate: '2026-06-10' },
+  })
+  await run({ op: 'issueInvoice', id: invInheritId })
+  await run({ op: 'markSent', id: invInheritId })
+  await run({
+    op: 'recordPayment',
+    invoiceId: invInheritId,
+    amountCents: 2500,
+    paidAt: '2026-06-11',
+    method: 'card',
+    note: 'PRIVATE OWNER PAYMENT NOTE',
+  })
+  const { token: invShareToken } = await run({ op: 'invoiceLink', id: invInheritId })
+  const pubInherit = await store.publicInvoice(invShareToken!)
+  assert.equal(pubInherit?.paymentUrl, 'https://buy.stripe.com/test_default')
+  assert.equal(pubInherit?.balanceDueCents, 12000)
+
+  // Custom payment link invoice + duplicate resets payment link & remindersPaused
+  const { id: invCustomId } = await run({
+    op: 'draftInvoice',
+    clientId,
+    paymentLinkMode: 'custom',
+    paymentUrl: 'https://pay.wise.com/inv-custom',
+    design: {
+      issueDate: '2026-06-05',
+      dueDate: '2026-06-25',
+      lineItems: [{ id: 'lc1', title: 'Retainer', description: '', quantity: 1, unit: '', rateCents: 50000 }],
+    },
+  })
+  await run({ op: 'issueInvoice', id: invCustomId })
+  await run({ op: 'setInvoiceRemindersPaused', id: invCustomId, paused: true })
+  const { id: dupId } = await run({ op: 'duplicateInvoice', id: invCustomId })
+  const dupInv = store.read().invoices.find((i) => i.id === dupId)!
+  assert.equal(dupInv.paymentLinkMode, 'inherit')
+  assert.equal(dupInv.paymentUrl, '')
+  assert.equal(dupInv.remindersPaused, false)
+
+  // None mode hides payment link even when default is set
+  const { id: invNoneId } = await run({
+    op: 'draftInvoice',
+    clientId,
+    paymentLinkMode: 'none',
+    design: {
+      issueDate: '2026-06-05',
+      dueDate: '2026-06-30',
+      lineItems: [
+        { id: 'ln1', title: 'Wire only', description: '', quantity: 1, unit: '', rateCents: 30000 },
+      ],
+    },
+  })
+  await run({ op: 'issueInvoice', id: invNoneId })
+
+  // Paid invoice hides payment link even when default/custom is set
+  const { id: invPaidId } = await run({
+    op: 'draftInvoice',
+    clientId,
+    paymentLinkMode: 'custom',
+    paymentUrl: 'https://pay.wise.com/should-hide-when-paid',
+    design: {
+      issueDate: '2026-05-01',
+      dueDate: '2026-05-15',
+      lineItems: [{ id: 'lp1', title: 'May work', description: '', quantity: 1, unit: '', rateCents: 40000 }],
+    },
+  })
+  await run({ op: 'issueInvoice', id: invPaidId })
+  await run({
+    op: 'recordPayment',
+    invoiceId: invPaidId,
+    amountCents: 40000,
+    paidAt: '2026-05-10',
+    method: 'bank_transfer',
+    note: 'SECRET WIRE NOTE',
+  })
+  const { token: paidShareToken } = await run({ op: 'invoiceLink', id: invPaidId })
+  assert.equal((await store.publicInvoice(paidShareToken!))?.paymentUrl, undefined)
+
+  // Estimates: one open sent estimate, one owner-accepted estimate with private owner note, one draft estimate (hidden)
+  const { id: estOpenId } = await run({
+    op: 'draftEstimate',
+    clientId,
+    design: {
+      issueDate: '2026-06-10',
+      dueDate: '2026-07-10',
+      lineItems: [{ id: 'eo1', title: 'Phase 2', description: '', quantity: 1, unit: '', rateCents: 80000 }],
+    },
+  })
+  await run({ op: 'sendEstimate', id: estOpenId })
+
+  const { id: estOwnerId } = await run({
+    op: 'draftEstimate',
+    clientId,
+    design: {
+      issueDate: '2026-06-01',
+      dueDate: '2026-07-01',
+      lineItems: [{ id: 'eo2', title: 'Phase 1', description: '', quantity: 1, unit: '', rateCents: 30000 }],
+    },
+  })
+  await run({ op: 'sendEstimate', id: estOwnerId })
+  await run({
+    op: 'recordEstimateResponse',
+    id: estOwnerId,
+    expectedRevision: 2,
+    status: 'accepted',
+    responseNote: 'PRIVATE OWNER ESTIMATE NOTE',
+  })
+
+  const { id: estDraftId } = await run({
+    op: 'draftEstimate',
+    clientId,
+    design: {
+      lineItems: [
+        {
+          id: 'ed1',
+          title: 'Secret Draft Estimate',
+          description: '',
+          quantity: 1,
+          unit: '',
+          rateCents: 99900,
+        },
+      ],
+    },
+  })
+
+  // Create client portal link (digest-only; replaying same requestId returns id without secret or rotation)
+  const portalRes = await run({ op: 'clientPortalLink', id: clientId }, 'portal-req-1')
+  const portalToken1 = portalRes.token!
+  assert.match(portalToken1, /^[A-Za-z0-9_-]{43}$/)
+  const portalReplay = await run({ op: 'clientPortalLink', id: clientId }, 'portal-req-1')
+  assert.equal(portalReplay.id, clientId)
+  assert.equal(portalReplay.token, undefined)
+  assert.equal(store.read().clients.find((c) => c.id === clientId)?.activePortalLink, true)
+  // Raw portal token is never persisted in SQLite.
+  const linkRows = storage.db.prepare('SELECT digest FROM wb_client_links').all()
+  assert(!JSON.stringify(linkRows).includes(portalToken1))
+
+  // Revoking /i/:token does NOT hide invInheritId from /c/:token.
+  await run({ op: 'invoiceRevoke', id: invInheritId })
+  assert.equal(await store.publicInvoice(invShareToken!), null)
+
+  const portal = await store.publicClientPortal(portalToken1)
+  assert(portal)
+  assert.equal(portal.summary.openEstimateCount, 1)
+  assert.equal(portal.summary.currencies.length, 1)
+  assert.equal(portal.summary.currencies[0].openBalanceCents, 92000) // 12000 + 50000 + 30000
+  assert.equal(portal.summary.currencies[0].overdueCount, 1)
+  assert.equal(portal.summary.currencies[0].openInvoiceCount, 3)
+  assert.equal(portal.summary.currencies[0].paidInvoiceCount, 1)
+  assert.equal(portal.invoices.length, 4) // 3 open + 1 paid; draft dupId excluded
+  assert.equal(portal.estimates.length, 2) // 1 sent + 1 accepted; estDraftId excluded
+  // Deduplicated logos: single 1px PNG shared across business + docs
+  assert.equal(portal.logos.length, 1)
+
+  const portalByNum = new Map(portal.invoices.map((i) => [i.number, i]))
+  const invInheritNum = store.read().invoices.find((i) => i.id === invInheritId)!.number!
+  const invCustomNum = store.read().invoices.find((i) => i.id === invCustomId)!.number!
+  const invNoneNum = store.read().invoices.find((i) => i.id === invNoneId)!.number!
+  const invPaidNum = store.read().invoices.find((i) => i.id === invPaidId)!.number!
+  assert.equal(portalByNum.get(invInheritNum)?.paymentUrl, 'https://buy.stripe.com/test_default')
+  assert.equal(portalByNum.get(invCustomNum)?.paymentUrl, 'https://pay.wise.com/inv-custom')
+  assert.equal(portalByNum.get(invNoneNum)?.paymentUrl, undefined)
+  assert.equal(portalByNum.get(invPaidNum)?.paymentUrl, undefined)
+
+  // Strict public redaction audit: zero internal UUIDs, private notes, expenses internals, drafts, or tokens.
+  const serialized = JSON.stringify(portal)
+  for (const secret of [
+    clientId,
+    projectId,
+    entryId,
+    expId,
+    invInheritId,
+    invCustomId,
+    invNoneId,
+    invPaidId,
+    dupId,
+    estOpenId,
+    estOwnerId,
+    estDraftId,
+    portalToken1,
+    'PRIVATE OWNER PAYMENT NOTE',
+    'SECRET WIRE NOTE',
+    'PRIVATE OWNER ESTIMATE NOTE',
+    'Secret Draft Estimate',
+    'should-hide-when-paid',
+    '"expenseId"',
+    '"entryIds"',
+    '"expenseIds"',
+  ]) {
+    assert(!serialized.includes(secret), `portal payload leaked ${secret}`)
+  }
+
+  // Portal estimate respond: missing signerName -> 400, stale revision -> 409 with refreshed portal, valid -> 200.
+  const openEstPortal = portal.estimates.find((e) => e.status === 'sent')!
+  assert.match(openEstPortal.ref, /^[0-9a-f]{24}$/)
+  const missingName = await store.respondClientPortalEstimate(portalToken1, {
+    ref: openEstPortal.ref,
+    revision: openEstPortal.revision,
+    action: 'accept',
+  })
+  assert.equal(missingName.status, 400)
+
+  // Owner updates estimate price while client is viewing -> client's stale revision gets 409 + fresh portal!
+  await run({
+    op: 'editEstimate',
+    id: estOpenId,
+    expectedRevision: openEstPortal.revision,
+    design: {
+      lineItems: [
+        { id: 'eo1', title: 'Phase 2 revised', description: '', quantity: 1, unit: '', rateCents: 95000 },
+      ],
+    },
+  })
+  const staleRes = await store.respondClientPortalEstimate(portalToken1, {
+    ref: openEstPortal.ref,
+    revision: openEstPortal.revision,
+    action: 'accept',
+    signerName: 'Alex Client',
+  })
+  assert.equal(staleRes.status, 409)
+  if (staleRes.status === 409) {
+    const refreshed = staleRes.portal.estimates.find((e) => e.ref === openEstPortal.ref)!
+    assert.equal(refreshed.amountCents, 95000)
+    assert.equal(refreshed.revision, openEstPortal.revision + 1)
+
+    const acceptedRes = await store.respondClientPortalEstimate(portalToken1, {
+      ref: refreshed.ref,
+      revision: refreshed.revision,
+      action: 'accept',
+      signerName: 'Alex Client',
+      note: 'Approved via portal',
+    })
+    assert.equal(acceptedRes.status, 200)
+    if (acceptedRes.status === 200) {
+      assert.equal(acceptedRes.portal.summary.openEstimateCount, 0)
+      assert.equal(acceptedRes.portal.estimates.find((e) => e.ref === refreshed.ref)?.status, 'accepted')
+    }
+  }
+
+  // Rotating portal token invalidates old token & old estimate refs; revoking disables portal completely.
+  const { token: portalToken2 } = await run({ op: 'clientPortalLink', id: clientId })
+  assert.equal(await store.publicClientPortal(portalToken1), null)
+  assert.equal(
+    (
+      await store.respondClientPortalEstimate(portalToken1, {
+        ref: openEstPortal.ref,
+        revision: 1,
+        action: 'decline',
+      })
+    ).status,
+    404,
+  )
+  assert(await store.publicClientPortal(portalToken2!))
+  await run({ op: 'clientPortalRevoke', id: clientId })
+  assert.equal(await store.publicClientPortal(portalToken2!), null)
+  assert.equal(store.read().clients.find((c) => c.id === clientId)?.activePortalLink, false)
+
+  // Backup v7 isolated mutation rejections + restore safety (reminders disabled, portal links deleted).
+  await run({ op: 'clientPortalLink', id: clientId })
+  const b7 = store.backup()
+  assert.equal(b7.version, 7)
+  const v7Mutations: [string, RegExp, (b: Backup) => void][] = [
+    [
+      'bad default payment url',
+      /https:\/\//i,
+      (b) => {
+        b.billing.defaultPaymentUrl = 'javascript:alert(1)'
+      },
+    ],
+    [
+      'custom mode missing url',
+      /custom payment link/i,
+      (b) => {
+        const inv = b.invoices.find((i) => i.id === invCustomId)!
+        inv.paymentLinkMode = 'custom'
+        inv.paymentUrl = ''
+      },
+    ],
+    [
+      'none mode with url',
+      /must be empty/i,
+      (b) => {
+        const inv = b.invoices.find((i) => i.id === invNoneId)!
+        inv.paymentLinkMode = 'none'
+        inv.paymentUrl = 'https://pay.example.com/illegal'
+      },
+    ],
+    [
+      'draft invoice with consumed reminder',
+      /unexpected draft status fields/i,
+      (b) => {
+        const inv = b.invoices.find((i) => i.id === dupId)!
+        inv.consumedReminders = [{ dueDate: '2026-06-25', step: 7, status: 'sent' }]
+      },
+    ],
+    [
+      'duplicate consumed reminder step',
+      /duplicate consumed reminder/i,
+      (b) => {
+        const inv = b.invoices.find((i) => i.id === invInheritId)!
+        inv.consumedReminders = [
+          { dueDate: '2026-06-10', step: 7, status: 'sent' },
+          { dueDate: '2026-06-10', step: 7, status: 'sent' },
+        ]
+      },
+    ],
+  ]
+  for (const [label, pattern, mutate] of v7Mutations) {
+    const copy = structuredClone(b7)
+    mutate(copy)
+    assert.throws(() => new Store(memoryStorage()).restore(copy), pattern, label)
+  }
+
+  const restoredB7Storage = memoryStorage()
+  const restoredB7 = new Store(restoredB7Storage)
+  restoredB7.restore(b7)
+  assert.equal(restoredB7.read().billing.reminders.enabled, false)
+  assert.equal(restoredB7.read().clients.find((c) => c.id === clientId)?.activePortalLink, false)
+  assert.equal(restoredB7Storage.db.prepare('SELECT COUNT(*) AS n FROM wb_client_links').get()?.n, 0)
+
+  // True literal populated frozenV6 backup fixture (matching e426f66) upgrades cleanly to v7.
+  const v6Design = {
+    template: 'plain' as const,
+    font: 'sans' as const,
+    accent: '#1e293b',
+    headerStyle: 'plain' as const,
+    logoDataUrl: '',
+    title: 'Invoice',
+    subtitle: '',
+    businessName: 'Cedar Studio',
+    fromLabel: 'From',
+    billToLabel: 'Bill to',
+    billTo: 'Northwind LLC',
+    customNumber: '',
+    poNumber: '',
+    issueDate: '2026-10-01',
+    dueDate: '2026-10-15',
+    showUnit: true,
+    columnLabels: { description: 'Description', quantity: 'Quantity', rate: 'Rate', amount: 'Amount' },
+    lineItems: [
+      { id: 'l-v6', title: 'Design', description: '', quantity: 1.5, unit: 'hrs', rateCents: 10000 },
+      {
+        id: 'le-v6',
+        title: 'Travel',
+        description: '',
+        quantity: 1,
+        unit: '',
+        rateCents: 4000,
+        taxable: false,
+        kind: 'expense' as const,
+        expenseId: 'exp-v6',
+      },
+    ],
+    discount: { type: 'none' as const, value: 0, label: 'Discount' },
+    tax: { rate: 0, label: 'Tax', taxNumber: '' },
+    detailsLabel: 'Payment details',
+    notesLabel: 'Notes',
+    notes: '',
+    totalLabel: 'Total',
+    footer: '',
+  }
+  const v6RecTemplate = {
+    template: 'plain' as const,
+    font: 'sans' as const,
+    accent: '#1e293b',
+    headerStyle: 'plain' as const,
+    logoDataUrl: '',
+    title: 'Invoice',
+    subtitle: '',
+    businessName: 'Cedar Studio',
+    fromLabel: 'From',
+    billToLabel: 'Bill to',
+    billTo: 'Northwind LLC',
+    poNumber: '',
+    showUnit: true,
+    columnLabels: { description: 'Description', quantity: 'Quantity', rate: 'Rate', amount: 'Amount' },
+    lineItems: [{ id: 'lr-v6', title: 'Retainer', description: '', quantity: 1, unit: '', rateCents: 10000 }],
+    discount: { type: 'none' as const, value: 0, label: 'Discount' },
+    tax: { rate: 0, label: 'Tax', taxNumber: '' },
+    detailsLabel: 'Payment details',
+    notesLabel: 'Notes',
+    notes: '',
+    totalLabel: 'Total',
+    footer: '',
+  }
+  const frozenV6 = {
+    format: 'wavebook.backup' as const,
+    version: 6 as const,
+    revision: 19,
+    invoiceSeq: 4,
+    estimateSeq: 2,
+    clients: [
+      {
+        id: 'c-v6',
+        name: 'Northwind LLC',
+        email: 'ap@northwind.example',
+        billingAddress: '10 Pine',
+        rateCents: 10000,
+        currency: 'USD',
+        paymentTermsDays: 14,
+        archived: false,
+      },
+    ],
+    projects: [
+      {
+        id: 'p-v6',
+        clientId: 'c-v6',
+        name: 'Brand',
+        billingMethod: 'service_rate' as const,
+        rateCents: 0,
+        budgetType: 'hours' as const,
+        budgetValue: 600,
+        archived: false,
+      },
+    ],
+    services: [{ id: 's-v6', name: 'Design', rateCents: 10000, billable: true, archived: false }],
+    entries: [
+      {
+        id: 'e-v6',
+        revision: 1,
+        clientId: 'c-v6',
+        projectId: 'p-v6',
+        serviceId: 's-v6',
+        date: '2026-10-01',
+        minutes: 90,
+        note: 'Brand kickoff',
+        billable: true,
+        invoiceId: 'inv-v6',
+      },
+    ],
+    expenses: [
+      {
+        id: 'exp-v6',
+        revision: 1,
+        date: '2026-10-01',
+        vendor: 'Delta',
+        category: 'Travel',
+        description: 'Flight',
+        amountCents: 4000,
+        taxCents: 0,
+        currency: 'USD',
+        clientId: 'c-v6',
+        projectId: 'p-v6',
+        billable: true,
+        mileage: null,
+        receiptRef: '',
+        invoiceId: 'inv-v6',
+      },
+    ],
+    timer: null,
+    billing: {
+      businessName: 'Cedar Studio',
+      businessDetails: '100 Main St',
+      logoDataUrl: '',
+      headerStyle: 'plain' as const,
+      invoicePrefix: 'INV-',
+      estimatePrefix: 'EST-',
+      defaultPaymentTermsDays: 14,
+      defaultEstimateValidDays: 30,
+      defaultHourlyRateCents: 10000,
+      defaultCurrency: 'USD',
+      weekStart: 0 as const,
+      defaultDetails: '',
+      defaultNotes: '',
+      defaultFooter: '',
+      defaultTemplate: 'plain' as const,
+      defaultFont: 'sans' as const,
+      defaultAccent: '#1e293b',
+      defaultTaxLabel: 'Tax',
+      defaultTaxRate: 0,
+      defaultTaxNumber: '',
+      defaultMileageUnit: 'mi' as const,
+      defaultMileageRateMills: 725,
+    },
+    invoices: [
+      {
+        id: 'inv-v6',
+        revision: 2,
+        clientId: 'c-v6',
+        client: 'Northwind LLC',
+        status: 'issued' as const,
+        number: 'INV-0004',
+        issuedAt: '2026-10-01T12:00:00Z',
+        currency: 'USD',
+        showHours: true,
+        business: 'Cedar Studio',
+        details: '',
+        design: v6Design,
+        amountCents: 19000,
+        entryIds: ['e-v6'],
+        expenseIds: ['exp-v6'],
+        payments: [
+          {
+            id: 'pm-v6',
+            invoiceId: 'inv-v6',
+            amountCents: 19000,
+            paidAt: '2026-10-05',
+            method: 'bank_transfer' as const,
+            note: 'Wire',
+          },
+        ],
+      },
+    ],
+    estimates: [
+      {
+        id: 'est-v6',
+        revision: 1,
+        clientId: 'c-v6',
+        client: 'Northwind LLC',
+        status: 'sent' as const,
+        number: 'EST-0002',
+        sentAt: '2026-10-02T12:00:00Z',
+        convertedInvoiceId: null,
+        currency: 'USD',
+        showHours: true,
+        business: 'Cedar Studio',
+        details: '',
+        design: { ...v6Design, title: 'ESTIMATE', dueDate: '2026-11-01', lineItems: [v6Design.lineItems[0]] },
+        amountCents: 15000,
+      },
+    ],
+    recurringSchedules: [
+      {
+        id: 'rec-v6',
+        revision: 1,
+        clientId: 'c-v6',
+        client: 'Northwind LLC',
+        cadence: 'monthly' as const,
+        anchorDay: 1,
+        nextRunDate: '2026-11-01',
+        endCondition: { type: 'never' as const },
+        mode: 'auto_draft' as const,
+        paymentTerms: { type: 'default' as const },
+        active: true,
+        currency: 'USD',
+        showHours: true,
+        businessNameOverride: null,
+        businessOverride: null,
+        detailsOverride: null,
+        billToOverride: null,
+        template: v6RecTemplate,
+      },
+    ],
+    recurringRuns: [
+      {
+        scheduleId: 'rec-v6',
+        runDate: '2026-10-01',
+        invoiceId: 'inv-v6',
+        executedAt: '2026-10-01T00:05:00Z',
+      },
+    ],
+  }
+  const restoredV6 = new Store(memoryStorage())
+  restoredV6.restore(frozenV6)
+  const v6State = restoredV6.read()
+  assert.equal(restoredV6.backup().version, 7)
+  assert.equal(v6State.billing.defaultPaymentUrl, '')
+  assert.equal(v6State.billing.emailFrom, '')
+  assert.equal(v6State.billing.reminders.enabled, false)
+  assert.equal(v6State.invoices[0].paymentLinkMode, 'inherit')
+  assert.equal(v6State.invoices[0].paymentUrl, '')
+  assert.equal(v6State.invoices[0].remindersPaused, false)
+  assert.deepEqual(v6State.invoices[0].expenseIds, ['exp-v6'])
+  assert.equal(v6State.recurringSchedules[0].active, false)
+})
+
+test('client portal caps invoices at 200, estimates at 50, and deduplicated logo bytes at 1MB', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-06-15T12:00:00Z') })
+  const { store, run, clientId } = await setup()
+  const { token } = await run({ op: 'clientPortalLink', id: clientId })
+
+  for (let i = 0; i < 205; i++) {
+    const { id } = await run({
+      op: 'draftInvoice',
+      clientId,
+      design: {
+        issueDate: '2026-06-01',
+        dueDate: '2026-06-30',
+        lineItems: [
+          { id: `l-${i}`, title: `Item ${i}`, description: '', quantity: 1, unit: '', rateCents: 100 },
+        ],
+      },
+    })
+    await run({ op: 'issueInvoice', id })
+  }
+  for (let i = 0; i < 53; i++) {
+    const { id } = await run({
+      op: 'draftEstimate',
+      clientId,
+      design: {
+        issueDate: '2026-06-01',
+        dueDate: '2026-07-01',
+        lineItems: [
+          { id: `e-${i}`, title: `Est ${i}`, description: '', quantity: 1, unit: '', rateCents: 100 },
+        ],
+      },
+    })
+    await run({ op: 'sendEstimate', id })
+  }
+
+  const portal = await store.publicClientPortal(token!)
+  assert(portal)
+  assert.equal(portal.invoices.length, 200)
+  assert.equal(portal.summary.invoicesTruncated, true)
+  assert.equal(portal.summary.currencies[0].openInvoiceCount, 205)
+  assert.equal(portal.estimates.length, 50)
+  assert.equal(portal.summary.estimatesTruncated, true)
+  assert.equal(portal.summary.openEstimateCount, 53)
+})

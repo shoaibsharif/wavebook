@@ -14,6 +14,7 @@ export function hasForbiddenHeaderChars(value: string): boolean {
 }
 
 export function isValidBareEmail(raw: string): boolean {
+  if (hasForbiddenHeaderChars(raw)) return false
   const trimmed = raw.trim()
   if (!trimmed || trimmed.length > 320) return false
   if (BARE_EMAIL_FORBIDDEN_RE.test(trimmed)) return false
