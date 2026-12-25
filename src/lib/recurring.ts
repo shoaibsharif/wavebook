@@ -153,6 +153,10 @@ export function buildInitialRecurringTemplate({
   const sanitized = lineItems
     .filter((line) => line.kind !== 'expense')
     .map(({ kind: _kind, expenseId: _expenseId, ...line }) => line)
+  const resolvedLines =
+    sanitized.length > 0 || lineItems.length === 0
+      ? sanitized
+      : [{ id: crypto.randomUUID(), title: '', description: '', quantity: 1, unit: '', rateCents: 0 }]
   const {
     issueDate: _i,
     dueDate: _d,
@@ -162,7 +166,7 @@ export function buildInitialRecurringTemplate({
     client,
     billing,
     today,
-    lineItems: sanitized,
+    lineItems: resolvedLines,
   })
   return { ...template, title: 'INVOICE' }
 }

@@ -14,6 +14,7 @@ import {
   computeLineCents,
   DEFAULT_BILLING,
   invoicePaymentSummary,
+  isLineTaxable,
 } from '../lib/invoice'
 import {
   buildInitialRecurringTemplate,
@@ -42,6 +43,7 @@ import type {
   Invoice,
   InvoiceChange,
   InvoiceDesign,
+  InvoiceLineItem,
   InvoicePayment,
   MileageDetail,
   MileageUnit,
@@ -49,6 +51,7 @@ import type {
   Project,
   PublicEstimate,
   PublicInvoice,
+  PublicLineItem,
   RecurringCadence,
   RecurringChange,
   RecurringEndCondition,
@@ -65,8 +68,10 @@ import {
   BACKUP_FORMAT,
   BACKUP_VERSION,
   InputError,
+  MAX_INVOICE_LINE_ITEMS,
   MIGRATIONS,
   designSchema,
+  estimateDesignSchema,
   parse,
   parseBackup,
   parseCommand,
@@ -75,6 +80,8 @@ import {
   sanitizeMultiline,
   sanitizeSingleLine,
   stableStringify,
+  storedDesignSchema,
+  storedEstimateDesignSchema,
   type Backup,
 } from './store-schema'
 
@@ -225,6 +232,25 @@ function validateExpenseClaim(
   return expense
 }
 
+function validateInvoiceExpenseLines(lineItems: InvoiceLineItem[], claimedExpenseIds: Iterable<string>) {
+  const claimed = new Set(claimedExpenseIds)
+  for (const line of lineItems) {
+    const hasKind = line.kind === 'expense'
+    const hasExpenseId = line.expenseId !== undefined
+    if (hasKind !== hasExpenseId) {
+      throw new InputError('Expense line items must specify both kind and expenseId')
+    }
+    if (line.expenseId !== undefined && !claimed.has(line.expenseId)) {
+      throw new InputError('Expense line item references an unclaimed expense')
+    }
+  }
+}
+
+function toPublicLine(line: InvoiceLineItem): PublicLineItem {
+  const { id: _id, kind: _kind, expenseId: _expenseId, ...rest } = line
+  return isLineTaxable(line) ? rest : { ...rest, taxable: false }
+}
+
 function checkProjectBudget(project: Pick<Project, 'billingMethod' | 'budgetType' | 'budgetValue'>) {
   if (project.billingMethod === 'flat_rate' && project.budgetType === 'amount')
     throw new InputError('Amount budgets are not supported on flat-rate projects')
@@ -355,9 +381,7 @@ function toPublicEstimate(estimate: Estimate, today: string): PublicEstimate {
     details: estimate.details,
     design: {
       ...estimate.design,
-      lineItems: estimate.design.lineItems.map(
-        ({ id: _id, kind: _kind, expenseId: _expenseId, ...line }) => line,
-      ),
+      lineItems: estimate.design.lineItems.map(toPublicLine),
     },
     amountCents: estimate.amountCents,
     today,
@@ -702,10 +726,15 @@ export class Store {
     }))
   }
 
-  private existingExpenseCategories(): string[] {
-    return this.q<{ category: string }>('SELECT DISTINCT category FROM wb_expenses ORDER BY rowid').map(
-      (r) => r.category,
-    )
+  private existingExpenseCategories(excludeId?: string): string[] {
+    return (
+      excludeId
+        ? this.q<{ category: string }>(
+            'SELECT DISTINCT category FROM wb_expenses WHERE id <> ? ORDER BY rowid',
+            excludeId,
+          )
+        : this.q<{ category: string }>('SELECT DISTINCT category FROM wb_expenses ORDER BY rowid')
+    ).map((r) => r.category)
   }
 
   read(): Workspace {
@@ -779,9 +808,7 @@ export class Store {
       details: invoice.details,
       design: {
         ...invoice.design,
-        lineItems: invoice.design.lineItems.map(
-          ({ id: _id, kind: _kind, expenseId: _expenseId, ...line }) => line,
-        ),
+        lineItems: invoice.design.lineItems.map(toPublicLine),
       },
       amountCents: invoice.amountCents,
       paidTotalCents: invoice.paidTotalCents,
@@ -1517,7 +1544,7 @@ export class Store {
             }
         const category =
           patch.category !== undefined
-            ? normalizeCategory(patch.category, this.existingExpenseCategories())
+            ? normalizeCategory(patch.category, this.existingExpenseCategories(a.id))
             : existing.category
         const updated: Expense = {
           ...existing,
@@ -1652,6 +1679,7 @@ export class Store {
       initial.lineItems = generatedLines
     }
     const design = parse(designSchema, { ...initial, ...a.design }, 'invoice design')
+    validateInvoiceExpenseLines(design.lineItems, expenseIds)
     const id = newId()
     this.insertInvoice({
       id,
@@ -1719,7 +1747,7 @@ export class Store {
       const billing = this.billing()
       const client = a.clientId ? required(this.clients(a.clientId)[0], 'Client') : null
       const initial = buildInitialEstimateDesign({ client, billing, today })
-      const design = parse(designSchema, { ...initial, ...a.design }, 'estimate design')
+      const design = parse(estimateDesignSchema, { ...initial, ...a.design }, 'estimate design')
       const id = newId()
       this.insertEstimate({
         id,
@@ -1765,7 +1793,13 @@ export class Store {
       case 'editEstimate': {
         if (estimate.status === 'accepted') throw new InputError('Accepted estimates cannot be edited')
         checkRevision(estimate, a.expectedRevision)
-        const design = parse(designSchema, { ...estimate.design, ...a.design }, 'estimate design')
+        const mergedEstimate = { ...estimate.design, ...a.design }
+        const estSchema =
+          estimate.design.lineItems.length > MAX_INVOICE_LINE_ITEMS &&
+          mergedEstimate.lineItems.length <= estimate.design.lineItems.length
+            ? storedEstimateDesignSchema
+            : estimateDesignSchema
+        const design = parse(estSchema, mergedEstimate, 'estimate design')
         let number = estimate.number ?? null
         if (estimate.status !== 'draft') {
           design.issueDate ||= estimate.sentAt ? this.today(estimate.sentAt) : today
@@ -2352,18 +2386,28 @@ export class Store {
       ) {
         throw new InputError('Cannot change currency on an invoice with billed time or expenses')
       }
-      const design = parse(designSchema, { ...invoice.design, ...a.design }, 'invoice design')
+      const mergedDesign = { ...invoice.design, ...a.design }
+      if (a.expenseIds !== undefined && a.design?.lineItems === undefined) {
+        const keptLines = mergedDesign.lineItems.filter(
+          (line) => !line.expenseId || nextExpenseIds.has(line.expenseId),
+        )
+        mergedDesign.lineItems = keptLines.length
+          ? keptLines
+          : [{ id: newId(), title: '', description: '', quantity: 1, unit: '', rateCents: 0 }]
+      }
+      const invSchema =
+        invoice.design.lineItems.length > MAX_INVOICE_LINE_ITEMS &&
+        mergedDesign.lineItems.length <= invoice.design.lineItems.length
+          ? storedDesignSchema
+          : designSchema
+      const design = parse(invSchema, mergedDesign, 'invoice design')
+      validateInvoiceExpenseLines(design.lineItems, nextExpenseIds)
       if (a.expenseIds !== undefined) {
         for (const expId of currentExpenseClaims) {
           if (!nextExpenseIds.has(expId)) {
             this.q('DELETE FROM wb_expense_claims WHERE invoice_id=? AND expense_id=?', id, expId)
           }
         }
-        design.lineItems = design.lineItems.map((line) =>
-          line.expenseId && !nextExpenseIds.has(line.expenseId)
-            ? (({ kind: _k, expenseId: _e, ...rest }) => rest)(line)
-            : line,
-        )
       }
       let number = invoice.number ?? null
       if (invoice.status === 'issued') {
@@ -2588,7 +2632,13 @@ function verifyBackup(b: Backup) {
     hasClient: (cid) => clients.has(cid),
     projectClientId: (pid) => projects.get(pid),
   }
-  for (const exp of b.expenses) validateExpenseInvariants(exp, expenseCtx)
+  for (const exp of b.expenses) {
+    try {
+      validateExpenseInvariants(exp, expenseCtx)
+    } catch (err) {
+      fail(`expense ${exp.id}: ${err instanceof Error ? err.message : 'invalid expense'}`)
+    }
+  }
   for (const project of b.projects) {
     if (!clients.has(project.clientId)) fail('unknown project client')
     checkProjectBudget(project)
@@ -2635,6 +2685,7 @@ function verifyBackup(b: Backup) {
       validateExpenseClaim(expenses.get(expId), i, expenseClaims.get(expId) ?? null)
       expenseClaims.set(expId, i.id)
     }
+    validateInvoiceExpenseLines(i.design.lineItems, i.expenseIds)
   }
   for (const e of b.entries)
     if ((claims.get(e.id) ?? null) !== e.invoiceId) fail('inconsistent invoice claim')

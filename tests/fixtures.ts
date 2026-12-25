@@ -1,4 +1,4 @@
-import type { Client, Project, Service, TimeEntry } from '../src/lib/types'
+import type { Client, InvoiceLineItem, Project, Service, TimeEntry } from '../src/lib/types'
 import { DEFAULT_BILLING } from '../src/lib/invoice'
 
 export const client: Client = {
@@ -35,7 +35,7 @@ export const entry: TimeEntry = {
   billable: true,
   invoiceId: null,
 }
-export const line = {
+export const line: InvoiceLineItem = {
   id: 'l',
   title: 'Strategy',
   description: 'Discovery',

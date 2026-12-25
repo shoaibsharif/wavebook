@@ -102,8 +102,8 @@ export type InvoiceLineItem = {
   kind?: 'expense'
   expenseId?: string
 }
-export function isLineTaxable(line: Pick<InvoiceLineItem, 'rateCents' | 'taxable'>): boolean {
-  return line.taxable !== false
+export function isLineTaxable(line: Pick<InvoiceLineItem, 'taxable' | 'kind'>): boolean {
+  return line.taxable ?? line.kind !== 'expense'
 }
 // Fixed discounts are integer cents. Percent discounts and taxes use percentage points.
 export type InvoiceDiscount = { type: 'none' | 'percent' | 'fixed'; value: number; label: string }
@@ -329,7 +329,14 @@ export function buildDuplicateDesign(
 ): InvoiceDesign {
   const filtered = source.lineItems
     .filter((line) => includeExpenseLines || line.kind !== 'expense')
-    .map(({ kind: _kind, expenseId: _expenseId, ...line }) => ({ ...line, id: newLineId() }))
+    .map((line) => {
+      const { kind: _kind, expenseId: _expenseId, ...rest } = line
+      return {
+        ...rest,
+        ...(isLineTaxable(line) ? {} : { taxable: false }),
+        id: newLineId(),
+      }
+    })
   const lineItems = filtered.length
     ? filtered
     : [{ id: newLineId(), title: '', description: '', quantity: 1, unit: '', rateCents: 0 }]

@@ -157,7 +157,7 @@ const lineItem = z.strictObject({
   kind: z.literal('expense').optional(),
   expenseId: id.optional(),
 })
-const recurringLineItem = lineItem.omit({ kind: true, expenseId: true })
+const estimateLineItem = lineItem.omit({ kind: true, expenseId: true })
 const discount = z
   .strictObject({
     type: z.enum(['none', 'percent', 'fixed']),
@@ -166,7 +166,26 @@ const discount = z
   })
   .refine((d) => (d.type === 'fixed' ? Number.isSafeInteger(d.value) : d.value <= 100), 'invalid discount')
 const invoiceDate = z.union([date, z.literal('')])
-export const designSchema = z.strictObject({
+const designLineItemsStored = z
+  .array(lineItem)
+  .min(1, 'at least one line item is required')
+  .refine((lines) => unique(lines.map((l) => l.id)), 'duplicate line id')
+const designLineItemsWrite = z
+  .array(lineItem)
+  .min(1, 'at least one line item is required')
+  .max(MAX_INVOICE_LINE_ITEMS, `at most ${MAX_INVOICE_LINE_ITEMS} line items are allowed`)
+  .refine((lines) => unique(lines.map((l) => l.id)), 'duplicate line id')
+const estimateLineItemsStored = z
+  .array(estimateLineItem)
+  .min(1, 'at least one line item is required')
+  .refine((lines) => unique(lines.map((l) => l.id)), 'duplicate line id')
+const estimateLineItemsWrite = z
+  .array(estimateLineItem)
+  .min(1, 'at least one line item is required')
+  .max(MAX_INVOICE_LINE_ITEMS, `at most ${MAX_INVOICE_LINE_ITEMS} line items are allowed`)
+  .refine((lines) => unique(lines.map((l) => l.id)), 'duplicate line id')
+
+export const storedDesignSchema = z.strictObject({
   template,
   font,
   accent,
@@ -184,11 +203,7 @@ export const designSchema = z.strictObject({
   dueDate: invoiceDate,
   showUnit: z.boolean(),
   columnLabels: z.strictObject({ description: label, quantity: label, rate: label, amount: label }),
-  lineItems: z
-    .array(lineItem)
-    .min(1, 'at least one line item is required')
-    .max(MAX_INVOICE_LINE_ITEMS, `at most ${MAX_INVOICE_LINE_ITEMS} line items are allowed`)
-    .refine((lines) => unique(lines.map((l) => l.id)), 'duplicate line id'),
+  lineItems: designLineItemsStored,
   discount,
   tax: z.strictObject({ rate: percent, label, taxNumber: label }),
   detailsLabel: label,
@@ -197,19 +212,27 @@ export const designSchema = z.strictObject({
   totalLabel: label,
   footer: text,
 })
-export const recurringTemplateSchema = designSchema
+export const designSchema = storedDesignSchema.extend({
+  lineItems: designLineItemsWrite,
+})
+export const storedEstimateDesignSchema = storedDesignSchema.extend({
+  lineItems: estimateLineItemsStored,
+})
+export const estimateDesignSchema = storedDesignSchema.extend({
+  lineItems: estimateLineItemsWrite,
+})
+export const storedRecurringTemplateSchema = storedDesignSchema
   .omit({
     issueDate: true,
     dueDate: true,
     customNumber: true,
   })
   .extend({
-    lineItems: z
-      .array(recurringLineItem)
-      .min(1, 'at least one line item is required')
-      .max(MAX_INVOICE_LINE_ITEMS, `at most ${MAX_INVOICE_LINE_ITEMS} line items are allowed`)
-      .refine((lines) => unique(lines.map((l) => l.id)), 'duplicate line id'),
+    lineItems: estimateLineItemsStored,
   })
+export const recurringTemplateSchema = storedRecurringTemplateSchema.extend({
+  lineItems: estimateLineItemsWrite,
+})
 const invoiceFields = z.strictObject({
   client: label,
   currency,
@@ -221,13 +244,21 @@ const invoiceFields = z.strictObject({
 const inputLine = lineItem
   .extend({ entryIds: z.array(id).optional() })
   .transform(({ entryIds: _ids, ...line }) => line)
-const recurringInputLine = recurringLineItem
+const estimateInputLine = estimateLineItem
   .extend({ entryIds: z.array(id).optional() })
   .transform(({ entryIds: _ids, ...line }) => line)
+const recurringInputLine = estimateInputLine
 const invoiceInput = {
   ...invoiceFields.partial().shape,
-  design: designSchema
+  design: storedDesignSchema
     .extend({ lineItems: z.array(inputLine) })
+    .partial()
+    .optional(),
+}
+const estimateInput = {
+  ...invoiceFields.partial().shape,
+  design: storedEstimateDesignSchema
+    .extend({ lineItems: z.array(estimateInputLine) })
     .partial()
     .optional(),
 }
@@ -400,8 +431,8 @@ const actionSchema = z.discriminatedUnion('op', [
   }),
   z.strictObject({ op: z.literal('deletePayment'), id, invoiceId: id.optional() }),
   z.strictObject({ op: z.enum(['markSent', 'invoiceLink', 'invoiceRevoke', 'duplicateInvoice']), id }),
-  z.strictObject({ op: z.literal('draftEstimate'), clientId: id.nullable(), ...invoiceInput }),
-  z.strictObject({ op: z.literal('editEstimate'), id, expectedRevision, ...invoiceInput }),
+  z.strictObject({ op: z.literal('draftEstimate'), clientId: id.nullable(), ...estimateInput }),
+  z.strictObject({ op: z.literal('editEstimate'), id, expectedRevision, ...estimateInput }),
   z.strictObject({
     op: z.enum(['sendEstimate', 'reopenEstimate', 'convertEstimateToInvoice', 'deleteEstimate']),
     id,
@@ -468,7 +499,7 @@ const backupInvoiceBase = invoiceFields.extend({
   number: z.string().trim().min(1).max(100).optional(),
   issuedAt: timestamp.optional(),
   sentAt: timestamp.optional(),
-  design: designSchema,
+  design: storedDesignSchema,
   amountCents: integer,
   entryIds: z.array(id),
 })
@@ -484,7 +515,7 @@ const backupEstimate = invoiceFields.extend({
   responseSource: estimateResponseSource.optional(),
   responseNote: z.string().max(2000).optional(),
   convertedInvoiceId: id.nullable(),
-  design: designSchema,
+  design: storedEstimateDesignSchema,
   amountCents: integer,
 })
 const backupRecurringSchedule = z.strictObject({
@@ -505,7 +536,7 @@ const backupRecurringSchedule = z.strictObject({
   businessOverride: text.nullable(),
   detailsOverride: text.nullable(),
   billToOverride: z.string().max(12_000).nullable(),
-  template: recurringTemplateSchema,
+  template: storedRecurringTemplateSchema,
 })
 const backupRecurringRun = z.strictObject({
   scheduleId: id,

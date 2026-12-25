@@ -45,6 +45,9 @@ test('mileage precision computes exact integer cents from distanceHundredths and
   // 2026 IRS 72.5¢/mi = 725 mills
   assert.equal(computeMileageCents(12000, 725), 8700) // 120 mi @ $0.725 = $87.00
   assert.equal(computeMileageCents(100, 725), 73) // 1 mi @ $0.725 = 72.5¢ -> 73¢ half-up
+  assert.equal(computeMileageCents(20, 725), 15) // 0.2 mi @ $0.725 = 14.5¢ -> 15¢ half-up
+  assert.equal(computeMileageCents(140, 725), 102) // 1.4 mi @ $0.725 = 101.5¢ -> 102¢ half-up
+  assert.equal(computeMileageCents(300, 725), 218) // 3 mi @ $0.725 = 217.5¢ -> 218¢ half-up
   assert.equal(computeMileageCents(1234, 725), 895) // 12.34 mi @ $0.725 = $8.9465 -> $8.95
   assert.equal(computeMileageCents(1, 1), 0) // 0.01 mi @ $0.001 rounds to 0 (rejected by store)
   assert.equal(computeMileageCents(0, 725), 0)
@@ -101,6 +104,7 @@ test('categories include Taxes & Remittances, normalize whitespace/case, and ded
 test('receiptRef URL safety allows https:// only', () => {
   assert.equal(isSafeHttpsUrl('https://receipts.example.org/r/123'), true)
   assert.equal(isSafeHttpsUrl('  https://example.org/file.pdf  '), true)
+  assert.equal(isSafeHttpsUrl('HTTPS://example.org/UPPER.pdf'), true)
   for (const unsafe of [
     '',
     'INV-8821',
@@ -109,6 +113,10 @@ test('receiptRef URL safety allows https:// only', () => {
     'data:text/html,<script>alert(1)</script>',
     'file:///etc/passwd',
     'ftp://example.org/receipt',
+    'https://user:pass@example.org/receipt',
+    'https://user@example.org/receipt',
+    'https://example.org/bad\nline',
+    'https://example.org/bad\tchar',
   ]) {
     assert.equal(isSafeHttpsUrl(unsafe), false, unsafe)
   }

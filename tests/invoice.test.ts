@@ -17,6 +17,7 @@ import {
   paymentMethodLabel,
   resolveInvoiceDesign,
 } from '../src/lib/invoice'
+import { buildInitialRecurringTemplate } from '../src/lib/recurring'
 import type { Invoice } from '../src/lib/types'
 import { billing, client, line } from './fixtures'
 
@@ -236,6 +237,48 @@ test('non-taxable lines exclude tax and allocate percent and fixed discounts pro
 
   assert.equal(isLineTaxable(consulting), true)
   assert.equal(isLineTaxable(airfare), false)
+  assert.equal(isLineTaxable({ kind: 'expense' }), false)
+  assert.equal(isLineTaxable({ kind: 'expense', taxable: true }), true)
+
+  // Proportional fixed discount rounding edge case (100¢ taxable, 120¢ exempt, 101¢ fixed discount, 10% tax).
+  // 101 * 100 / 220 = 45.909 -> rounds half-up to 46¢ off taxable -> taxable base 54¢ -> 10% tax 5.4¢ -> 5¢.
+  assert.deepEqual(
+    computeInvoiceBreakdown(
+      [
+        { ...line, id: 'r1', quantity: 1, rateCents: 100 },
+        { ...line, id: 'r2', quantity: 1, rateCents: 120, taxable: false },
+      ],
+      { type: 'fixed', value: 101, label: 'Adj' },
+      tax,
+    ),
+    {
+      subtotalCents: 220,
+      taxableSubtotalCents: 100,
+      nonTaxableSubtotalCents: 120,
+      discountCents: 101,
+      taxableBaseCents: 54,
+      taxCents: 5,
+      totalCents: 124,
+    },
+  )
+
+  // Zero subtotal with fixed discount clamps cleanly without divide-by-zero.
+  assert.deepEqual(
+    computeInvoiceBreakdown(
+      [{ ...line, id: 'z1', quantity: 1, rateCents: 0 }],
+      { type: 'fixed', value: 500, label: 'Credit' },
+      tax,
+    ),
+    {
+      subtotalCents: 0,
+      taxableSubtotalCents: 0,
+      nonTaxableSubtotalCents: 0,
+      discountCents: 0,
+      taxableBaseCents: 0,
+      taxCents: 0,
+      totalCents: 0,
+    },
+  )
 
   // No discount: tax applies only to $1,000.00 ($100.00), not to $200.00 reimbursement.
   assert.deepEqual(
@@ -321,4 +364,19 @@ test('non-taxable lines exclude tax and allocate percent and fixed discounts pro
   assert.equal(dupOnlyExpense.lineItems.length, 1)
   assert.equal(dupOnlyExpense.lineItems[0].title, '')
   assert.equal(dupOnlyExpense.lineItems[0].rateCents, 0)
+
+  // includeExpenseLines materializes taxable: false before stripping kind when taxable was omitted.
+  const implicitExempt = { ...line, id: 'e2', kind: 'expense' as const, expenseId: 'exp-2' }
+  const dupKeepExpense = buildDuplicateDesign(
+    { ...design, lineItems: [implicitExempt] },
+    { client, billing, today: '2026-06-01', includeExpenseLines: true },
+  )
+  assert.equal(dupKeepExpense.lineItems[0].taxable, false)
+  assert(!('kind' in dupKeepExpense.lineItems[0]) && !('expenseId' in dupKeepExpense.lineItems[0]))
+
+  // buildInitialRecurringTemplate falls back to a blank editable line when all provided lines are expense lines.
+  const recTemplate = buildInitialRecurringTemplate({ client, billing, today, lineItems: [airfare] })
+  assert.equal(recTemplate.lineItems.length, 1)
+  assert.equal(recTemplate.lineItems[0].title, '')
+  assert.equal(recTemplate.lineItems[0].rateCents, 0)
 })

@@ -151,9 +151,10 @@ export function allExpenseCategories(expenses: Pick<Expense, 'category'>[]): str
 
 export function isSafeHttpsUrl(raw: string): boolean {
   const trimmed = raw.trim()
-  if (!trimmed) return false
+  if (!trimmed || /\p{Cc}/u.test(trimmed)) return false
   try {
-    return new URL(trimmed).protocol === 'https:'
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password
   } catch {
     return false
   }
