@@ -15,6 +15,7 @@ import type {
   RecurringPaymentTerms,
   RecurringSchedule,
 } from '../lib/types'
+import { DateField } from './DateField'
 import {
   DocumentSettingsPanel,
   EditableDocumentPaper,
@@ -348,21 +349,18 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
                 options={CADENCE_LABELS}
                 onChange={(cadence) => patchSchedule({ cadence })}
               />
-              <label>
-                Next run date
-                <Input
-                  className="field"
-                  type="date"
-                  required
-                  min={
-                    current.nextRunDate !== schedule.nextRunDate || schedule.nextRunDate >= today
-                      ? today
-                      : undefined
-                  }
-                  value={current.nextRunDate}
-                  onValueChange={(nextRunDate) => patchSchedule({ nextRunDate })}
-                />
-              </label>
+              <DateField
+                label="Next run date"
+                required
+                min={
+                  current.nextRunDate !== schedule.nextRunDate || schedule.nextRunDate >= today
+                    ? today
+                    : undefined
+                }
+                max="2100-12-31"
+                value={current.nextRunDate}
+                onChange={(nextRunDate) => patchSchedule({ nextRunDate })}
+              />
               <SelectField
                 label="Payment terms"
                 value={termsToKey(current.paymentTerms)}
@@ -413,14 +411,13 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
                   />
                 )}
                 {current.endCondition.type === 'on_date' && (
-                  <Input
-                    aria-label="End date"
-                    className="field"
-                    type="date"
+                  <DateField
+                    ariaLabel="End date"
                     required
                     min={current.nextRunDate}
+                    max="2100-12-31"
                     value={current.endCondition.endDate}
-                    onValueChange={(endDate) => patchSchedule({ endCondition: { type: 'on_date', endDate } })}
+                    onChange={(endDate) => patchSchedule({ endCondition: { type: 'on_date', endDate } })}
                   />
                 )}
               </div>

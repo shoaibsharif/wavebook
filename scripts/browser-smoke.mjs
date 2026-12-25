@@ -289,8 +289,10 @@ try {
   await expect(page.getByRole('combobox', { name: 'Status', exact: true })).toHaveText('Unbilled')
   await button('Date Range, This Month').click()
   await choose('Preset', 'Custom')
+  await expect(page.locator('input[type="date"]')).toHaveCount(0)
   await page.getByLabel('Start Date', { exact: true }).fill('2027-02-01')
   await page.getByLabel('End Date', { exact: true }).fill('2027-01-01')
+  await page.getByLabel('End Date', { exact: true }).press('Enter')
   await expect(button('Apply')).toBeDisabled()
   await button('Clear').click()
   await button('Clear filters').click()
@@ -369,6 +371,19 @@ try {
     await page.getByRole('alertdialog').getByRole('button', { name: action, exact: true }).click()
   }
   const offset = (days) => new Date(Date.parse(today) + days * 86400000).toISOString().slice(0, 10)
+  const formatPickerDate = async (iso) =>
+    page.evaluate(
+      (d) =>
+        new Intl.DateTimeFormat(undefined, {
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          timeZone: 'UTC',
+        })
+          .format(new Date(d + 'T00:00:00Z'))
+          .replace(/[\u200e\u200f]/g, ''),
+      iso,
+    )
   await nav('Invoices').click()
   await button('From unbilled work').click()
   await expect(dialog.getByRole('radio', { name: /Kettle/ })).toBeDisabled()
@@ -383,10 +398,19 @@ try {
   await expect(field('Bill to')).toHaveValue(name + '\n1 Example Road\nSeattle, WA\nbilling@example.org')
   await expect(field('Business details')).toHaveValue(/Acme Studio/)
   await expect(field('Invoice title')).toHaveValue('INVOICE')
-  await expect(field('Due date')).toHaveValue(offset(30))
+  await expect(page.locator('input[type="date"]')).toHaveCount(0)
+  await expect(field('Due date')).toHaveValue(await formatPickerDate(offset(30)))
   await expect(page.locator('.paper-brand')).toBeEmpty()
   await button('Net 14').click()
-  await expect(field('Due date')).toHaveValue(offset(14))
+  await expect(field('Due date')).toHaveValue(await formatPickerDate(offset(14)))
+  // Verify the integrated DatePicker calendar popup opens and selects a date cleanly.
+  await page
+    .locator('.paper-date-row', { hasText: 'Due date' })
+    .getByRole('button', { name: 'Open calendar' })
+    .click()
+  await expect(page.locator('.time-picker [role="grid"]')).toBeVisible()
+  await page.locator(`.time-picker td[data-value="${offset(14)}"]`).click()
+  await expect(page.locator('.time-picker [role="grid"]')).toHaveCount(0)
   await button('Clear').click()
   await expect(field('Due date')).toHaveValue('')
   await button('Add line item').click()
@@ -441,7 +465,10 @@ try {
   await button('Save draft').click()
   await expect(page.getByText('Saved', { exact: true })).toBeVisible()
   await page.reload()
-  for (const [label, value] of Object.entries(edits)) await expect(field(label)).toHaveValue(value)
+  for (const [label, value] of Object.entries(edits)) {
+    const expected = label === 'Issue date' || label === 'Due date' ? await formatPickerDate(value) : value
+    await expect(field(label)).toHaveValue(expected)
+  }
   await expect(page.getByRole('combobox', { name: 'Discount type' })).toHaveText('Percent %')
   await expect(page.getByRole('combobox', { name: 'Template' })).toHaveText('Plain')
   await expect(paper.locator('.paper-total')).toContainText('$3,507.30')
@@ -563,8 +590,9 @@ try {
 
   async function recordPayment({ amount, date, method, note: paymentNote }) {
     await button('Record payment').click()
+    await expect(dialog.locator('input[type="date"]')).toHaveCount(0)
     const amountField = dialog.getByLabel('Amount (USD)')
-    await expect(dialog.getByLabel('Payment date')).toHaveValue(today)
+    await expect(dialog.getByLabel('Payment date')).toHaveValue(await formatPickerDate(today))
     if (amount !== undefined) await amountField.fill(amount)
     await dialog.getByLabel('Payment date').fill(date)
     if (method) {
@@ -662,8 +690,8 @@ try {
   await expect(page).toHaveURL(/\/invoices\/[\w-]+$/)
   await expect(page.locator('.invoice-header .invoice-status')).toHaveText('Draft')
   await expect(field('Invoice #')).toHaveValue('')
-  await expect(field('Issue date')).toHaveValue(today)
-  await expect(field('Due date')).toHaveValue(offset(30))
+  await expect(field('Issue date')).toHaveValue(await formatPickerDate(today))
+  await expect(field('Due date')).toHaveValue(await formatPickerDate(offset(30)))
   await expect(field('Tax rate (%)')).toHaveValue('8.25')
   await expect(field('Discount value')).toHaveValue('10')
   await expect(paper.locator('.paper-total')).toContainText('$3,507.30')
@@ -1037,6 +1065,7 @@ try {
   await page.getByRole('option', { name, exact: true }).click()
   await button('Create recurring schedule').click()
   await expect(page).toHaveURL(/\/invoices\/recurring\/[\w-]+$/)
+  await expect(page.locator('input[type="date"]')).toHaveCount(0)
   await field('Line 1 title').fill('Monthly Retainer')
   await field('Line 1 rate').fill('750')
   await choose('When due', 'Issue automatically (you still send it)')

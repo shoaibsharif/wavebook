@@ -15,6 +15,7 @@ import { addDaysIso } from '../lib/date-ranges'
 import { invoiceColumns, lineQuantity, type DocumentLayout } from '../lib/documents/layout'
 import { ACCENT_SWATCHES, computeLineCents, isLineTaxable, isValidLogoDataUrl, money } from '../lib/invoice'
 import type { InvoiceDesign, InvoiceLineItem } from '../lib/types'
+import { DateField } from './DateField'
 import { Paper, PaperTotals } from './InvoiceSheet'
 import { Checkbox } from './shared'
 import { SelectField } from './Workspace'
@@ -486,14 +487,21 @@ export function EditableDocumentPaper({
                     maxLength={100}
                   />
                 </label>
-                <label>
-                  {config.issueDateLabel}
-                  <Input {...field('issueDate', config.issueDateLabel)} type="date" />
-                </label>
-                <label>
-                  {config.dueDateLabel}
-                  <Input {...field('dueDate', config.dueDateLabel)} type="date" />
-                </label>
+                <DateField
+                  variant="paper"
+                  label={config.issueDateLabel}
+                  value={d.issueDate}
+                  today={today}
+                  onChange={(issueDate) => design({ issueDate })}
+                />
+                <DateField
+                  variant="paper"
+                  label={config.dueDateLabel}
+                  value={d.dueDate}
+                  placeholder="Optional"
+                  today={today}
+                  onChange={(dueDate) => design({ dueDate })}
+                />
                 {config.duePresets && (
                   <div className="due-presets">
                     {config.duePresets.map(({ label, days }) => (

@@ -17,6 +17,7 @@ import {
 import { money } from '../lib/invoice'
 import type { Expense, ExpensePricingInput, MileageUnit } from '../lib/types'
 import { Modal } from './Account'
+import { DateField } from './DateField'
 import { Checkbox, useTask } from './shared'
 import { SelectField, useWorkspace } from './Workspace'
 
@@ -284,10 +285,7 @@ export function ExpenseModal({ expense, close }: { expense?: Expense; close: () 
         )}
 
         <div className="expense-grid">
-          <label>
-            Date
-            <Input className="field" type="date" required value={date} onValueChange={setDate} />
-          </label>
+          <DateField label="Date" required value={date} onChange={setDate} />
           <label>
             {mode === 'mileage' ? 'Trip / Destination' : 'Vendor'}
             <Input

@@ -253,10 +253,84 @@ label:has(.field) {
 }
 label:has(.field),
 .select-field,
+.date-field,
 .field-label {
   min-width: 0;
   font-size: 14px;
   font-weight: 600;
+}
+.date-field > label {
+  display: block;
+}
+.date-picker-root {
+  display: block;
+  min-width: 0;
+}
+.date-field .date-input-wrap {
+  margin-top: 6px;
+}
+.date-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px 6px 13px;
+}
+.date-input-wrap:focus-within {
+  outline: 3px solid #8ebaff;
+  outline-offset: 2px;
+  border-color: var(--blue);
+}
+.date-input-wrap[data-invalid] {
+  border-color: #c23634;
+}
+.date-input-wrap[data-disabled] {
+  opacity: 0.6;
+  background: #f5f7fb;
+}
+.date-input-text {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 4px 0;
+  font: inherit;
+  color: inherit;
+  outline: none;
+  font-variant-numeric: tabular-nums;
+}
+.date-trigger {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  color: var(--sub);
+  flex-shrink: 0;
+}
+.date-trigger:hover:not(:disabled) {
+  color: var(--ink);
+  background: #eff5ff;
+}
+.paper-date-wrap {
+  padding: 2px 4px 2px 8px;
+  border-color: transparent;
+}
+.paper-date-wrap:focus-within {
+  outline: 2px solid #8ebaff;
+  outline-offset: 1px;
+  border-color: var(--blue);
+  background: white;
+}
+.paper-date-wrap .date-input-text {
+  padding: 2px 0;
+  text-align: right;
+}
+.paper-date-trigger {
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  color: var(--paper-muted, var(--sub));
 }
 label > .field {
   display: block;

@@ -27,14 +27,26 @@
 .week-strip button:hover,
 .month-week button:hover,
 .time-menu [data-highlighted],
-.time-picker td:hover,
-.time-picker button:hover {
+.time-picker td:not([data-disabled]):hover,
+.time-picker button:not([data-disabled]):hover {
   background: #eff5ff;
 }
 .time-switch button[aria-pressed='true'],
 .time-picker td[aria-selected='true'] {
   color: white;
   background: var(--blue);
+}
+.time-picker td[data-outside] {
+  color: #9ba8bd;
+}
+.time-picker td[data-disabled],
+.time-picker button[data-disabled] {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.time-picker td[data-today]:not([aria-selected='true']) {
+  color: var(--blue);
+  font-weight: 800;
 }
 .timer-pill.row {
   gap: 5px;

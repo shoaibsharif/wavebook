@@ -4,6 +4,7 @@ import { Button } from '@ui-sdk/react/button'
 import { Popover, PopoverContent, PopoverTrigger, PopoverTitle } from '@ui-sdk/react/popover'
 import { CalendarDays, ChevronDown, Search, X } from 'lucide-react'
 import { rangePreset, type DateRange, type RangePresetKey } from '../lib/date-ranges'
+import { DateField } from './DateField'
 import { SelectField } from './Workspace'
 
 const presets = {
@@ -25,26 +26,20 @@ export function DateFields({ range, onChange }: { range: DateRange; onChange: (r
   return (
     <>
       <div className="range-dates">
-        <label>
-          Start Date
-          <Input
-            type="date"
-            className="field"
-            value={range.start}
-            aria-invalid={invalid}
-            onValueChange={(start) => onChange({ ...range, start })}
-          />
-        </label>
-        <label>
-          End Date
-          <Input
-            type="date"
-            className="field"
-            value={range.end}
-            aria-invalid={invalid}
-            onValueChange={(end) => onChange({ ...range, end })}
-          />
-        </label>
+        <DateField
+          label="Start Date"
+          value={range.start}
+          placeholder="Optional"
+          invalid={invalid}
+          onChange={(start) => onChange({ ...range, start })}
+        />
+        <DateField
+          label="End Date"
+          value={range.end}
+          placeholder="Optional"
+          invalid={invalid}
+          onChange={(end) => onChange({ ...range, end })}
+        />
       </div>
       {invalid && (
         <p className="warning" role="alert">

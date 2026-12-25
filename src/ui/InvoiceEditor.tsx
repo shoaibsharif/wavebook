@@ -24,6 +24,7 @@ import type {
   PaymentMethod,
 } from '../lib/types'
 import { Modal } from './Account'
+import { DateField } from './DateField'
 import {
   DocumentSettingsPanel,
   EditableDocumentPaper,
@@ -458,10 +459,7 @@ function RecordPaymentModal({ invoice, close }: { invoice: Invoice; close: () =>
             {amountError}
           </p>
         )}
-        <label>
-          Payment date
-          <Input className="field" type="date" required value={paidAt} onValueChange={setPaidAt} />
-        </label>
+        <DateField label="Payment date" required value={paidAt} onChange={setPaidAt} />
         <SelectField label="Method" value={method} options={methodOptions} onChange={setMethod} />
         <label>
           Payment note

@@ -9,7 +9,6 @@ import {
   createConfirm,
 } from '@ui-sdk/react/alert-dialog'
 import { Button } from '@ui-sdk/react/button'
-import { Input } from '@ui-sdk/react/input'
 import { Pause, Play, Plus, Trash2 } from 'lucide-react'
 import { computeInvoiceTotals, money } from '../lib/invoice'
 import {
@@ -20,6 +19,7 @@ import {
 } from '../lib/recurring'
 import type { RecurringSchedule } from '../lib/types'
 import { Modal } from './Account'
+import { DateField } from './DateField'
 import { FilterBar } from './FilterBar'
 import { useTask } from './shared'
 import { dateLabel } from './time/DayView'
@@ -113,17 +113,14 @@ export function ResumeStaleModal({
           onChange={setChoice}
         />
         {choice === 'custom' && (
-          <label>
-            Next run date
-            <Input
-              className="field"
-              type="date"
-              required
-              min={today}
-              value={customDate}
-              onValueChange={setCustomDate}
-            />
-          </label>
+          <DateField
+            label="Next run date"
+            required
+            min={today}
+            max="2100-12-31"
+            value={customDate}
+            onChange={setCustomDate}
+          />
         )}
         {error}
         <div className="row between">

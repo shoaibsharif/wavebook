@@ -109,9 +109,13 @@ export function AnalyticsReport({
   const openCompare = pnl && compare === 'prior' && (!from || !to)
   const filename = kind + '-' + report.currency
   async function download(format: 'pdf' | 'csv') {
-    const { businessReportCsv, businessReportPdf } = await import('../lib/download')
-    if (format === 'pdf') saveFile(filename + '.pdf', await businessReportPdf(report), 'application/pdf')
-    else saveFile(filename + '.csv', businessReportCsv(report), 'text/csv;charset=utf-8')
+    if (format === 'pdf') {
+      const { businessReportPdf } = await import('../lib/download')
+      saveFile(filename + '.pdf', await businessReportPdf(report), 'application/pdf')
+    } else {
+      const { businessReportCsv } = await import('../lib/csv')
+      saveFile(filename + '.csv', businessReportCsv(report), 'text/csv;charset=utf-8')
+    }
   }
   return (
     <div className="report-view">
