@@ -12,20 +12,58 @@ async function shared(origin, token, expected = 200) {
   return data
 }
 
-async function sharedEstimate(origin, token, expected = 200) {
-  const response = await fetch(origin + '/api/shared-estimate/' + token)
-  assert.equal(response.status, expected)
+const ALLOWED_PUBLIC_ESTIMATE_KEYS = new Set([
+  'revision',
+  'client',
+  'status',
+  'number',
+  'sentAt',
+  'respondedAt',
+  'responderName',
+  'responseSource',
+  'responseNote',
+  'currency',
+  'showHours',
+  'business',
+  'details',
+  'design',
+  'amountCents',
+  'today',
+])
+
+function assertSecurityHeaders(response) {
   assert.equal(response.headers.get('content-security-policy'), "frame-ancestors 'none'")
   assert.equal(response.headers.get('cache-control'), 'no-store')
   assert.equal(response.headers.get('x-robots-tag'), 'noindex, nofollow')
   assert.equal(response.headers.get('referrer-policy'), 'no-referrer')
+}
+
+function assertPublicEstimateShape(data) {
+  for (const key of Object.keys(data)) {
+    assert(ALLOWED_PUBLIC_ESTIMATE_KEYS.has(key), `unexpected PublicEstimate key: ${key}`)
+  }
+  for (const item of data.design.lineItems) {
+    assert(!('id' in item), 'unexpected line item id on PublicEstimate')
+  }
+}
+
+async function sharedEstimate(origin, token, expected = 200) {
+  const response = await fetch(origin + '/api/shared-estimate/' + token)
+  assert.equal(response.status, expected)
+  assertSecurityHeaders(response)
   const data = await response.json()
+  if (expected === 200) assertPublicEstimateShape(data)
   assert.doesNotMatch(JSON.stringify(data), /"(?:id|clientId|convertedInvoiceId|activeLink)":/)
   return data
 }
 
 export async function verifyInvoice(api, origin) {
   const run = (action, status) => api('run', { ...action, requestId: randomUUID() }, status)
+  const before = await api('backup')
+  const expectedFirstInv = 'WEB-' + String(before.invoiceSeq + 1).padStart(4, '0')
+  const expectedLiveInv = 'WEB-' + String(before.invoiceSeq + 2).padStart(4, '0')
+  const expectedFirstEst = 'QTE-' + String(before.estimateSeq + 1).padStart(4, '0')
+  const expectedLiveEst = 'QTE-' + String(before.estimateSeq + 2).padStart(4, '0')
   const { id: clientId } = await run({ op: 'addClient', name: 'Studio', rateCents: 7200 })
   const { id: projectId } = await run({
     op: 'addProject',
@@ -67,7 +105,7 @@ export async function verifyInvoice(api, origin) {
   assert.equal(invoice.paidTotalCents, 0)
   assert.equal(invoice.balanceDueCents, 13500)
   assert.deepEqual(invoice.payments, [])
-  assert.match(invoice.number, /^WEB-\d{4}$/)
+  assert.equal(invoice.number, expectedFirstInv)
   assert.equal(invoice.status, 'issued')
   console.log(
     `editDraft, issueInvoice, invoiceLink 200, anonymous GET 200, redacted, ${invoice.number}, 13500 cents`,
@@ -132,10 +170,43 @@ export async function verifyInvoice(api, origin) {
   })
   const { token: estToken } = await run({ op: 'estimateLink', id: estimateId })
   const pubEst = await sharedEstimate(origin, estToken)
-  assert.match(pubEst.number, /^QTE-\d{4}$/)
+  assert.equal(pubEst.number, expectedFirstEst)
   assert.equal(pubEst.amountCents, 20000)
 
-  // Stale revision conflict returns 409 with updated PublicEstimate (B3).
+  // Public POST abuse guards (foreign Origin, missing Origin, wrong Content-Type, >8 KiB body, malformed token).
+  const respondUrl = origin + '/api/shared-estimate/' + estToken + '/respond'
+  const validPayload = JSON.stringify({ revision: pubEst.revision, action: 'decline' })
+  for (const [label, url, headers, body, expectedStatus] of [
+    [
+      'foreign origin',
+      respondUrl,
+      { origin: 'https://evil.example', 'Content-Type': 'application/json' },
+      validPayload,
+      403,
+    ],
+    ['missing origin', respondUrl, { 'Content-Type': 'application/json' }, validPayload, 403],
+    ['wrong content-type', respondUrl, { origin, 'Content-Type': 'text/plain' }, validPayload, 403],
+    [
+      'oversized body',
+      respondUrl,
+      { origin, 'Content-Type': 'application/json' },
+      JSON.stringify({ revision: pubEst.revision, action: 'decline', note: 'x'.repeat(9000) }),
+      413,
+    ],
+    [
+      'malformed token',
+      origin + '/api/shared-estimate/bad-token/respond',
+      { origin, 'Content-Type': 'application/json' },
+      validPayload,
+      404,
+    ],
+  ]) {
+    const res = await fetch(url, { method: 'POST', headers, body })
+    assert.equal(res.status, expectedStatus, `abuse guard failed for ${label}`)
+    assertSecurityHeaders(res)
+  }
+
+  // Stale revision conflict returns 409 with updated PublicEstimate and security headers (B3).
   await run({
     op: 'editEstimate',
     id: estimateId,
@@ -147,44 +218,84 @@ export async function verifyInvoice(api, origin) {
       ],
     },
   })
-  const staleResp = await fetch(origin + '/api/shared-estimate/' + estToken + '/respond', {
+  const staleResp = await fetch(respondUrl, {
     method: 'POST',
     headers: { origin, 'Content-Type': 'application/json; charset=utf-8' },
     body: JSON.stringify({ revision: pubEst.revision, action: 'accept', signerName: 'Client Buyer' }),
   })
   assert.equal(staleResp.status, 409)
+  assertSecurityHeaders(staleResp)
   const staleData = await staleResp.json()
+  assertPublicEstimateShape(staleData.estimate)
   assert.equal(staleData.estimate.amountCents, 30000)
   assert.equal(staleData.estimate.revision, pubEst.revision + 1)
 
-  // Accept with latest revision and verify idempotent replay.
+  // Accept with latest revision and verify idempotent replay + security headers.
   const acceptBody = JSON.stringify({
     revision: staleData.estimate.revision,
     action: 'accept',
     signerName: 'Client Buyer',
     note: 'Proceeding',
   })
-  const acceptResp = await fetch(origin + '/api/shared-estimate/' + estToken + '/respond', {
+  const acceptResp = await fetch(respondUrl, {
     method: 'POST',
     headers: { origin, 'Content-Type': 'application/json' },
     body: acceptBody,
   })
   assert.equal(acceptResp.status, 200)
+  assertSecurityHeaders(acceptResp)
   const accepted = await acceptResp.json()
+  assertPublicEstimateShape(accepted)
   assert.equal(accepted.status, 'accepted')
   assert.equal(accepted.responseSource, 'client')
-  const replayResp = await fetch(origin + '/api/shared-estimate/' + estToken + '/respond', {
+  const replayResp = await fetch(respondUrl, {
     method: 'POST',
     headers: { origin, 'Content-Type': 'application/json' },
     body: acceptBody,
   })
   assert.equal(replayResp.status, 200)
+  assertSecurityHeaders(replayResp)
+  assertPublicEstimateShape(await replayResp.json())
 
   const { id: convertedInvoiceId } = await run({ op: 'convertEstimateToInvoice', id: estimateId })
   assert.match((await run({ op: 'convertEstimateToInvoice', id: estimateId }, 409)).error, /Converted/)
+  // Public estimate remains 'accepted' (never 'invoiced') after conversion before revoke (P4-S7).
+  const afterConvert = await sharedEstimate(origin, estToken)
+  assert.equal(afterConvert.status, 'accepted')
   await run({ op: 'estimateRevoke', id: estimateId })
   await sharedEstimate(origin, estToken, 404)
-  console.log('estimateLink, security headers, stale 409, client accept, replay 200, convert, revoke 404 ok')
+  console.log(
+    'estimateLink, abuse guards, security headers, stale 409, accept, replay 200, convert, revoke ok',
+  )
+
+  // Keep BOTH a live invoice link and a live estimate link active at backup time so restore non-revival is verified (P4-B3).
+  const { id: liveInvId } = await run({
+    op: 'draftInvoice',
+    clientId,
+    design: {
+      lineItems: [
+        { id: 'live-inv-1', title: 'Audit', description: '', quantity: 1, unit: 'hrs', rateCents: 8000 },
+      ],
+    },
+  })
+  await run({ op: 'issueInvoice', id: liveInvId })
+  const { token: liveInvToken } = await run({ op: 'invoiceLink', id: liveInvId })
+  const liveInv = await shared(origin, liveInvToken)
+  assert.equal(liveInv.number, expectedLiveInv)
+
+  const { id: liveEstId } = await run({
+    op: 'draftEstimate',
+    clientId,
+    design: {
+      dueDate: '2099-12-31',
+      lineItems: [
+        { id: 'live-est-1', title: 'Phase 2', description: '', quantity: 1, unit: 'hrs', rateCents: 9000 },
+      ],
+    },
+  })
+  const { token: liveEstToken } = await run({ op: 'estimateLink', id: liveEstId })
+  const liveEst = await sharedEstimate(origin, liveEstToken)
+  assert.equal(liveEst.number, expectedLiveEst)
 
   // Recurring schedule create, activate, early run, and backup v5 round-trip.
   const { id: scheduleId } = await run({
@@ -206,12 +317,23 @@ export async function verifyInvoice(api, origin) {
 
   const backup = await api('backup')
   assert.equal(backup.version, 5)
-  assert(!JSON.stringify(backup).includes(token))
-  assert(!JSON.stringify(backup).includes(estToken))
+  const backupJson = JSON.stringify(backup)
+  for (const secret of [token, estToken, liveInvToken, liveEstToken]) {
+    assert(!backupJson.includes(secret), 'share token leaked in backup JSON')
+  }
+  assert.doesNotMatch(backupJson, /"(?:digest|token|links|invoiceLinks|estimateLinks)":/)
+  const runRow = backup.recurringRuns.find((r) => r.scheduleId === scheduleId)
+  assert(runRow, 'expected recurringRuns row in backup')
+  assert.equal(runRow.runDate, '2099-05-01')
+  assert.equal(runRow.invoiceId, recurringInvId)
   return {
     backup,
     token,
     estToken,
+    liveInvId,
+    liveInvToken,
+    liveEstId,
+    liveEstToken,
     draft,
     id,
     projectId,
@@ -219,6 +341,7 @@ export async function verifyInvoice(api, origin) {
     estimateId,
     convertedInvoiceId,
     scheduleId,
+    recurringInvId,
   }
 }
 
@@ -226,6 +349,8 @@ export async function verifyRestore(api, origin, saved) {
   await api('restore', saved.backup)
   await shared(origin, saved.token, 404)
   await sharedEstimate(origin, saved.estToken, 404)
+  await shared(origin, saved.liveInvToken, 404)
+  await sharedEstimate(origin, saved.liveEstToken, 404)
   const expectedBackup = {
     ...saved.backup,
     recurringSchedules: saved.backup.recurringSchedules.map((s) => ({ ...s, active: false })),
@@ -238,6 +363,7 @@ export async function verifyRestore(api, origin, saved) {
   assert.equal(invoice.balanceDueCents, 0)
   assert.equal(invoice.payments.length, 2)
   assert.equal(invoice.activeLink, false)
+  assert.equal(state.invoices.find((i) => i.id === saved.liveInvId).activeLink, false)
   const project = state.projects.find((p) => p.id === saved.projectId)
   assert.equal(project.budgetType, 'hours')
   assert.equal(project.budgetValue, 600)
@@ -246,10 +372,12 @@ export async function verifyRestore(api, origin, saved) {
   assert.equal(est.status, 'accepted')
   assert.equal(est.convertedInvoiceId, saved.convertedInvoiceId)
   assert.equal(est.activeLink, false)
+  assert.equal(state.estimates.find((e) => e.id === saved.liveEstId).activeLink, false)
   const sched = state.recurringSchedules.find((s) => s.id === saved.scheduleId)
   // Restored recurring schedules ALWAYS import paused (B7).
   assert.equal(sched.active, false)
   assert.equal(sched.runCount, 1)
+  assert.equal(sched.runs[0].invoiceId, saved.recurringInvId)
   assert.match((await api('run', { ...saved.draft, requestId: randomUUID() }, 409)).error, /billed/)
   await api('restore', saved.backup, 409)
   console.log(

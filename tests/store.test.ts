@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
-import { Store, InputError, type StoreStorage } from '../src/server/store'
+import { Store, InputError, sha256, type StoreStorage } from '../src/server/store'
 import type { Action, Outcome } from '../src/lib/types'
 import { MIGRATIONS, type Backup } from '../src/server/store-schema'
 import { line } from './fixtures'
@@ -308,6 +308,122 @@ test('upgrades v2 paid invoices (including $0 paid, draft stray fields, and NULL
     .run(makeDesign(10000))
   const migratedNull = new Store(nullable)
   assert.equal(migratedNull.read().invoices[0].payments[0].note, '')
+})
+
+test('upgrades populated v3 schema cleanly to v4 preserving payments, budgets, links, claims and billing', async () => {
+  const storage = memoryStorage()
+  const { db } = storage
+  db.exec(
+    'PRAGMA foreign_keys=ON; CREATE TABLE wb_schema (version INTEGER NOT NULL); INSERT INTO wb_schema VALUES(3)',
+  )
+  for (const stmt of MIGRATIONS[0]) db.exec(stmt)
+  for (const stmt of MIGRATIONS[1]) db.exec(stmt)
+  for (const stmt of MIGRATIONS[2]) db.exec(stmt)
+
+  const liveToken = 'V3LiveInvoiceToken_0123456789abcdefghijklmn'
+  const liveDigest = await sha256(liveToken)
+  const v3Design = JSON.stringify({
+    template: 'plain',
+    font: 'sans',
+    accent: '#1e293b',
+    headerStyle: 'plain',
+    logoDataUrl: '',
+    title: 'Invoice',
+    subtitle: '',
+    businessName: 'Legacy Studio',
+    fromLabel: 'From',
+    billToLabel: 'Bill to',
+    billTo: 'Northwind',
+    customNumber: '',
+    poNumber: '',
+    issueDate: '2026-10-01',
+    dueDate: '2026-10-31',
+    showUnit: true,
+    columnLabels: { description: 'Description', quantity: 'Quantity', rate: 'Rate', amount: 'Amount' },
+    lineItems: [line],
+    discount: { type: 'none', value: 0, label: 'Discount' },
+    tax: { rate: 0, label: 'Tax', taxNumber: '' },
+    detailsLabel: 'Payment details',
+    notesLabel: 'Notes',
+    notes: '',
+    totalLabel: 'Total',
+    footer: '',
+  })
+  const v3Billing = JSON.stringify({
+    businessName: 'Legacy Studio',
+    businessDetails: 'Legacy Studio\n1 Main St',
+    logoDataUrl: '',
+    headerStyle: 'plain',
+    invoicePrefix: 'V3-',
+    defaultPaymentTermsDays: 21,
+    defaultHourlyRateCents: 12000,
+    defaultCurrency: 'USD',
+    weekStart: 1,
+    defaultDetails: 'Wire',
+    defaultNotes: '',
+    defaultFooter: '',
+    defaultTemplate: 'plain',
+    defaultFont: 'sans',
+    defaultAccent: '#1e293b',
+    defaultTaxLabel: 'Tax',
+    defaultTaxRate: 0,
+    defaultTaxNumber: '',
+  })
+
+  db.exec(`
+    INSERT INTO wb_meta VALUES ('revision', 22), ('invoiceSeq', 3);
+    INSERT INTO wb_clients VALUES ('c-v3', 'Northwind', 'ap@nw.example', '10 Pier', 12000, 'USD', 21, 0);
+    INSERT INTO wb_projects VALUES ('p-v3', 'c-v3', 'Platform', 'project_rate', 12000, 0, 'hours', 600);
+    INSERT INTO wb_services VALUES ('s-v3', 'Engineering', 12000, 1, 0);
+    INSERT INTO wb_time_entries VALUES ('e-v3', 'c-v3', 'p-v3', 's-v3', '2026-10-01', 90, 'API work', 1, 2);
+  `)
+  db.prepare(`INSERT INTO wb_settings VALUES ('billing', ?)`).run(v3Billing)
+  db.prepare(
+    `INSERT INTO wb_invoices (id,client_id,client_name,status,number,issued_at,sent_at,currency,show_hours,business,details,design,amount_cents,revision)
+     VALUES ('inv-v3','c-v3','Northwind','issued','V3-0003','2026-10-01T00:00:00Z','2026-10-02T00:00:00Z','USD',1,'Legacy Studio','Wire',?,15000,3)`,
+  ).run(v3Design)
+  db.exec(`
+    INSERT INTO wb_claims VALUES ('e-v3', 'inv-v3');
+    INSERT INTO wb_invoice_payments VALUES
+      ('pm-v3-1', 'inv-v3', 5000, '2026-10-05', 'bank_transfer', 'Deposit'),
+      ('pm-v3-2', 'inv-v3', 4000, '2026-10-12', 'card', 'Milestone 2');
+  `)
+  db.prepare(`INSERT INTO wb_invoice_links VALUES ('lnk-v3', 'inv-v3', ?, '2026-10-02T00:00:00Z', NULL)`).run(
+    liveDigest,
+  )
+
+  const store = new Store(storage)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 4)
+
+  const state = store.read()
+  assert.equal(state.revision, 22)
+  assert.equal(state.billing.invoicePrefix, 'V3-')
+  assert.equal(state.billing.estimatePrefix, 'EST-')
+  assert.equal(state.billing.defaultEstimateValidDays, 30)
+  assert.equal(state.projects[0].budgetType, 'hours')
+  assert.equal(state.projects[0].budgetValue, 600)
+  assert.equal(state.entries[0].invoiceId, 'inv-v3')
+  assert.equal(state.invoices[0].payments.length, 2)
+  assert.equal(state.invoices[0].paidTotalCents, 9000)
+  assert.equal(state.invoices[0].balanceDueCents, 6000)
+  assert.equal(state.invoices[0].activeLink, true)
+  assert.deepEqual(state.estimates, [])
+  assert.deepEqual(state.recurringSchedules, [])
+  assert.equal((await store.publicInvoice(liveToken))?.number, 'V3-0003')
+
+  // Idempotent reopen preserves exact state.
+  assert.deepEqual(new Store(storage).read(), state)
+
+  // First sent estimate after upgrade is numbered EST-0001.
+  const { id: estId } = await store.run({
+    op: 'draftEstimate',
+    clientId: 'c-v3',
+    design: { dueDate: '2099-12-31', lineItems: [line] },
+    requestId: rid(),
+  })
+  await store.run({ op: 'sendEstimate', id: estId, requestId: rid() })
+  assert.equal(store.read().estimates[0].number, 'EST-0001')
 })
 
 test('failed migration rolls back the complete transaction with the original version', () => {
@@ -700,7 +816,7 @@ test('issued-only payment ledger and link actions rotate secrets and redact priv
   assert.equal(store.read().invoices[0].design.notes, 'Unlocked again')
 })
 
-test('backup v4 restores all records and settings once, rejects bad references, totals, payments and claims', async () => {
+test('backup v5 restores all records and settings once, rejects bad references, totals, payments, claims, estimates and recurring schedules', async () => {
   const { store, run, log, clientId, entry, standalone } = await setup()
   await run({
     op: 'setTimer',
@@ -720,9 +836,38 @@ test('backup v4 restores all records and settings once, rejects bad references, 
   await run({ op: 'issueInvoice', id })
   await run({ op: 'recordPayment', invoiceId: id, amountCents: 4000, paidAt: '2026-12-03', method: 'check' })
   await run({ op: 'issueInvoice', id: await standalone() })
+
+  // Seed converted estimate, second sent estimate, and recurring schedule with 1 run (paused for round-trip equality).
+  const { id: est1Id } = await run({
+    op: 'draftEstimate',
+    clientId,
+    design: { dueDate: '2099-12-31', lineItems: [line] },
+  })
+  await run({ op: 'sendEstimate', id: est1Id })
+  await run({ op: 'convertEstimateToInvoice', id: est1Id })
+  const { id: est2Id } = await run({
+    op: 'draftEstimate',
+    clientId,
+    design: { dueDate: '2099-12-31', lineItems: [line] },
+  })
+  await run({ op: 'sendEstimate', id: est2Id })
+
+  const { id: schedId } = await run({
+    op: 'createRecurring',
+    clientId,
+    cadence: 'monthly',
+    nextRunDate: '2099-03-01',
+    mode: 'auto_draft',
+    template: { lineItems: [line] },
+  })
+  await run({ op: 'runRecurringNow', id: schedId, expectedRevision: 1 })
+
   const backup = store.backup()
   assert.equal(backup.format, 'wavebook.backup')
   assert.equal(backup.version, 5)
+  assert.equal(backup.estimates.length, 2)
+  assert.equal(backup.recurringSchedules.length, 1)
+  assert.equal(backup.recurringRuns.length, 1)
   const mutations: ((b: Backup) => void)[] = [
     (b) => {
       b.clients.push(b.clients[0])
@@ -818,6 +963,64 @@ test('backup v4 restores all records and settings once, rejects bad references, 
     (b) => {
       b.invoices[0].design.logoDataUrl = 'https://example.org'
     },
+    // Estimate backup rejection cases (P4-B2).
+    (b) => {
+      b.estimates[0].clientId = 'gone'
+    },
+    (b) => {
+      b.estimates[0].convertedInvoiceId = 'gone'
+    },
+    (b) => {
+      b.estimates[1].status = 'accepted'
+      b.estimates[1].convertedInvoiceId = b.estimates[0].convertedInvoiceId
+    },
+    (b) => {
+      b.estimates.push(structuredClone(b.estimates[0]))
+    },
+    (b) => {
+      b.estimates[1].number = b.estimates[0].number
+    },
+    (b) => {
+      b.estimates[1].number = undefined
+    },
+    (b) => {
+      b.estimates[0].status = 'sent'
+    },
+    // Recurring schedule rejection cases (P4-B2 & P1-B1).
+    (b) => {
+      b.recurringSchedules[0].clientId = 'gone'
+    },
+    (b) => {
+      b.recurringSchedules[0].cadence = 'daily' as never
+    },
+    (b) => {
+      b.recurringSchedules[0].mode = 'auto_send' as never
+    },
+    (b) => {
+      b.recurringSchedules[0].anchorDay = 0
+    },
+    (b) => {
+      b.recurringSchedules[0].anchorDay = 32
+    },
+    (b) => {
+      b.recurringSchedules[0].nextRunDate = '2926-01-01'
+    },
+    (b) => {
+      b.recurringSchedules[0].nextRunDate = '0202-01-01'
+    },
+    (b) => {
+      b.recurringSchedules[0].nextRunDate = b.recurringRuns[0].runDate
+    },
+    // Recurring run rejection cases (P4-B2).
+    (b) => {
+      b.recurringRuns[0].scheduleId = 'gone'
+    },
+    (b) => {
+      b.recurringRuns[0].invoiceId = 'gone'
+    },
+    (b) => {
+      b.recurringRuns.push({ ...b.recurringRuns[0] })
+    },
   ]
   const restored = new Store(memoryStorage())
   for (const mutate of mutations) {
@@ -825,6 +1028,7 @@ test('backup v4 restores all records and settings once, rejects bad references, 
     mutate(bad)
     assert.throws(() => restored.restore(bad), InputError)
     assert.equal(restored.revision, 0)
+    assert.deepEqual(restored.read().clients, [])
   }
   assert.throws(() => restored.restore({ ...backup, version: 2 }), InputError)
   restored.restore(backup)
@@ -1264,12 +1468,42 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
   // Numbered estimate cannot be deleted (B1).
   await rejects(run({ op: 'deleteEstimate', id: estId }), /never been numbered/)
 
-  // Public estimate omits internal IDs and exposes revision for optimistic concurrency (B3).
+  // Public estimate omits internal IDs, exposes exact allowed keys, and includes revision (B3, P4-S8).
+  const allowedPublicEstimateKeys = new Set([
+    'revision',
+    'client',
+    'status',
+    'number',
+    'sentAt',
+    'respondedAt',
+    'responderName',
+    'responseSource',
+    'responseNote',
+    'currency',
+    'showHours',
+    'business',
+    'details',
+    'design',
+    'amountCents',
+    'today',
+  ])
+  function assertPublicEstimateShape(pe: Record<string, unknown>) {
+    for (const key of Object.keys(pe)) {
+      assert(allowedPublicEstimateKeys.has(key), `unexpected PublicEstimate key: ${key}`)
+    }
+    const items = (pe.design as { lineItems: Record<string, unknown>[] }).lineItems
+    for (const item of items) assert(!('id' in item), 'lineItem id leaked on PublicEstimate')
+  }
+
   const pub = await store.publicEstimate(token)
   assert(pub)
+  assertPublicEstimateShape(pub as unknown as Record<string, unknown>)
   assert.equal(pub.number, 'EST-0006')
   assert.equal(pub.revision, est.revision)
   assert.doesNotMatch(JSON.stringify(pub), /"(?:id|clientId|convertedInvoiceId|activeLink)":/)
+
+  // Stale expectedRevision on editEstimate rejects cleanly (P4-S6).
+  await rejects(run({ op: 'editEstimate', id: estId, expectedRevision: 999 }), /Revision changed/)
 
   // Uniform 404 for unknown, malformed, or revoked tokens (S3).
   const missingRes = await store.respondPublicEstimate('a'.repeat(43), {
@@ -1278,13 +1512,15 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
   })
   assert.equal(missingRes.status, 404)
 
-  // Validation: client accept requires signerName; request_changes requires note (S3).
-  const noSigner = await store.respondPublicEstimate(token, {
-    revision: pub.revision,
-    action: 'accept',
-    signerName: '   ',
-  })
-  assert.equal(noSigner.status, 400)
+  // Validation: client accept requires signerName with letters/digits (no punctuation/bidi-only); request_changes requires note (S3, P1-S5).
+  for (const badSigner of ['   ', '---', '!!!', '\u202E\u200B']) {
+    const badRes = await store.respondPublicEstimate(token, {
+      revision: pub.revision,
+      action: 'accept',
+      signerName: badSigner,
+    })
+    assert.equal(badRes.status, 400, `expected 400 for signerName=${JSON.stringify(badSigner)}`)
+  }
   const noNote = await store.respondPublicEstimate(token, {
     revision: pub.revision,
     action: 'request_changes',
@@ -1306,6 +1542,7 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
   })
   assert.equal(staleRes.status, 409)
   assert(staleRes.estimate)
+  assertPublicEstimateShape(staleRes.estimate as unknown as Record<string, unknown>)
   assert.equal(staleRes.estimate.amountCents, 30000)
   assert.equal(staleRes.estimate.revision, pub.revision + 1)
 
@@ -1313,10 +1550,11 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
   const changesRes = await store.respondPublicEstimate(token, {
     revision: staleRes.estimate.revision,
     action: 'request_changes',
-    signerName: 'Alice\tSmith',
+    signerName: 'Al\u202Eice\tSmith',
     note: 'Please split into two milestones\x07',
   })
   assert.equal(changesRes.status, 200)
+  assertPublicEstimateShape(changesRes.estimate as unknown as Record<string, unknown>)
   assert.equal(changesRes.estimate.status, 'changes_requested')
   assert.equal(changesRes.estimate.responderName, 'Alice Smith')
   assert.equal(changesRes.estimate.responseNote, 'Please split into two milestones')
@@ -1349,8 +1587,9 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
   assert.equal(est.responseSource, undefined)
 
   // Direct estimateId response method works for Milestone 4 portal reuse (S4).
+  const preAcceptRev = est.revision
   const acceptRes = store.respondToEstimate(estId, {
-    revision: est.revision,
+    revision: preAcceptRev,
     action: 'accept',
     source: 'client',
     signerName: 'Alice Smith',
@@ -1362,12 +1601,77 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
   assert.equal(est.responseSource, 'client')
   assert.equal(est.responderName, 'Alice Smith')
 
+  // Conflicting replay (decline after accept with old revision) returns 409 (P4-S11).
+  const conflictDecline = await store.respondPublicEstimate(token, {
+    revision: preAcceptRev,
+    action: 'decline',
+    note: 'Changed my mind',
+  })
+  assert.equal(conflictDecline.status, 409)
+
   // Accepted estimate is locked from editing, but owner can reopen before conversion (B1).
   await rejects(run({ op: 'editEstimate', id: estId, expectedRevision: est.revision }), /Accepted estimates/)
   await run({ op: 'reopenEstimate', id: estId, expectedRevision: est.revision })
   est = store.read().estimates.find((e) => e.id === estId)!
   assert.equal(est.status, 'sent')
   assert.equal(est.responseSource, undefined)
+
+  // Old accept replay after reopen returns 409 instead of silently re-accepting (P4-S11).
+  const replayAfterReopen = await store.respondPublicEstimate(token, {
+    revision: preAcceptRev,
+    action: 'accept',
+    signerName: 'Alice Smith',
+    note: 'Approved!',
+  })
+  assert.equal(replayAfterReopen.status, 409)
+
+  // Expired sent estimate rejects client accept with 409 (P4-S10).
+  await run({
+    op: 'editEstimate',
+    id: estId,
+    expectedRevision: est.revision,
+    design: { dueDate: '2020-01-01' },
+  })
+  est = store.read().estimates.find((e) => e.id === estId)!
+  const expiredAccept = await store.respondPublicEstimate(token, {
+    revision: est.revision,
+    action: 'accept',
+    signerName: 'Alice Smith',
+  })
+  assert.equal(expiredAccept.status, 409)
+  assert.match(expiredAccept.error, /expired/i)
+  await run({
+    op: 'editEstimate',
+    id: estId,
+    expectedRevision: est.revision,
+    design: { dueDate: futureDate },
+  })
+  est = store.read().estimates.find((e) => e.id === estId)!
+
+  // Owner-recorded response strips responderName and responseNote from publicEstimate() (P1-B3).
+  await run({
+    op: 'recordEstimateResponse',
+    id: estId,
+    expectedRevision: est.revision,
+    status: 'accepted',
+    responderName: 'Owner Private Name',
+    responseNote: 'Private owner phone call notes',
+  })
+  est = store.read().estimates.find((e) => e.id === estId)!
+  assert.equal(est.responderName, 'Owner Private Name')
+  assert.equal(est.responseNote, 'Private owner phone call notes')
+  const pubOwnerResp = await store.publicEstimate(token)
+  assert(pubOwnerResp)
+  assertPublicEstimateShape(pubOwnerResp as unknown as Record<string, unknown>)
+  assert.equal(pubOwnerResp.status, 'accepted')
+  assert.equal(pubOwnerResp.responseSource, 'owner')
+  assert.equal(pubOwnerResp.responderName, undefined)
+  assert.equal(pubOwnerResp.responseNote, undefined)
+  assert(!JSON.stringify(pubOwnerResp).includes('Owner Private Name'))
+  assert(!JSON.stringify(pubOwnerResp).includes('Private owner phone call notes'))
+
+  await run({ op: 'reopenEstimate', id: estId, expectedRevision: est.revision })
+  est = store.read().estimates.find((e) => e.id === estId)!
 
   // One-click convert from 'sent' atomically records owner acceptance and converts (B2).
   const { id: convertedInvId } = await run({
@@ -1379,6 +1683,11 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
   assert.equal(est.status, 'accepted')
   assert.equal(est.responseSource, 'owner')
   assert.equal(est.convertedInvoiceId, convertedInvId)
+  // Public estimate after conversion still reports status === 'accepted' with no convertedInvoiceId leak (P4-S7).
+  const pubAfterConv = await store.publicEstimate(token)
+  assert(pubAfterConv)
+  assert.equal(pubAfterConv.status, 'accepted')
+  assertPublicEstimateShape(pubAfterConv as unknown as Record<string, unknown>)
   const convertedInv = store.read().invoices.find((i) => i.id === convertedInvId)!
   assert.equal(convertedInv.status, 'draft')
   assert.equal(convertedInv.amountCents, est.amountCents)
@@ -1433,21 +1742,130 @@ test('estimate lifecycle, changes_requested, owner reopen, atomic conversion, ON
   await restoredV5.run({ op: 'sendEstimate', id: nextEst, requestId: rid() })
   assert.equal(restoredV5.read().estimates.at(-1)?.number, 'EST-0007')
 
-  // Frozen v4 backup upgrades cleanly to v5.
-  const {
-    estimateSeq: _es,
-    estimates: _e,
-    recurringSchedules: _rs,
-    recurringRuns: _rr,
-    billing: fullBilling,
-    ...v4Base
-  } = v5
-  const { estimatePrefix: _ep, defaultEstimateValidDays: _ev, ...v4Billing } = fullBilling
-  const v4Backup = { ...v4Base, version: 4 as const, billing: v4Billing }
+  // Literal frozen v4 backup JSON fixture upgrades cleanly to v5 (P4-S16).
+  const frozenV4 = {
+    format: 'wavebook.backup' as const,
+    version: 4 as const,
+    revision: 8,
+    invoiceSeq: 2,
+    clients: [
+      {
+        id: 'v4-client',
+        name: 'Cedar Co',
+        email: 'ap@cedar.example',
+        billingAddress: '5 Oak St',
+        rateCents: 11000,
+        currency: 'USD',
+        paymentTermsDays: 14,
+        archived: false,
+      },
+    ],
+    projects: [
+      {
+        id: 'v4-proj',
+        clientId: 'v4-client',
+        name: 'Site',
+        billingMethod: 'client_rate' as const,
+        rateCents: 0,
+        budgetType: 'hours' as const,
+        budgetValue: 300,
+        archived: false,
+      },
+    ],
+    services: [{ id: 'v4-svc', name: 'Consulting', rateCents: 11000, billable: true, archived: false }],
+    entries: [],
+    timer: null,
+    billing: {
+      businessName: 'Northwind LLC',
+      businessDetails: 'Northwind LLC',
+      logoDataUrl: '',
+      headerStyle: 'plain' as const,
+      invoicePrefix: 'NW-',
+      defaultPaymentTermsDays: 14,
+      defaultHourlyRateCents: 11000,
+      defaultCurrency: 'USD',
+      weekStart: 0 as const,
+      defaultDetails: 'ACH',
+      defaultNotes: '',
+      defaultFooter: '',
+      defaultTemplate: 'plain' as const,
+      defaultFont: 'sans' as const,
+      defaultAccent: '#1e293b',
+      defaultTaxLabel: 'Tax',
+      defaultTaxRate: 0,
+      defaultTaxNumber: '',
+    },
+    invoices: [
+      {
+        id: 'v4-inv',
+        revision: 2,
+        clientId: 'v4-client',
+        client: 'Cedar Co',
+        status: 'issued' as const,
+        number: 'NW-0002',
+        issuedAt: '2026-11-01T00:00:00Z',
+        currency: 'USD',
+        showHours: true,
+        business: 'Northwind LLC',
+        details: 'ACH',
+        design: {
+          template: 'plain' as const,
+          font: 'sans' as const,
+          accent: '#1e293b',
+          headerStyle: 'plain' as const,
+          logoDataUrl: '',
+          title: 'Invoice',
+          subtitle: '',
+          businessName: 'Northwind LLC',
+          fromLabel: 'From',
+          billToLabel: 'Bill to',
+          billTo: 'Cedar Co',
+          customNumber: '',
+          poNumber: '',
+          issueDate: '2026-11-01',
+          dueDate: '2026-11-15',
+          showUnit: true,
+          columnLabels: { description: 'Description', quantity: 'Quantity', rate: 'Rate', amount: 'Amount' },
+          lineItems: [
+            {
+              id: 'v4-line-1',
+              title: 'Consulting',
+              description: '',
+              quantity: 1,
+              unit: 'hrs',
+              rateCents: 11000,
+            },
+          ],
+          discount: { type: 'none' as const, value: 0, label: 'Discount' },
+          tax: { rate: 0, label: 'Tax', taxNumber: '' },
+          detailsLabel: 'Payment details',
+          notesLabel: 'Notes',
+          notes: '',
+          totalLabel: 'Total',
+          footer: '',
+        },
+        amountCents: 11000,
+        entryIds: [],
+        payments: [
+          {
+            id: 'v4-pm-1',
+            invoiceId: 'v4-inv',
+            amountCents: 5000,
+            paidAt: '2026-11-05',
+            method: 'bank_transfer' as const,
+            note: 'Deposit',
+          },
+        ],
+      },
+    ],
+  }
   const restoredV4 = new Store(memoryStorage())
-  restoredV4.restore(v4Backup)
+  restoredV4.restore(frozenV4)
+  assert.equal(restoredV4.read().billing.invoicePrefix, 'NW-')
   assert.equal(restoredV4.read().billing.estimatePrefix, 'EST-')
   assert.equal(restoredV4.read().billing.defaultEstimateValidDays, 30)
+  assert.equal(restoredV4.read().projects[0].budgetValue, 300)
+  assert.equal(restoredV4.read().invoices[0].paidTotalCents, 5000)
   assert.deepEqual(restoredV4.read().estimates, [])
   assert.deepEqual(restoredV4.read().recurringSchedules, [])
 })

@@ -5,7 +5,36 @@ import { buildBusinessReport, type BusinessReport } from '../src/lib/analytics'
 import { bulkInvoicesZip, businessReportPdf, estimatePdf, invoicePdf } from '../src/lib/download'
 import { buildInitialDesign, buildInitialEstimateDesign } from '../src/lib/invoice'
 import type { Estimate, Invoice, PublicEstimate, PublicInvoice } from '../src/lib/types'
+import { crc32 } from '../src/lib/zip'
 import { billing, client, line, entry, project, service } from './fixtures'
+
+function parseZipEntries(bytes: Uint8Array) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const decoder = new TextDecoder()
+  const eocd = bytes.length - 22
+  assert.equal(view.getUint32(eocd, true), 0x06054b50)
+  const count = view.getUint16(eocd + 10, true)
+  const cdOffset = view.getUint32(eocd + 16, true)
+  const files: { name: string; data: Uint8Array }[] = []
+  let pos = cdOffset
+  for (let i = 0; i < count; i++) {
+    assert.equal(view.getUint32(pos, true), 0x02014b50)
+    const crc = view.getUint32(pos + 16, true)
+    const size = view.getUint32(pos + 20, true)
+    const nameLen = view.getUint16(pos + 28, true)
+    const localOffset = view.getUint32(pos + 42, true)
+    const name = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen))
+    pos += 46 + nameLen
+    assert.equal(view.getUint32(localOffset, true), 0x04034b50)
+    const localNameLen = view.getUint16(localOffset + 26, true)
+    const localExtraLen = view.getUint16(localOffset + 28, true)
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen
+    const data = bytes.subarray(dataStart, dataStart + size)
+    assert.equal(crc32(data), crc)
+    files.push({ name, data })
+  }
+  return files
+}
 
 const today = '2026-12-01'
 const design = buildInitialDesign({ client, billing, today, lineItems: [line] })
@@ -362,7 +391,7 @@ test('estimate PDF renders EST number, Valid until, Estimate Total, Scope & term
     PDFPage.prototype.drawText = original
   }
 
-  // Converted internal estimate displays Accepted (not internal Invoiced) on client-facing PDF.
+  // Converted internal estimate displays Accepted (not internal Invoiced) on client-facing PDF (P4-S13).
   const internalConverted: Estimate = {
     id: 'est-private-id',
     revision: 3,
@@ -380,8 +409,20 @@ test('estimate PDF renders EST number, Valid until, Estimate Total, Scope & term
     design: estDesign,
     amountCents: 15000,
   }
-  const internalBytes = await estimatePdf(internalConverted, today)
-  assert.equal(Buffer.from(internalBytes).subarray(0, 5).toString(), '%PDF-')
+  const internalDrawn: string[] = []
+  PDFPage.prototype.drawText = function (text, options) {
+    internalDrawn.push(text)
+    return original.call(this, text, options)
+  }
+  try {
+    const internalBytes = await estimatePdf(internalConverted, today)
+    assert.equal(Buffer.from(internalBytes).subarray(0, 5).toString(), '%PDF-')
+    const internalText = internalDrawn.join(' ')
+    assert(internalText.includes('Accepted'), 'expected Accepted badge on converted estimate PDF')
+    assert.doesNotMatch(internalText, /Invoiced|Wave\s*Book|private/i)
+  } finally {
+    PDFPage.prototype.drawText = original
+  }
 })
 
 test('bulkInvoicesZip creates valid ZIP, reports partial failures, and downloads nothing on Cancel', async () => {
@@ -411,6 +452,14 @@ test('bulkInvoicesZip creates valid ZIP, reports partial failures, and downloads
     [1, 2],
     [2, 2],
   ])
+  const okEntries = parseZipEntries(ok.zip)
+  assert.deepEqual(
+    okEntries.map((e) => e.name),
+    ['INV-0001-Agency.pdf', 'INV-0002-Agency.pdf'],
+  )
+  for (const entry of okEntries) {
+    assert.equal(Buffer.from(entry.data).subarray(0, 5).toString(), '%PDF-')
+  }
 
   // Partial failure: inv2 throws, inv1 and inv3 still package cleanly.
   const partial = await bulkInvoicesZip([inv1, inv2, inv3], today, {
@@ -424,6 +473,21 @@ test('bulkInvoicesZip creates valid ZIP, reports partial failures, and downloads
   assert.equal(partial.failed.length, 1)
   assert.equal(partial.failed[0].label, 'INV-0002')
   assert(partial.zip)
+  assert.deepEqual(
+    parseZipEntries(partial.zip).map((e) => e.name),
+    ['INV-0001-Agency.pdf', 'INV-0003-Agency.pdf'],
+  )
+
+  // All-fail returns zip: null with every failure reported (P4-S14).
+  const allFailed = await bulkInvoicesZip([inv1, inv2], today, {
+    renderPdf: async () => {
+      throw new Error('render broken')
+    },
+  })
+  assert.equal(allFailed.cancelled, false)
+  assert.equal(allFailed.succeeded, 0)
+  assert.equal(allFailed.failed.length, 2)
+  assert.equal(allFailed.zip, null)
 
   // Cancel aborts mid-batch and produces zip: null.
   const controller = new AbortController()
@@ -435,4 +499,15 @@ test('bulkInvoicesZip creates valid ZIP, reports partial failures, and downloads
   })
   assert.equal(aborted.cancelled, true)
   assert.equal(aborted.zip, null)
+
+  // Cancel on the final item still discards the archive and returns zip: null (P4-S14).
+  const lastController = new AbortController()
+  const abortedLast = await bulkInvoicesZip([inv1, inv2, inv3], today, {
+    signal: lastController.signal,
+    onProgress: (done, total) => {
+      if (done === total) lastController.abort()
+    },
+  })
+  assert.equal(abortedLast.cancelled, true)
+  assert.equal(abortedLast.zip, null)
 })

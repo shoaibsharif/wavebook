@@ -84,15 +84,33 @@ test('createZip writes valid UTF-8 STORE archives verified structurally and by u
   }
 })
 
-test('safePdfFilename sanitizes paths, prefixes Windows reserved names, and deduplicates case-insensitively', () => {
+test('safePdfFilename sanitizes paths, prefixes Windows reserved names, normalizes Unicode, and deduplicates case-insensitively', () => {
   const used = new Set<string>()
   assert.equal(safePdfFilename(['INV-0001', 'Kettle & Leaf / Co.'], used), 'INV-0001-Kettle-&-Leaf-Co.pdf')
   assert.equal(safePdfFilename(['inv-0001', 'kettle & leaf / co.'], used), 'inv-0001-kettle-&-leaf-co-2.pdf')
   assert.equal(safePdfFilename(['CON'], used), 'invoice-CON.pdf')
   assert.equal(safePdfFilename(['nul'], used), 'invoice-nul.pdf')
+  assert.equal(safePdfFilename(['NUL.1'], used), 'invoice-NUL.1.pdf')
   assert.equal(safePdfFilename(['COM1'], used), 'invoice-COM1.pdf')
   assert.equal(safePdfFilename(['lpt9'], used), 'invoice-lpt9.pdf')
+  assert.equal(safePdfFilename(['INV\u00001'], used), 'INV-1.pdf')
   assert.equal(safePdfFilename(['../../etc/passwd'], used), 'etc-passwd.pdf')
   assert.equal(safePdfFilename(['   ', '///'], used), 'invoice.pdf')
   assert.equal(safePdfFilename(['   ', '///'], used), 'invoice-2.pdf')
+
+  // NFC/NFD normalization deduplicates identically-spelled Unicode filenames (P2-S3, P4-S15).
+  assert.equal(safePdfFilename(['Cafe\u0301'], used), 'Café.pdf')
+  assert.equal(safePdfFilename(['Café'], used), 'Café-2.pdf')
+
+  // Code-point truncation never splits UTF-16 surrogate pairs on emoji (P2-S3, P4-S15).
+  const emojiName = safePdfFilename(['😀'.repeat(90)], used)
+  assert.equal(emojiName, '😀'.repeat(80) + '.pdf')
+  assert.equal(Array.from(emojiName.slice(0, -4)).length, 80)
+})
+
+test('createZip rejects path traversal and malformed entry names', () => {
+  const payload = new Uint8Array([1, 2, 3])
+  for (const badName of ['../evil.pdf', '\\..\\evil.pdf', 'sub/../evil.pdf', 'sub/./a.pdf', '', '///']) {
+    assert.throws(() => createZip([{ name: badName, data: payload }]), /Invalid ZIP entry name/)
+  }
 })

@@ -926,20 +926,25 @@ try {
   await expect(estVisitor.getByRole('article', { name: 'Estimate sheet' })).toBeVisible()
   await estVisitor.emulateMedia({ media: 'screen' })
 
-  // Verify security headers on /e/:token page and API.
+  // Verify security headers on /e/:token page and API (P4-S8).
   const estPageHeaders = await estVisitor.request.get(estLink)
   assert.equal(estPageHeaders.headers()['content-security-policy'], "frame-ancestors 'none'")
   assert.equal(estPageHeaders.headers()['x-robots-tag'], 'noindex, nofollow')
   assert.equal(estPageHeaders.headers()['cache-control'], 'no-store')
+  assert.equal(estPageHeaders.headers()['referrer-policy'], 'no-referrer')
 
-  // Stale revision conflict (B3): owner edits rate while visitor still holds older revision.
+  // Stale revision conflict (B3 / P3-B1): visitor opens Accept form first, owner edits rate,
+  // visitor tab fires visibilitychange refresh, and submitting still gets 409 for the reviewed revision.
+  await estVisitor.getByRole('button', { name: 'Accept estimate', exact: true }).click()
+  await estVisitor.getByLabel('Your name').fill('Jordan Lee')
+
   await button('Edit estimate').click()
   await field('Line 1 rate').fill('600')
   await button('Save changes').click()
   await expect(page.locator('.invoice-paper')).toContainText('$1,299.00')
 
-  await estVisitor.getByRole('button', { name: 'Accept estimate', exact: true }).click()
-  await estVisitor.getByLabel('Your name').fill('Jordan Lee')
+  await estVisitor.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(estVisitor.getByRole('article', { name: 'Estimate sheet' })).toContainText('$1,299.00')
   await estVisitor.getByRole('button', { name: 'Confirm acceptance', exact: true }).click()
   await expect(estVisitor.getByRole('alert')).toContainText('This estimate was updated')
   await expect(estVisitor.getByRole('article', { name: 'Estimate sheet' })).toContainText('$1,299.00')
@@ -1027,14 +1032,20 @@ try {
   await expect(page.locator('.invoice-header .invoice-status')).toHaveText('Paused')
   console.log('Recurring template editor, live DO alarm execution, and idempotency ok')
 
-  // 4. Client detail page shows compact Estimates and Recurring filtered links.
+  // 4. Client detail page shows compact Estimates and Recurring filtered links; BillingSwitch preserves aria-current on filtered URLs (P3-B2).
   await page.goto(clientDetailUrl)
   await expect(page.getByRole('link', { name: 'Estimates (1)', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Recurring (1)', exact: true })).toBeVisible()
   await page.getByRole('link', { name: 'Estimates (1)', exact: true }).click()
   await expect(page).toHaveURL(/\/invoices\/estimates\?clientId=/)
+  await expect(billingSwitch.getByRole('link', { name: 'Estimates', exact: true })).toHaveAttribute(
+    'aria-current',
+    'page',
+  )
   await expect(page.locator('.invoices-table tbody tr')).toHaveCount(1)
-  console.log('Client detail Estimates and Recurring filtered links ok')
+  console.log(
+    'Client detail Estimates and Recurring filtered links and filtered BillingSwitch aria-current ok',
+  )
 
   // Leave the shared test workspace at the original zero tax rate for the domain smoke fixture.
   await nav('Settings').click()

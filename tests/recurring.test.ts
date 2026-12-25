@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { afterEach, beforeEach, mock, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { localToday } from '../src/lib/date-ranges'
@@ -41,6 +41,14 @@ let seq = 0
 const rid = () => `rec-${++seq}`
 const rejects = (promise: Promise<unknown>, match: RegExp) =>
   assert.rejects(promise, (e: unknown) => e instanceof InputError && match.test(e.message))
+
+beforeEach(() => {
+  mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-24T12:00:00Z') })
+})
+
+afterEach(() => {
+  mock.timers.reset()
+})
 
 async function setup(timeZone = 'UTC') {
   const storage = memoryStorage()
@@ -87,10 +95,11 @@ test('nextRecurringDate handles weekly, biweekly, month-end clamping, quarterly 
   assert.equal(nextRecurringDate('2031-02-28', 'yearly', 29), '2032-02-29')
 })
 
-test('localDateAlarmEpochMs resolves midnight-DST spring-forward zones (Havana and Santiago) cleanly', () => {
+test('localDateAlarmEpochMs resolves midnight-DST spring-forward and fall-back zones with exact UTC instants', () => {
   const cases: [string, string][] = [
     ['2026-03-08', 'America/Havana'], // DST spring-forward at 00:00 -> 01:00
     ['2026-09-06', 'America/Santiago'], // DST spring-forward at 00:00 -> 01:00
+    ['2026-11-01', 'America/Havana'], // Repeated midnight fall-back 01:00 -> 00:00
     ['2026-03-08', 'America/Chicago'],
     ['2026-11-01', 'America/New_York'], // Fall-back DST
     ['2026-05-01', 'Asia/Tokyo'],
@@ -106,6 +115,18 @@ test('localDateAlarmEpochMs resolves midnight-DST spring-forward zones (Havana a
       `alarm instant should be near start of ${isoDate} in ${tz}`,
     )
   }
+  assert.equal(
+    new Date(localDateAlarmEpochMs('2026-03-08', 'America/Havana')).toISOString(),
+    '2026-03-08T05:05:00.000Z',
+  )
+  assert.equal(
+    new Date(localDateAlarmEpochMs('2026-09-06', 'America/Santiago')).toISOString(),
+    '2026-09-06T04:05:00.000Z',
+  )
+  assert.equal(
+    new Date(localDateAlarmEpochMs('2026-11-01', 'America/Havana')).toISOString(),
+    '2026-11-01T04:05:00.000Z',
+  )
 })
 
 test('createRecurring starts paused, rejects past nextRunDate, and sets anchorDay only for calendar cadences', async () => {
@@ -246,6 +267,7 @@ test('live client and billing resolution, overrides, fresh line IDs, auto_draft 
   assert.equal(store.read().recurringSchedules[0].nextRunDate, '2027-02-28')
   assert.equal(store.read().recurringSchedules[0].runCount, 1)
   assert.equal(store.read().recurringSchedules[0].lastRunDate, '2027-01-31')
+  assert.equal(store.nextWakeAt(execMs), localDateAlarmEpochMs('2027-02-28', 'UTC'))
 })
 
 test('runRecurringNow executes pending occurrence early, guards nextRunDate <= lastRunDate, and respects pre/post end conditions', async () => {
@@ -293,6 +315,13 @@ test('runRecurringNow executes pending occurrence early, guards nextRunDate <= l
   assert.equal(sched.nextRunDate, '2027-05-01')
   // Pre-existing run brought runCount to 2 (== maxRuns), so post-check deactivated the schedule.
   assert.equal(sched.active, false)
+
+  // Reject stale expectedRevision on runRecurringNow and updateRecurring (P4-S6).
+  await rejects(run({ op: 'runRecurringNow', id, expectedRevision: 99 }), /Revision changed/)
+  await rejects(
+    run({ op: 'updateRecurring', id, expectedRevision: 99, mode: 'auto_issue' }),
+    /Revision changed/,
+  )
 
   // Attempting runRecurringNow once exhausted rejects cleanly without creating an invoice.
   await rejects(run({ op: 'runRecurringNow', id, expectedRevision: sched.revision }), /already completed/)
@@ -367,6 +396,7 @@ test('archiving a client pauses active recurring schedules and blocks reactivati
     run({ op: 'setRecurringActive', id, expectedRevision: paused.revision, active: true }),
     /archived client/i,
   )
+  await rejects(run({ op: 'runRecurringNow', id, expectedRevision: paused.revision }), /archived client/i)
 })
 
 test('alarm isolates per-schedule failures with exponential backoff and auto-pauses after 5 attempts without throwing (B4)', async () => {
@@ -376,6 +406,7 @@ test('alarm isolates per-schedule failures with exponential backoff and auto-pau
     clientId,
     cadence: 'monthly',
     nextRunDate: '2027-01-01',
+    mode: 'auto_issue',
     template: { lineItems: [line] },
   })
   const { id: goodId } = await run({
@@ -383,6 +414,7 @@ test('alarm isolates per-schedule failures with exponential backoff and auto-pau
     clientId,
     cadence: 'monthly',
     nextRunDate: '2027-01-01',
+    mode: 'auto_issue',
     template: { lineItems: [line] },
   })
   await run({ op: 'setRecurringActive', id: badId, expectedRevision: 1, active: true })
@@ -397,10 +429,11 @@ test('alarm isolates per-schedule failures with exponential backoff and auto-pau
 
   const t0 = Date.parse('2027-01-01T01:00:00Z')
   const firstPass = store.runDueJobs(t0)
-  // Healthy schedule still succeeded while badId failed cleanly without throwing.
+  // Healthy schedule still succeeded while badId failed cleanly without throwing or leaving a sequence gap.
   assert.equal(firstPass.bySource.recurring.processed, 1)
   assert.equal(firstPass.bySource.recurring.failed, 1)
   assert.equal(store.read().invoices.length, 1)
+  assert.equal(store.read().invoices[0].number, 'INV-0001')
 
   let bad = store.read().recurringSchedules.find((s) => s.id === badId)!
   assert.equal(bad.active, true)
@@ -430,7 +463,188 @@ test('alarm isolates per-schedule failures with exponential backoff and auto-pau
       assert.match(bad.lastError, /Paused after 5 failed attempts/)
     }
   }
-  // Transaction rollback left zero orphan invoices from badId.
+  // Transaction rollback left zero orphan invoices and zero sequence gaps from badId.
   assert.equal(store.read().invoices.length, 1)
   storage.db.exec('DROP TRIGGER fail_bad_schedule')
+
+  // Reactivating after auto-pause resets error state and issues INV-0002 with no gap (P4-S5).
+  await run({
+    op: 'setRecurringActive',
+    id: badId,
+    expectedRevision: bad.revision,
+    active: true,
+    missed: 'run',
+  })
+  const recovered = store.read().recurringSchedules.find((s) => s.id === badId)!
+  assert.equal(recovered.active, true)
+  assert.equal(recovered.attemptCount, 0)
+  assert.equal(recovered.retryAtMs, null)
+  assert.equal(recovered.lastError, '')
+  const recoveryPass = store.runDueJobs(now)
+  assert.equal(recoveryPass.processed, 1)
+  assert.equal(store.read().invoices.length, 2)
+  assert.equal(store.read().invoices[1].number, 'INV-0002')
+})
+
+test('out-of-range dates, past updateRecurring guard, blank auto_issue guard, and retry reset on edit', async () => {
+  const { storage, store, run, clientId } = await setup('UTC')
+
+  // P1-B1: Reject out-of-range years on create, update, and activate.
+  for (const badDate of ['2926-01-01', '0202-06-01']) {
+    await rejects(
+      run({
+        op: 'createRecurring',
+        clientId,
+        cadence: 'monthly',
+        nextRunDate: badDate,
+        template: { lineItems: [line] },
+      }),
+      /2000-01-01 and 2100-12-31/,
+    )
+    await rejects(
+      run({
+        op: 'createRecurring',
+        clientId,
+        cadence: 'monthly',
+        nextRunDate: '2027-01-01',
+        endCondition: { type: 'on_date', endDate: badDate },
+        template: { lineItems: [line] },
+      }),
+      /2000-01-01 and 2100-12-31/,
+    )
+  }
+
+  const { id } = await run({
+    op: 'createRecurring',
+    clientId,
+    cadence: 'monthly',
+    nextRunDate: '2027-02-01',
+    template: { lineItems: [line] },
+  })
+  for (const badDate of ['2926-01-01', '0202-06-01']) {
+    await rejects(
+      run({ op: 'updateRecurring', id, expectedRevision: 1, nextRunDate: badDate }),
+      /2000-01-01 and 2100-12-31/,
+    )
+    await rejects(
+      run({ op: 'setRecurringActive', id, expectedRevision: 1, active: true, nextRunDate: badDate }),
+      /2000-01-01 and 2100-12-31/,
+    )
+  }
+
+  // P1-B2: Active never-run schedule cannot move nextRunDate into the past via updateRecurring.
+  await run({ op: 'setRecurringActive', id, expectedRevision: 1, active: true })
+  await rejects(
+    run({ op: 'updateRecurring', id, expectedRevision: 2, nextRunDate: '2026-12-20' }),
+    /cannot be in the past/,
+  )
+
+  // Already-overdue schedule remains editable on other fields when nextRunDate is unchanged.
+  storage.db.exec(
+    `UPDATE wb_recurring_schedules SET next_run_date = '2026-12-20', attempt_count = 2, retry_at_ms = 9999999999999, last_error = 'Temp fail' WHERE id = '${id}'`,
+  )
+  await run({ op: 'updateRecurring', id, expectedRevision: 2, mode: 'auto_issue' })
+  // P1-S8: Editing clears retry_at_ms, attempt_count, and last_error.
+  const edited = store.read().recurringSchedules.find((s) => s.id === id)!
+  assert.equal(edited.attemptCount, 0)
+  assert.equal(edited.retryAtMs, null)
+  assert.equal(edited.lastError, '')
+
+  // P1-B1: Corrupted DB rows do not break nextWakeAt() for healthy schedules.
+  const { id: healthyId } = await run({
+    op: 'createRecurring',
+    clientId,
+    cadence: 'monthly',
+    nextRunDate: '2027-06-01',
+    template: { lineItems: [line] },
+  })
+  await run({ op: 'setRecurringActive', id: healthyId, expectedRevision: 1, active: true })
+  await run({ op: 'setRecurringActive', id, expectedRevision: edited.revision, active: false })
+  storage.db.exec(`
+    INSERT INTO wb_recurring_schedules (id, client_id, client_name, cadence, anchor_day, next_run_date, end_type, mode, payment_terms_mode, active, currency, show_hours, template, revision)
+    VALUES ('corrupt-high', NULL, 'Bad', 'monthly', 1, '2926-01-01', 'never', 'auto_draft', 'default', 1, 'USD', 1, '${JSON.stringify(edited.template).replaceAll("'", "''")}', 1),
+           ('corrupt-low', NULL, 'Bad', 'monthly', 1, '0202-06-01', 'never', 'auto_draft', 'default', 1, 'USD', 1, '${JSON.stringify(edited.template).replaceAll("'", "''")}', 1)
+  `)
+  assert.equal(store.nextWakeAt(Date.now()), localDateAlarmEpochMs('2027-06-01', 'UTC'))
+
+  // P1-S6: Blank placeholder line item cannot activate as auto_issue.
+  const blankLine = { id: 'blank-1', title: '', description: '', quantity: 1, unit: '', rateCents: 0 }
+  const { id: blankId } = await run({
+    op: 'createRecurring',
+    clientId,
+    cadence: 'monthly',
+    nextRunDate: '2027-03-01',
+    mode: 'auto_issue',
+    template: { lineItems: [blankLine] },
+  })
+  await rejects(
+    run({ op: 'setRecurringActive', id: blankId, expectedRevision: 1, active: true }),
+    /line item/i,
+  )
+})
+
+test('multi-week catch-up loops with hasMore, respects maxRuns and on_date, and uses local workspace timezone', async () => {
+  // P4-S2: 4-week catch-up with maxRunsPerSource = 2 returns hasMore: true then completes cleanly.
+  const { store, run, clientId } = await setup('UTC')
+  const { id: weeklyId } = await run({
+    op: 'createRecurring',
+    clientId,
+    cadence: 'weekly',
+    nextRunDate: '2027-01-01',
+    endCondition: { type: 'on_date', endDate: '2027-01-22' },
+    mode: 'auto_draft',
+    template: { lineItems: [line] },
+  })
+  await run({ op: 'setRecurringActive', id: weeklyId, expectedRevision: 1, active: true })
+
+  const catchUpNow = Date.parse('2027-02-01T12:00:00Z')
+  const pass1 = store.runDueJobs(catchUpNow, 2)
+  assert.equal(pass1.processed, 2)
+  assert.equal(pass1.hasMore, true)
+  const pass2 = store.runDueJobs(catchUpNow, 2)
+  assert.equal(pass2.processed, 2)
+  assert.equal(pass2.hasMore, false)
+
+  const weekly = store.read().recurringSchedules.find((s) => s.id === weeklyId)!
+  assert.equal(weekly.runCount, 4)
+  assert.equal(weekly.active, false) // exhausted by on_date (2027-01-29 > 2027-01-22)
+  assert.deepEqual(
+    weekly.runs.map((r) => r.runDate),
+    ['2027-01-01', '2027-01-08', '2027-01-15', '2027-01-22'],
+  )
+
+  // after_count exhaustion during catch-up.
+  const { id: cappedId } = await run({
+    op: 'createRecurring',
+    clientId,
+    cadence: 'weekly',
+    nextRunDate: '2027-01-01',
+    endCondition: { type: 'after_count', maxRuns: 3 },
+    mode: 'auto_draft',
+    template: { lineItems: [line] },
+  })
+  await run({ op: 'setRecurringActive', id: cappedId, expectedRevision: 1, active: true })
+  const capPass = store.runDueJobs(catchUpNow)
+  assert.equal(capPass.processed, 3)
+  assert.equal(capPass.hasMore, false)
+  const capped = store.read().recurringSchedules.find((s) => s.id === cappedId)!
+  assert.equal(capped.runCount, 3)
+  assert.equal(capped.active, false)
+
+  // P4-S3: Non-UTC workspace timezone (America/Chicago) respects local midnight and local issueDate.
+  const chicago = await setup('America/Chicago')
+  const { id: chiId } = await chicago.run({
+    op: 'createRecurring',
+    clientId: chicago.clientId,
+    cadence: 'monthly',
+    nextRunDate: '2027-01-31',
+    mode: 'auto_draft',
+    template: { lineItems: [line] },
+  })
+  await chicago.run({ op: 'setRecurringActive', id: chiId, expectedRevision: 1, active: true })
+  // 2027-01-31T05:59:00Z is 2027-01-30 23:59 CST (1 minute before local midnight).
+  assert.equal(chicago.store.runDueJobs(Date.parse('2027-01-31T05:59:00Z')).processed, 0)
+  // 2027-02-01T03:00:00Z is 2027-01-31 21:00 CST (still Jan 31 locally, though Feb 1 in UTC).
+  assert.equal(chicago.store.runDueJobs(Date.parse('2027-02-01T03:00:00Z')).processed, 1)
+  assert.equal(chicago.store.read().invoices[0].design.issueDate, '2027-01-31')
 })
