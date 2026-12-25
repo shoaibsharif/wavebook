@@ -12,94 +12,81 @@ WaveBook serves the Model Context Protocol over Streamable HTTP at `/api/mcp`. C
 
 Use `http://127.0.0.1:5173/api/mcp` for a client on the same computer as the local app. A hosted client needs a reachable HTTPS URL. Keep your setup key and owner password in WaveBook.
 
+### Consent versions
+
+Connections approved before expenses, estimates, and report tools were added keep access to the original 7 read tools and 4 write tools only. Reconnect the client in **Settings** to approve the updated consent version (version 2) and unlock expenses, estimates, and report summaries.
+
 ## Tool reference
 
-The `work:read` scope covers the entire workspace, including time notes, client billing details, invoices, and the billing profile. Both the grant and the access token must also include `work:write` for the four write tools to appear. The `offline_access` scope allows token refresh.
+The `work:read` scope covers the workspace, including time notes, client billing details, expenses, estimates, invoices, reports, and the billing profile. Both the grant and the access token must also include `work:write` for the write tools to appear. The `offline_access` scope allows token refresh.
 
-Only the owner can issue invoices, mark them paid, create public links, or delete time entries in the WaveBook UI.
+Only the owner can issue invoices, record payments, send estimates, convert estimates, manage recurring schedules, create public links, or delete time entries and invoices in the WaveBook UI.
 
-| Tool                   | Access | Arguments and result                                                                                                                                                                           |
-| ---------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_clients`         | Read   | Returns `clients` with contact details, rates, currencies, and payment terms.                                                                                                                  |
-| `list_projects`        | Read   | Returns `projects` with billing methods, rates, and optional budgets (`budgetValue` is minutes for `hours`, cents for `amount`, `0` for `none`). Filter by `clientId`.                         |
-| `list_services`        | Read   | Returns `services` with rates and billable defaults.                                                                                                                                           |
-| `list_time`            | Read   | Returns `entries`, `totalMinutes`, and `unbilledMinutes` for the selected dates, client, and status.                                                                                           |
-| `list_invoices`        | Read   | Returns `invoices` with dates, amounts, `paidTotalCents`, `balanceDueCents` (`0` for drafts), `paymentCount`, status, link availability, and entry counts. Filter by `clientId` and `status`.  |
-| `get_invoice`          | Read   | Pass `id` for the invoice, resolved design, totals, payments ledger, paid/balance totals, derived `paymentNote` (latest non-empty note, when present), display status, and claimed `entryIds`. |
-| `get_billing_profile`  | Read   | Returns the saved billing defaults. The profile and invoice design expose `hasLogo` and omit the image data.                                                                                   |
-| `log_time`             | Write  | Creates an entry and returns its ID, revision, and saved fields.                                                                                                                               |
-| `update_time`          | Write  | Updates an unclaimed entry and returns its new revision and saved fields.                                                                                                                      |
-| `draft_invoice`        | Write  | Creates a draft from time entries or custom lines. Returns a summary with the revision, amount, due date, and claimed entry IDs.                                                               |
-| `update_invoice_draft` | Write  | Updates a draft and returns its new summary. Issued invoices are locked.                                                                                                                       |
+| Tool                   | Access | Arguments and result                                                                                                                                                                                                                                    |
+| ---------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_clients`         | Read   | Returns `clients` with contact details, rates, currencies, and payment terms.                                                                                                                                                                           |
+| `list_projects`        | Read   | Returns `projects` with billing methods, rates, and optional budgets (`budgetValue` is minutes for `hours`, cents for `amount`, `0` for `none`). Filter by `clientId`.                                                                                  |
+| `list_services`        | Read   | Returns `services` with rates and billable defaults.                                                                                                                                                                                                    |
+| `list_time`            | Read   | Returns `entries`, `totalMinutes`, and `unbilledMinutes` for the selected dates, client, and status.                                                                                                                                                    |
+| `list_expenses`        | Read   | Returns paginated `expenses`, `totalCount`, `truncated`, `nextOffset`, and full-set `totalsByCurrency`. Filter by `from`, `to`, `month`, `clientId` (`null` for overhead), `category`, `status`, `currency`, and `q`.                                   |
+| `get_expense`          | Read   | Pass `id` for one expense with `status` and `displayStatus` (`unbilled`, `on-draft`, `billed`, `non-billable`).                                                                                                                                         |
+| `list_estimates`       | Read   | Returns estimate summaries with `status`, `displayStatus`, `validUntil`, response metadata, `convertedInvoiceId`, and `activeLink` boolean (never share tokens). Filter by `clientId` and `status`.                                                     |
+| `get_estimate`         | Read   | Pass `id` for the estimate, resolved design (`hasLogo`, no `logoDataUrl`), `validUntil`, `displayStatus`, and `totals`. Never returns raw share tokens.                                                                                                 |
+| `list_invoices`        | Read   | Returns `invoices` with dates, amounts, `paidTotalCents`, `balanceDueCents` (`0` for drafts), `paymentCount`, status, link availability, `entryCount`, and `expenseCount`.                                                                              |
+| `get_invoice`          | Read   | Pass `id` for the invoice, resolved design, totals, payments ledger, paid/balance totals, derived `paymentNote`, display status, claimed `entryIds`, and claimed `expenseIds`.                                                                          |
+| `get_report_summary`   | Read   | Runs any of the 8 business reports (`revenue-by-client`, `invoice-details`, `accounts-aging`, `payments-collected`, `tax-summary`, `profit-and-loss`, `expense-details`, `time-entry-details`) and returns summary KPIs, `totalsRow`, and bounded rows. |
+| `get_billing_profile`  | Read   | Returns saved billing defaults (including mileage unit and optional rate in mills). Exposes `hasLogo` and omits image data.                                                                                                                             |
+| `log_time`             | Write  | Creates a time entry and returns its ID, revision, and saved fields.                                                                                                                                                                                    |
+| `update_time`          | Write  | Updates an unclaimed time entry and returns its new revision and saved fields.                                                                                                                                                                          |
+| `log_expense`          | Write  | Logs an expense (`amountCents` with optional `taxCents`) or mileage trip (`mileage: { distanceHundredths, unit, rateMills }`, zero tax). Positive amounts only (vendor refunds are not supported).                                                      |
+| `update_expense`       | Write  | Updates an expense at `expectedRevision`. Omitted fields are preserved; `null` clears `clientId`, `projectId`, or `mileage`. Claimed expenses allow metadata edits only.                                                                                |
+| `remove_expense`       | Write  | Deletes an unclaimed expense at `expectedRevision`. Claimed expenses must be released from their draft invoice first.                                                                                                                                   |
+| `draft_estimate`       | Write  | Creates a draft estimate only (never sends or creates a public link). Maps `validUntil` to the estimate expiry date.                                                                                                                                    |
+| `draft_invoice`        | Write  | Creates a draft from custom `lineItems`, time entries (`entryIds` or time filters), billable expenses (`expenseIds`), or time + expenses together.                                                                                                      |
+| `update_invoice_draft` | Write  | Updates a draft at `expectedRevision`. Supports subset-only `expenseIds` to release claimed expenses. Issued invoices are locked.                                                                                                                       |
 
 The client, project, and service lists hide archived records by default. Set `includeArchived` to `true` to include them.
 
-Both updates require `id` and the current `revision` as `expectedRevision`. Send only the fields you want to change. If the revision is stale, read the latest record and reconcile changes before retrying.
+All updates and deletes require `id` and the current `revision` as `expectedRevision`. Send only the fields you want to change. If the revision is stale, read the latest record and reconcile changes before retrying.
 
-For safe retries, supply a new UUID as `requestId` on each write. If a response is lost, repeat the same arguments and ID. Without a request ID, WaveBook treats each call as a new write.
+For safe retries, supply a new UUID as `requestId` on every write (`log_time`, `update_time`, `log_expense`, `update_expense`, `remove_expense`, `draft_estimate`, `draft_invoice`, `update_invoice_draft`). Repeating the same `requestId` with identical arguments returns the original record; reusing a `requestId` with different arguments returns a conflict error.
 
-## Log and find time
+## Log and manage expenses
 
-Use IDs from the client, project, and service lists. This `log_time` example records 90 minutes.
+Supply either `amountCents` (tax-inclusive, positive integer cents) or `mileage` (`distanceHundredths`, `unit`, `rateMills` in tenths of a cent, e.g., `725` for `$0.725/mi`). Mileage expenses compute `amountCents = round(distanceHundredths * rateMills / 1000)` and require zero tax.
 
 ```json
 {
-  "requestId": "2cd82efa-a0d0-47fb-8c1d-a82a733e6a95",
+  "requestId": "9a1c3f10-4b28-4c51-b952-2cf3b09c6d71",
   "clientId": "northstar_id",
-  "projectId": "checkout_id",
-  "serviceId": "design_id",
   "date": "2026-12-23",
-  "minutes": 90,
-  "note": "Review checkout on mobile"
+  "vendor": "Onsite client visit",
+  "category": "Mileage",
+  "mileage": { "distanceHundredths": 12000, "unit": "mi", "rateMills": 725 },
+  "billable": true
 }
 ```
 
-All fields are optional. The date defaults to today in the workspace time zone. Client time defaults to billable. Internal time defaults to non-billable. Supply whole minutes starting at zero or omit `minutes` for blank hours. To clear hours with `update_time`, pass `null` or `""`.
-
-Use these optional filters with `list_time`. Totals cover only matching entries.
-
-- Set inclusive `from` and `to` dates in `YYYY-MM-DD`, or use `month` in `YYYY-MM`.
-- Omit `clientId` for all entries. Use `null` for internal time or a client ID for one client.
-- Set `status` to `all`, `unbilled`, `billed`, or `non-billable`. Time claimed by a draft counts as billed.
+Negative amounts and vendor refunds are deferred and rejected (`amountCents > 0`). On claimed expenses, billing fields (`amountCents`, `taxCents`, `mileage`, `currency`, `clientId`, `projectId`, `billable`) are locked while `date`, `vendor`, `category`, `description`, and `receiptRef` stay editable.
 
 ## Draft an invoice
 
-Review unbilled time with `list_time` first. This `draft_invoice` example groups a project's December time by project and service.
+Review unbilled time with `list_time` and billable expenses with `list_expenses` (`status: "unbilled"`) first.
 
-```json
-{
-  "requestId": "4b985a73-61b4-416f-8705-3dbe76553aea",
-  "clientId": "northstar_id",
-  "from": "2026-12-01",
-  "to": "2026-12-31",
-  "projectIds": ["checkout_id"],
-  "format": "grouped",
-  "poNumber": "PO-6231"
-}
-```
+- Custom lines: supply `lineItems` without time or expense options.
+- Expenses only: supply `clientId` and `expenseIds` without `entryIds` or date/project filters. WaveBook does not auto-claim unbilled time when `expenseIds` is supplied alone.
+- Time and expenses together: supply `clientId`, `expenseIds`, and either `entryIds` or time filters (`from`, `to`, `projectIds`).
+- Time only: supply `clientId` with `entryIds`, time filters, or neither (which claims all eligible unbilled client time).
 
-For exact selection, replace the date and project filters with `entryIds`. Without either selection, the draft claims all unbilled, billable entries with positive minutes for that client. Claimed entries cannot be edited or invoiced again while the claim exists.
+Billable expense lines default to `taxable: false` so tax-inclusive reimbursements are not taxed a second time when an invoice has tax configured. Each line item supports an optional `taxable` boolean.
 
-Use `detailed` for one line per entry, `grouped` for one per project and service, or `simple` for one per project. The default is `grouped`. Set `explicitRateCents` to override the hourly rate.
+## Draft an estimate
 
-For a standalone draft, omit all time options. Supply a client ID or use `null` with a custom recipient.
+Use `draft_estimate` with `clientId` (or `null` with `billTo`), required `lineItems`, and optional `validUntil` (`YYYY-MM-DD`). WaveBook creates a draft only; sending and share links stay owner actions in the UI.
 
-```json
-{
-  "clientId": null,
-  "billTo": "Northstar\nbilling@example.org",
-  "currency": "USD",
-  "lineItems": [{ "title": "Workshop", "quantity": 2, "unit": "days", "rateCents": 50000 }],
-  "discount": { "type": "percent", "value": 10 },
-  "tax": { "label": "Sales tax", "rate": 5 }
-}
-```
+## Read business reports
 
-Rates and fixed discounts use cents. Percentage discounts and tax rates use percentage points. Each line requires `title`, `quantity`, and `rateCents`. You can also supply `id`, `description`, and `unit`.
-
-WaveBook fills in the sender, recipient, payment terms, and design from the billing profile and client. Both draft tools accept overrides for `business`, `billTo`, `details`, `notes`, `footer`, `title`, `subtitle`, `customNumber`, `poNumber`, `issueDate`, `dueDate`, `currency`, `showHours`, `showUnit`, `template`, `font`, `accent`, `headerStyle`, `discount`, and `tax`. Sending `lineItems` on an update replaces the entire list and preserves existing time claims.
-
-Use `get_invoice` to review totals and payments. To filter `list_invoices`, use `all`, `draft`, `issued`, `sent`, `partial` (includes overdue partial invoices), `overdue`, `outstanding`, or `paid`. Draft summaries report `balanceDueCents: 0`.
+Use `get_report_summary` with any report `kind`, optional inclusive `from`/`to` dates (`""` for open bounds; omit both for the default period), `currency`, `clientId` (including `"internal"` or `"overhead"`), `category`, `billingStatus`, `status`, and `compare: "prior"` (for `profit-and-loss`). Profit & Loss is cash-basis gross (including tax) with calculated mileage reported on its own `Mileage *` row.
 
 ## Verify a local connection
 

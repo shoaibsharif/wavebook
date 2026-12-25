@@ -10,7 +10,7 @@ import { options, scopes } from './options'
 import * as schema from './auth-schema'
 import initial from './auth-initial.json'
 import { Store, InputError } from './store'
-import { tools } from './mcp'
+import { MCP_CONSENT_VERSION, tools } from './mcp'
 import { ownerRecovery } from './recovery'
 
 function authFor(env: Env, storage: DurableObjectStorage, setup = false) {
@@ -209,6 +209,7 @@ export class WorkspaceObject extends DurableObject<Env> {
             request,
             this.store,
             allowed.includes('work:write') && String(claims.scope).split(' ').includes('work:write'),
+            this.store.mcpConsentVersion(claims.azp),
           )
         },
         { resource: origin + '/api/mcp', requiredScopes: ['work:read'], challengeScopes: scopes },
@@ -250,6 +251,31 @@ export class WorkspaceObject extends DurableObject<Env> {
         const body = (await req.clone().json()) as Record<string, unknown>
         if (body.jwks_uri || body.backchannel_logout_uri || body.client_id || body.software_statement)
           return fail('Unsupported registration.')
+      }
+      if (action === 'oauth2/consent' && post) {
+        let consentClientId: string | null = null
+        let accepted = false
+        try {
+          const body = (await req.clone().json()) as { accept?: boolean; oauth_query?: string }
+          accepted = body?.accept === true
+          if (accepted && typeof body.oauth_query === 'string') {
+            consentClientId = new URLSearchParams(body.oauth_query).get('client_id')
+          }
+        } catch {
+          // Let Better Auth validate malformed JSON payloads.
+        }
+        const response = await this.auth.handler(req)
+        if (accepted && response.ok && consentClientId && this.owner) {
+          const [verified] = sql
+            .exec(
+              'SELECT 1 FROM oauth_consent WHERE client_id=? AND user_id=?',
+              consentClientId,
+              this.owner.id,
+            )
+            .toArray()
+          if (verified) this.store.recordMcpConsent(consentClientId, MCP_CONSENT_VERSION)
+        }
+        return response
       }
       return this.auth.handler(req)
     }
@@ -323,7 +349,10 @@ export class WorkspaceObject extends DurableObject<Env> {
         return Response.json(
           sql
             .exec(
-              'SELECT c.client_id AS id,c.name,g.scopes FROM oauth_client c JOIN oauth_consent g ON g.client_id=c.client_id',
+              `SELECT c.client_id AS id, c.name, g.scopes, COALESCE(m.consent_version, 1) AS consentVersion
+               FROM oauth_client c
+               JOIN oauth_consent g ON g.client_id=c.client_id
+               LEFT JOIN wb_mcp_consents m ON m.client_id=c.client_id`,
             )
             .toArray(),
         )
@@ -349,6 +378,7 @@ export class WorkspaceObject extends DurableObject<Env> {
       if (path === '/api/disconnect') {
         const { id } = z.object({ id: z.string() }).parse(await req.json())
         sql.exec('DELETE FROM oauth_client WHERE client_id=?', id)
+        this.store.clearMcpConsent(id)
         return Response.json({ ok: true })
       }
     }

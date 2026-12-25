@@ -6,7 +6,7 @@ WaveBook uses the FreshBos model of direct invoicing. The owner can draft an inv
 
 [The Worker](../src/server.ts) routes pages to TanStack Start. API and OAuth discovery requests go to the installation's [WorkspaceObject](../src/server/workspace.ts). The object owns a SQLite database with business records and Better Auth tables.
 
-Owner setup requires a setup key and closes after the first account is created. The [workspace layout](../src/routes/_workspace.tsx) checks the session before loading private data in the browser. It stays mounted across `/clients`, `/time-tracking`, `/invoices`, `/reports` and `/settings`. The Durable Object checks access on every private API request. The plain header shows the business name when configured. TanStack Router handles navigation and UI SDK provides controls, dialogs and popovers.
+Owner setup requires a setup key and closes after the first account is created. The [workspace layout](../src/routes/_workspace.tsx) checks the session before loading private data in the browser. It stays mounted across `/clients`, `/time-tracking`, `/expenses`, `/invoices`, `/reports` and `/settings`. The Durable Object checks access on every private API request. The plain header shows the business name when configured. TanStack Router handles navigation and UI SDK provides controls, dialogs and popovers.
 
 The browser sends commands to `/api/run`. The [store](../src/server/store.ts) applies each command in a synchronous transaction. A receipt records the request ID, an action fingerprint and the result ID. Identical retries return the original ID. Reusing the request ID with a different action fails. Time edits and draft edits check the revision the writer read. The workspace refreshes after a command and checks for changes on focus and while the page is visible.
 
@@ -35,14 +35,16 @@ The public [invoice route](../src/routes/i.$token.tsx) at `/i/$token` sits outsi
 
 The [catalog and calculations](../src/lib/analytics.ts) drive the hub at `/reports` and viewer at `/reports/$kind`. Date bounds are inclusive. The default period is This Year except for Accounts Aging. Search, dates, client, currency and applicable status filters are stored in the URL. Each result uses one currency, with no exchange-rate conversion.
 
-| Report             | Source and date basis                                                                                                                                                            |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Revenue by Client  | Issued invoices by issue date, grouped by client with billed, collected and outstanding totals                                                                                   |
-| Invoice Details    | Drafts and issued invoices by issue date and display status, including line subtotal, discount, tax and paid date                                                                |
-| Accounts Aging     | Currently unpaid issued invoices aged at the selected end date or today. Missing and future due dates stay current. Overdue buckets cover 1–30, 31–60, 61–90 and 91 or more days |
-| Payments Collected | Paid issued invoices by payment date, with the owner's payment note                                                                                                              |
-| Time Entry Details | Entries by work date and billing status, using the current hourly rates and client currency or business default. Blank durations add no minutes or value                         |
-| Sales Tax Summary  | Taxed issued invoices by issue date, grouped by tax name, rate and registration number. Taxable sales exclude discounts                                                          |
+| Report             | Source and date basis                                                                                                                                                                            |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Revenue by Client  | Issued invoices by issue date, grouped by client with billed, collected and outstanding totals                                                                                                   |
+| Invoice Details    | Drafts and issued invoices by issue date and display status, including line subtotal, discount, tax and paid date                                                                                |
+| Accounts Aging     | Currently unpaid issued invoices aged at the selected end date or today. Missing and future due dates stay current. Overdue buckets cover 1–30, 31–60, 61–90 and 91 or more days                 |
+| Payments Collected | Paid issued invoices by payment date, with the owner's payment note                                                                                                                              |
+| Time Entry Details | Entries by work date and billing status, using the current hourly rates and client currency or business default. Blank durations add no minutes or value                                         |
+| Sales Tax Summary  | Taxed issued invoices by issue date, grouped by tax name, rate and registration number. Taxable sales exclude non-taxable lines and proportional discounts                                       |
+| Profit & Loss      | Cash-basis gross statement (amounts including tax) comparing live invoice payments against expenses by category and a separate calculated `Mileage *` row, with optional prior-period comparison |
+| Expense Details    | Expenses and mileage by expense date, category, client/overhead and billing status, linking claimed expenses to their invoices                                                                   |
 
 The same filtered data supplies the summary cards, table, totals and [downloads](../src/lib/download.ts). CSV quotes every field and escapes potential spreadsheet formulas. Landscape PDFs repeat table headings and use the business name, report title, period and page numbers. Both files are generated in the browser. Reports have no saved versions or public links.
 
@@ -50,7 +52,7 @@ The same filtered data supplies the summary cards, table, totals and [downloads]
 
 MCP clients use OAuth with PKCE, owner consent at `/connect` and a token for `/api/mcp`. The server checks the saved grant on each request. The [MCP tools](../src/server/mcp.ts) use the same store and command validation as the browser.
 
-- `work:read` exposes `list_clients`, `list_projects`, `list_services`, `list_time`, `list_invoices`, `get_invoice` and `get_billing_profile`.
-- `work:write` adds `log_time`, `update_time`, `draft_invoice` and `update_invoice_draft`. Issuing, payment changes and public sharing remain owner actions.
+- `work:read` exposes `list_clients`, `list_projects`, `list_services`, `list_time`, `list_invoices`, `get_invoice`, `get_billing_profile`, and (for consent version 2+) `list_expenses`, `get_expense`, `list_estimates`, `get_estimate` and `get_report_summary`.
+- `work:write` adds `log_time`, `update_time`, `draft_invoice`, `update_invoice_draft`, and (for consent version 2+) `log_expense`, `update_expense`, `remove_expense` and `draft_estimate`. Issuing, payment changes, sending estimates, recurring automation and public sharing remain owner actions.
 
-[Backup v3](self-hosting.md#back-up-and-restore) includes the business records, billing settings, timer, invoice sequence and revision. Restore validates references, amounts and unique claims before writing to an empty workspace. It rebuilds claims from invoice entry IDs. Owner credentials, OAuth grants and share tokens stay outside the backup.
+[Backup v6](self-hosting.md#back-up-and-restore) includes the business records (including expenses, estimates and recurring schedules), billing settings, timer, sequences and revision. Restore upgrades older v3/v4/v5 backups automatically and validates references, amounts, mileage precision and unique claims before writing to an empty workspace. It rebuilds time and expense claims from invoice IDs. Owner credentials, OAuth grants, consent versions and share tokens stay outside the backup. Negative expenses (vendor refunds) are deferred.

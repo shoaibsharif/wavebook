@@ -46,6 +46,7 @@ export function ownerRecovery(binding: string | undefined, storage: DurableObjec
             if (result.rowsWritten !== 1) throw invalidKey()
             sql.exec('DELETE FROM session WHERE user_id = ?', owner.id)
             sql.exec('DELETE FROM oauth_consent WHERE user_id = ?', owner.id)
+            sql.exec('DELETE FROM wb_mcp_consents')
             sql.exec('DELETE FROM oauth_access_token WHERE user_id = ?', owner.id)
             sql.exec('DELETE FROM oauth_refresh_token WHERE user_id = ?', owner.id)
             sql.exec('DELETE FROM verification')

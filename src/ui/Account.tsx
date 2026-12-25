@@ -53,8 +53,8 @@ export function Account({ status, connect }: { status: Status; connect: boolean 
         <div className="stack inset">
           <h1>Connect to WaveBook</h1>
           <p>
-            Only approve a connection you started. This client can read time entries, client names, projects
-            and services.
+            Only approve a connection you started. This client can read clients, projects, services, time
+            entries, expenses, estimates, invoices, and business reports.
           </p>
           <div className="small wrap">{params.get('redirect_uri')}</div>
           {permissions.includes('work:write') && (
@@ -392,7 +392,7 @@ function useConfirmation() {
   return [ask, dialog] as const
 }
 
-type Connection = { id: string; name: string; scopes: string }
+type Connection = { id: string; name: string; scopes: string; consentVersion?: number }
 export function Settings({ status, children }: { status: Status; children: ReactNode }) {
   const [password, setPassword] = useState<'idle' | 'editing' | 'saved'>('idle')
   const [ask, confirmation] = useConfirmation()
@@ -423,14 +423,17 @@ export function Settings({ status, children }: { status: Status; children: React
       </section>
       <section className="panel stack inset">
         <h2>Connected apps</h2>
-        <p>Use this MCP address to connect an assistant to your time entries.</p>
+        <p>Use this MCP address to connect an assistant to your workspace.</p>
         <CopyLink url={location.origin + '/api/mcp'} />
         {apps.length === 0 && <p className="small">No connected apps yet.</p>}
         {apps.map((app) => (
           <div className="row between" key={app.id}>
             <div>
               <strong>{app.name || 'MCP client'}</strong>
-              <p className="small">{app.scopes.includes('work:write') ? 'Read and write' : 'Read only'}</p>
+              <p className="small">
+                {app.scopes.includes('work:write') ? 'Read and write' : 'Read only'}
+                {(app.consentVersion ?? 1) < 2 && ' · Reconnect to enable expenses, estimates, and reports'}
+              </p>
             </div>
             <Button
               className="btn"
