@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
 import {
   AlertDialog,
@@ -10,7 +10,7 @@ import {
 } from '@ui-sdk/react/alert-dialog'
 import { Button } from '@ui-sdk/react/button'
 import { Checkbox, CheckboxIndicator } from '@ui-sdk/react/checkbox'
-import { Check, Clock3, Copy, Download, Plus, Trash2, X } from 'lucide-react'
+import { Check, Clock3, Copy, Download, Minus, Plus, Trash2, X } from 'lucide-react'
 import {
   buildInitialDesign,
   invoiceDisplayStatus,
@@ -233,6 +233,7 @@ export function InvoicesPage({
   const [zipProgress, setZipProgress] = useState<{ done: number; total: number } | null>(null)
   const [zipWarning, setZipWarning] = useState('')
   const zipAbort = useRef<AbortController | null>(null)
+  useEffect(() => () => zipAbort.current?.abort(), [])
   const { act, busy, error } = useTask()
   const [ask] = useState(() => createConfirm<{ action: string; description: string }>())
   const { invoices, billing } = state
@@ -245,12 +246,14 @@ export function InvoicesPage({
       await run({ op: 'discardInvoice', id: invoice.id, expectedRevision: invoice.revision })
     }
   }
-  const currencies = [...new Set(invoices.map((i) => i.currency))]
+  const { from = '', to = '', q = '', status = 'all', clientId = '' } = search
+  const clientFiltered = clientId ? invoices.filter((i) => i.clientId === clientId) : invoices
+  const currencyPool = clientFiltered.length ? clientFiltered : invoices
+  const currencies = [...new Set(currencyPool.map((i) => i.currency))]
   const currency =
     [search.currency, billing.defaultCurrency].find((c) => c && currencies.includes(c)) ??
     currencies[0] ??
     billing.defaultCurrency
-  const { from = '', to = '', q = '', status = 'all', clientId = '' } = search
   const query = q.toLowerCase().trim()
   const filtered = invoices.filter((i) => {
     const date = i.design.issueDate || i.issuedAt?.slice(0, 10) || ''
@@ -432,10 +435,10 @@ export function InvoicesPage({
           }
         />
         {(selected.length > 0 || zipProgress) && (
-          <div className="row between wrap action-strip" role="status">
+          <div className="row between wrap action-strip">
             {zipProgress ? (
               <>
-                <strong>
+                <strong role="status" aria-live="polite">
                   Preparing PDF {Math.min(zipProgress.done + 1, zipProgress.total)} of {zipProgress.total}…
                 </strong>
                 <Button className="btn" onClick={cancelZip}>
@@ -475,7 +478,7 @@ export function InvoicesPage({
                     }
                   >
                     <CheckboxIndicator>
-                      <Check size={15} />
+                      {selected.length > 0 && !allSelected ? <Minus size={15} /> : <Check size={15} />}
                     </CheckboxIndicator>
                   </Checkbox>
                 </th>

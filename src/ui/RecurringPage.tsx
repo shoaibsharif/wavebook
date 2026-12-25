@@ -12,7 +12,12 @@ import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
 import { Pause, Play, Plus, Trash2 } from 'lucide-react'
 import { computeInvoiceTotals, money } from '../lib/invoice'
-import { buildInitialRecurringTemplate, CADENCE_LABELS, RECURRING_MODE_LABELS } from '../lib/recurring'
+import {
+  buildInitialRecurringTemplate,
+  CADENCE_LABELS,
+  nextRecurringDate,
+  RECURRING_MODE_LABELS,
+} from '../lib/recurring'
 import type { RecurringSchedule } from '../lib/types'
 import { Modal } from './Account'
 import { FilterBar } from './FilterBar'
@@ -43,6 +48,22 @@ export function recurringDisplayStatus(schedule: RecurringSchedule): Exclude<Rec
   return schedule.active ? 'active' : 'paused'
 }
 
+const dateStyle = { month: 'short', day: 'numeric', year: 'numeric' } as const
+
+function countMissedOccurrences(schedule: RecurringSchedule, today: string): number {
+  let count = 0
+  let cursor = schedule.nextRunDate
+  let totalRuns = schedule.runCount
+  while (cursor < today && count < 1000) {
+    if (schedule.endCondition.type === 'after_count' && totalRuns >= schedule.endCondition.maxRuns) break
+    if (schedule.endCondition.type === 'on_date' && cursor > schedule.endCondition.endDate) break
+    count++
+    totalRuns++
+    cursor = nextRecurringDate(cursor, schedule.cadence, schedule.anchorDay)
+  }
+  return count
+}
+
 export function ResumeStaleModal({
   schedule,
   today,
@@ -57,6 +78,12 @@ export function ResumeStaleModal({
   const [choice, setChoice] = useState<'skip' | 'run' | 'custom'>('skip')
   const [customDate, setCustomDate] = useState(today)
   const { act, busy, error } = useTask()
+  const missedCount = countMissedOccurrences(schedule, today)
+  const modeKind = schedule.mode === 'auto_issue' ? 'issued' : 'drafts'
+  const catchUpLabel =
+    missedCount >= 1000
+      ? `Catch up 1,000+ missed invoices (${modeKind})`
+      : `Catch up ${missedCount} missed ${missedCount === 1 ? 'invoice' : 'invoices'} (${modeKind})`
 
   return (
     <Modal title="Resume recurring schedule" onClose={close}>
@@ -72,14 +99,15 @@ export function ResumeStaleModal({
         }}
       >
         <p className="small">
-          Next run date ({schedule.nextRunDate}) is in the past. Choose how to handle missed occurrences.
+          Next run date ({dateLabel(schedule.nextRunDate, dateStyle)}) is in the past. Choose how to handle
+          missed occurrences.
         </p>
         <SelectField
           label="Missed occurrences"
           value={choice}
           options={{
             skip: 'Skip missed dates (start from next upcoming date)',
-            run: 'Catch up missed occurrences automatically',
+            run: catchUpLabel,
             custom: 'Choose a new next run date',
           }}
           onChange={setChoice}
@@ -190,8 +218,6 @@ function NewRecurring({ close }: { close: () => void }) {
   )
 }
 
-const dateStyle = { month: 'short', day: 'numeric', year: 'numeric' } as const
-
 function RecurringRow({
   schedule: s,
   busy,
@@ -286,10 +312,11 @@ export function RecurringPage({
     status: { today },
   } = useWorkspace()
   const [creating, setCreating] = useState(false)
-  const [resumingStale, setResumingStale] = useState<RecurringSchedule>()
+  const [resumingStaleId, setResumingStaleId] = useState<string>()
   const { act, busy, error } = useTask()
   const [ask] = useState(() => createConfirm<{ action: string; description: string }>())
   const { recurringSchedules, billing } = state
+  const resumingStale = resumingStaleId ? recurringSchedules.find((s) => s.id === resumingStaleId) : undefined
 
   async function toggle(schedule: RecurringSchedule) {
     if (schedule.active) {
@@ -302,7 +329,7 @@ export function RecurringPage({
       return
     }
     if (schedule.nextRunDate < today) {
-      setResumingStale(schedule)
+      setResumingStaleId(schedule.id)
       return
     }
     await run({
@@ -325,12 +352,16 @@ export function RecurringPage({
     }
   }
 
-  const currencies = [...new Set(recurringSchedules.map((s) => s.currency))]
+  const { q = '', status = 'all', clientId = '' } = search
+  const clientFiltered = clientId
+    ? recurringSchedules.filter((s) => s.clientId === clientId)
+    : recurringSchedules
+  const currencyPool = clientFiltered.length ? clientFiltered : recurringSchedules
+  const currencies = [...new Set(currencyPool.map((s) => s.currency))]
   const currency =
     [search.currency, billing.defaultCurrency].find((c) => c && currencies.includes(c)) ??
     currencies[0] ??
     billing.defaultCurrency
-  const { q = '', status = 'all', clientId = '' } = search
   const query = q.toLowerCase().trim()
   const filtered = recurringSchedules.filter((s) => {
     if (s.currency !== currency || (clientId && clientId !== s.clientId)) return false
@@ -345,6 +376,7 @@ export function RecurringPage({
 
   const activeCount = filtered.filter((s) => recurringDisplayStatus(s) === 'active').length
   const pausedCount = filtered.filter((s) => recurringDisplayStatus(s) === 'paused').length
+  const completedCount = filtered.filter((s) => recurringDisplayStatus(s) === 'completed').length
   const totalGenerated = filtered.reduce((sum, s) => sum + s.runCount, 0)
 
   function selectStatus(value: RecurringFilterStatus) {
@@ -403,10 +435,12 @@ export function RecurringPage({
           onClick={() => selectStatus(status === 'completed' ? 'all' : 'completed')}
         >
           <span className="row between">
-            Invoices generated
-            <span>{filtered.filter((s) => recurringDisplayStatus(s) === 'completed').length} done</span>
+            Completed
+            <span>{totalGenerated} generated</span>
           </span>
-          <strong>{totalGenerated}</strong>
+          <strong>
+            {completedCount} {completedCount === 1 ? 'schedule' : 'schedules'}
+          </strong>
         </Button>
       </div>
       <section className="panel invoice-list">
@@ -495,7 +529,7 @@ export function RecurringPage({
               ...opts,
             })
           }}
-          close={() => setResumingStale(undefined)}
+          close={() => setResumingStaleId(undefined)}
         />
       )}
     </>

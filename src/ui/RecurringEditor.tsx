@@ -28,9 +28,7 @@ import { useTask } from './shared'
 import { dateLabel } from './time/DayView'
 import { SelectField, useWorkspace } from './Workspace'
 
-type TermsKey = 'default' | '0' | '7' | '14' | '30' | '60' | 'none'
-
-const TERMS_OPTIONS: Record<TermsKey, string> = {
+const BASE_TERMS_OPTIONS: Record<string, string> = {
   default: 'Client / billing default',
   '0': 'Due on receipt',
   '7': 'Net 7',
@@ -40,14 +38,20 @@ const TERMS_OPTIONS: Record<TermsKey, string> = {
   none: 'No due date',
 }
 
-function termsToKey(terms: RecurringPaymentTerms): TermsKey {
+function termsToKey(terms: RecurringPaymentTerms): string {
   if (terms.type === 'default') return 'default'
   if (terms.type === 'none') return 'none'
-  const key = String(terms.days) as TermsKey
-  return Object.hasOwn(TERMS_OPTIONS, key) ? key : 'default'
+  return String(terms.days)
 }
 
-function keyToTerms(key: TermsKey): RecurringPaymentTerms {
+function termsOptionsFor(terms: RecurringPaymentTerms): Record<string, string> {
+  if (terms.type !== 'days') return BASE_TERMS_OPTIONS
+  const key = String(terms.days)
+  if (Object.hasOwn(BASE_TERMS_OPTIONS, key)) return BASE_TERMS_OPTIONS
+  return { ...BASE_TERMS_OPTIONS, [key]: `Net ${terms.days}` }
+}
+
+function keyToTerms(key: string): RecurringPaymentTerms {
   if (key === 'default') return { type: 'default' }
   if (key === 'none') return { type: 'none' }
   return { type: 'days', days: Number(key) }
@@ -71,6 +75,7 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
   const { busy, act, error } = useTask()
   const [ask, confirmation] = useConfirmation()
   const [draft, setDraft] = useState<RecurringSchedule>()
+  const [maxRunsRaw, setMaxRunsRaw] = useState<string>()
   const [resumingStale, setResumingStale] = useState(false)
   const form = useRef<HTMLFormElement>(null)
 
@@ -84,6 +89,7 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
   const resolvedBusiness = current.businessOverride ?? billing.businessDetails
   const resolvedDetails = current.detailsOverride ?? billing.defaultDetails
   const resolvedBillTo = current.billToOverride ?? liveBillTo
+  const businessCustom = current.businessOverride !== null || current.businessNameOverride !== null
 
   const fullDesign: InvoiceDesign = {
     ...current.template,
@@ -183,12 +189,18 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
   }
 
   async function toggleActive() {
-    if (!form.current?.reportValidity()) return
-    const nextRev = await save()
-    if (current.active) {
-      await run({ op: 'setRecurringActive', id: current.id, expectedRevision: nextRev, active: false })
+    if (schedule.active) {
+      await run({
+        op: 'setRecurringActive',
+        id: schedule.id,
+        expectedRevision: schedule.revision,
+        active: false,
+      })
+      setDraft((prev) => (prev ? { ...prev, active: false, revision: schedule.revision + 1 } : undefined))
       return
     }
+    if (!form.current?.reportValidity()) return
+    const nextRev = await save()
     if (current.nextRunDate < today) {
       setResumingStale(true)
       return
@@ -205,7 +217,7 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
     if (
       await ask({
         action: 'Run schedule now',
-        description: `This will run the pending ${current.nextRunDate} occurrence early, ${modeNote}, and advance the next run date.`,
+        description: `This will run the pending ${dateLabel(current.nextRunDate, dateStyle)} occurrence early, ${modeNote}, and advance the next run date.`,
       })
     ) {
       const nextRev = await save()
@@ -276,11 +288,11 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
           </Button>
           {!completed && (
             <Button
-              className={current.active ? 'btn' : 'btn primary'}
-              disabled={busy || tooLarge || !!client?.archived}
+              className={schedule.active ? 'btn' : 'btn primary'}
+              disabled={busy || (!schedule.active && (tooLarge || !!client?.archived))}
               onClick={() => act(toggleActive)}
             >
-              {current.active ? (
+              {schedule.active ? (
                 <>
                   <Pause size={16} />
                   Pause
@@ -329,14 +341,19 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
                   className="field"
                   type="date"
                   required
+                  min={
+                    current.nextRunDate !== schedule.nextRunDate || schedule.nextRunDate >= today
+                      ? today
+                      : undefined
+                  }
                   value={current.nextRunDate}
                   onValueChange={(nextRunDate) => patchSchedule({ nextRunDate })}
                 />
               </label>
-              <SelectField<TermsKey>
+              <SelectField
                 label="Payment terms"
                 value={termsToKey(current.paymentTerms)}
-                options={TERMS_OPTIONS}
+                options={termsOptionsFor(current.paymentTerms)}
                 onChange={(k) => patchSchedule({ paymentTerms: keyToTerms(k) })}
               />
               <SelectField<RecurringMode>
@@ -351,6 +368,7 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
                   value={current.endCondition.type}
                   options={{ never: 'Never', after_count: 'After N runs', on_date: 'On date' }}
                   onChange={(type) => {
+                    setMaxRunsRaw(undefined)
                     if (type === 'never') patchSchedule({ endCondition: { type: 'never' } })
                     else if (type === 'after_count')
                       patchSchedule({
@@ -368,12 +386,16 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
                     max={10000}
                     required
                     style={{ width: 88 }}
-                    value={String(current.endCondition.maxRuns)}
+                    value={maxRunsRaw ?? String(current.endCondition.maxRuns)}
                     onValueChange={(v) => {
+                      setMaxRunsRaw(v)
                       const n = Number(v)
-                      if (Number.isInteger(n) && n >= 1) {
+                      if (v.trim() !== '' && Number.isInteger(n) && n >= 1 && n <= 10000) {
                         patchSchedule({ endCondition: { type: 'after_count', maxRuns: n } })
                       }
+                    }}
+                    onBlur={(e) => {
+                      if (e.currentTarget.validity.valid) setMaxRunsRaw(undefined)
                     }}
                   />
                 )}
@@ -408,11 +430,12 @@ function Editor({ schedule }: { schedule: RecurringSchedule }) {
               logo={logo}
               businessHint={
                 <div className="recurring-override-hint">
-                  <span>
-                    {current.businessOverride === null ? 'Live from billing defaults' : 'Custom override'}
-                  </span>
-                  {current.businessOverride !== null && (
-                    <Button className="text-link" onClick={() => patchSchedule({ businessOverride: null })}>
+                  <span>{businessCustom ? 'Custom override' : 'Live from billing defaults'}</span>
+                  {businessCustom && (
+                    <Button
+                      className="text-link"
+                      onClick={() => patchSchedule({ businessOverride: null, businessNameOverride: null })}
+                    >
                       Reset
                     </Button>
                   )}

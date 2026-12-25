@@ -36,7 +36,15 @@ function EstimateHeading({ estimate, children }: { estimate: Estimate; children:
   )
 }
 
-function Editor({ estimate, onDone }: { estimate: Estimate; onDone?: () => void }) {
+function Editor({
+  estimate,
+  onDirty,
+  onDone,
+}: {
+  estimate: Estimate
+  onDirty?: () => void
+  onDone?: () => void
+}) {
   const {
     run,
     status: { today },
@@ -55,6 +63,9 @@ function Editor({ estimate, onDone }: { estimate: Estimate; onDone?: () => void 
   const { id, revision, currency, showHours, business, details, design: d } = current
   const { totalCents: amountCents, subtotalCents } = computeInvoiceTotals(d.lineItems, d.discount, d.tax)
   const tooLarge = !Number.isSafeInteger(amountCents) || !Number.isSafeInteger(subtotalCents)
+  const lockedExternally = estimate.status === 'accepted' || estimate.convertedInvoiceId !== null
+  const staleRevision = !!draft && estimate.revision !== draft.revision
+  const blockedByRemote = lockedExternally || staleRevision
   const live = { ...current, amountCents }
   useBlocker({
     disabled: !draft,
@@ -65,6 +76,7 @@ function Editor({ estimate, onDone }: { estimate: Estimate; onDone?: () => void 
       })),
   })
   function update(patch: Partial<Estimate>) {
+    onDirty?.()
     setDraft({ ...current, ...patch })
   }
   const design = (patch: Partial<InvoiceDesign>) => update({ design: { ...d, ...patch } })
@@ -89,6 +101,7 @@ function Editor({ estimate, onDone }: { estimate: Estimate; onDone?: () => void 
       design: d,
     })
     setDraft(undefined)
+    if (isDraft) onDone?.()
     return revision + 1
   }
 
@@ -135,7 +148,7 @@ function Editor({ estimate, onDone }: { estimate: Estimate; onDone?: () => void 
         <span className="small" role="status">
           {draft ? 'Unsaved changes' : 'Saved'}
         </span>
-        {isDraft ? (
+        {isDraft && !blockedByRemote ? (
           <>
             <Button
               className="btn"
@@ -163,7 +176,7 @@ function Editor({ estimate, onDone }: { estimate: Estimate; onDone?: () => void 
         ) : (
           <>
             <Button className="btn" disabled={busy} onClick={() => act(cancel)}>
-              Cancel
+              {blockedByRemote ? 'Discard unsaved changes' : 'Cancel'}
             </Button>
             <DownloadEstimate
               estimate={live}
@@ -173,7 +186,7 @@ function Editor({ estimate, onDone }: { estimate: Estimate; onDone?: () => void 
             />
             <Button
               className="btn primary"
-              disabled={busy || !draft || tooLarge}
+              disabled={busy || !draft || tooLarge || blockedByRemote}
               onClick={() => {
                 if (form.current?.reportValidity())
                   act(async () => {
@@ -188,6 +201,15 @@ function Editor({ estimate, onDone }: { estimate: Estimate; onDone?: () => void 
         )}
       </EstimateHeading>
       {error}
+      {blockedByRemote && (
+        <p role="alert" className="warning">
+          {estimate.convertedInvoiceId !== null
+            ? 'This estimate was converted to an invoice while you were editing. Copy any text you need, then discard your unsaved changes.'
+            : estimate.status === 'accepted'
+              ? 'This estimate was accepted while you were editing. Copy any text you need, then discard your unsaved changes.'
+              : 'This estimate was updated while you were editing. Copy any text you need, then discard your unsaved changes to view the latest version.'}
+        </p>
+      )}
       {tooLarge && (
         <p role="alert" className="warning">
           Estimate amount is too large. Reduce the quantity or rate.
@@ -254,7 +276,9 @@ function ShareEstimate({ estimate }: { estimate: Estimate }) {
           </>
         ) : (
           <p className="small">
-            An active share link exists. Replace link to generate a new URL, or revoke access.
+            {canCreateOrRotate
+              ? 'An active share link exists. Replace link to generate a new URL, or revoke access.'
+              : 'An active share link exists. You can revoke access.'}
           </p>
         ))}
       {!canCreateOrRotate && !activeLink && (
@@ -426,6 +450,11 @@ function EstimateDetailView({ estimate, onEdit }: { estimate: Estimate; onEdit: 
             <CheckCircle2 size={16} />
             {responseText} Ready to convert to a draft invoice.
           </>
+        ) : display === 'expired' ? (
+          <>
+            <Pencil size={16} />
+            Expired. Edit the valid-until date to let the client accept.
+          </>
         ) : responseText ? (
           <>
             <Pencil size={16} />
@@ -458,7 +487,7 @@ function EstimateDetailView({ estimate, onEdit }: { estimate: Estimate; onEdit: 
             )}
             <div className="row wrap actions">
               {canConvert && (
-                <Button className="btn primary" disabled={busy} onClick={() => act(convert)}>
+                <Button className="btn" disabled={busy} onClick={() => act(convert)}>
                   Convert to invoice
                 </Button>
               )}
@@ -503,8 +532,7 @@ export function EstimateEditor({ estimateId }: { estimateId: string }) {
   const { state } = useWorkspace()
   const [editingId, setEditingId] = useState<string>()
   const estimate = state.estimates.find((e) => e.id === estimateId)
-  const canEdit = !!estimate && estimate.convertedInvoiceId === null && estimate.status !== 'accepted'
-  const editing = !!estimate && (estimate.status === 'draft' || (canEdit && editingId === estimate.id))
+  const editing = !!estimate && (estimate.status === 'draft' || editingId === estimate.id)
   return (
     <div className="invoice-editor">
       <Link className="text-link row" to="/invoices/estimates">
@@ -514,7 +542,11 @@ export function EstimateEditor({ estimateId }: { estimateId: string }) {
       {!estimate ? (
         <p className="panel inset">Estimate not found.</p>
       ) : editing ? (
-        <Editor estimate={estimate} onDone={() => setEditingId(undefined)} />
+        <Editor
+          estimate={estimate}
+          onDirty={() => setEditingId(estimate.id)}
+          onDone={() => setEditingId(undefined)}
+        />
       ) : (
         <EstimateDetailView estimate={estimate} onEdit={() => setEditingId(estimate.id)} />
       )}

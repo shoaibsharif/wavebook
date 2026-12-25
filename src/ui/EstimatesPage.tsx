@@ -206,12 +206,14 @@ export function EstimatesPage({
     }
   }
 
-  const currencies = [...new Set(estimates.map((e) => e.currency))]
+  const { from = '', to = '', q = '', status = 'all', clientId = '' } = search
+  const clientFiltered = clientId ? estimates.filter((e) => e.clientId === clientId) : estimates
+  const currencyPool = clientFiltered.length ? clientFiltered : estimates
+  const currencies = [...new Set(currencyPool.map((e) => e.currency))]
   const currency =
     [search.currency, billing.defaultCurrency].find((c) => c && currencies.includes(c)) ??
     currencies[0] ??
     billing.defaultCurrency
-  const { from = '', to = '', q = '', status = 'all', clientId = '' } = search
   const query = q.toLowerCase().trim()
   const filtered = estimates.filter((e) => {
     const date = e.design.issueDate || e.sentAt?.slice(0, 10) || ''

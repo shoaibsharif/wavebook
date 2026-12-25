@@ -618,9 +618,20 @@ textarea.paper-field {
   font-weight: 600;
   margin: 14px 0;
 }
+@media (max-width: 1250px) {
+  .recurring-bar-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .recurring-bar-end {
+    grid-column: span 2;
+  }
+}
 @media (max-width: 1010px) {
   .recurring-bar-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .recurring-bar-end {
+    grid-column: 1 / -1;
   }
   .invoice-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -706,6 +717,10 @@ textarea.paper-field {
     width: auto;
     padding: 0;
   }
+  .invoices-table.selectable tbody tr > td.col-select {
+    width: auto;
+    padding-right: 0;
+  }
   .invoices-table.selectable td.col-select {
     grid-column: 1;
     grid-row: 1;
@@ -737,6 +752,9 @@ textarea.paper-field {
   .recurring-bar-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+  .recurring-bar-end {
+    grid-column: auto;
+  }
   .invoice-kpis.three {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -767,6 +785,11 @@ textarea.paper-field {
   }
   .invoice-header .actions .small {
     width: 100%;
+  }
+}
+@media (max-width: 680px) {
+  .invoice-kpis.three {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 580px) {

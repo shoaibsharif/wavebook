@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 import {
   AlertDialog,
   AlertDialogClose,
@@ -96,7 +96,9 @@ export type DocumentEditorConfig = {
   issueDateLabel: string
   dueDateLabel: string
   duePresets?: { label: string; days: number }[]
+  billToLabelAriaLabel: string
   billToLabelPlaceholder: string
+  billToAriaLabel: string
   detailsLabelAriaLabel: string
   detailsLabelPlaceholder: string
   detailsAriaLabel: string
@@ -117,7 +119,9 @@ export const INVOICE_EDITOR_CONFIG: DocumentEditorConfig = {
     { label: 'Net 14', days: 14 },
     { label: 'Net 30', days: 30 },
   ],
+  billToLabelAriaLabel: 'Bill to label',
   billToLabelPlaceholder: 'Bill to',
+  billToAriaLabel: 'Bill to',
   detailsLabelAriaLabel: 'Payment details label',
   detailsLabelPlaceholder: 'Payment details',
   detailsAriaLabel: 'Payment details',
@@ -137,7 +141,9 @@ export const ESTIMATE_EDITOR_CONFIG: DocumentEditorConfig = {
     { label: '30 days', days: 30 },
     { label: '60 days', days: 60 },
   ],
+  billToLabelAriaLabel: 'Prepared for label',
   billToLabelPlaceholder: 'Prepared for',
+  billToAriaLabel: 'Prepared for',
   detailsLabelAriaLabel: 'Scope & terms label',
   detailsLabelPlaceholder: 'Scope & terms',
   detailsAriaLabel: 'Scope & terms',
@@ -483,9 +489,13 @@ export function EditableDocumentPaper({
         </div>
         <div>
           <div className="paper-label">
-            <Input {...field('billToLabel', 'Bill to label', config.billToLabelPlaceholder)} />
+            <Input {...field('billToLabel', config.billToLabelAriaLabel, config.billToLabelPlaceholder)} />
           </div>
-          <Textarea {...field('billTo', 'Bill to', 'Client name and address')} rows={4} maxLength={12000} />
+          <Textarea
+            {...field('billTo', config.billToAriaLabel, 'Client name and address')}
+            rows={4}
+            maxLength={12000}
+          />
           {billToHint}
         </div>
         <div className="paper-amount">
@@ -532,6 +542,7 @@ export function DocumentSettingsPanel({
   saved,
   extra,
 }: DocumentEditProps & { save?: () => void; saved?: boolean; extra?: ReactNode }) {
+  const accentId = useId()
   const { design: d } = doc
   const { discount, tax } = d
   const valid = /^#[0-9a-f]{6}$/i.test(d.accent)
@@ -568,7 +579,7 @@ export function DocumentSettingsPanel({
           onChange={(font) => design({ font })}
         />
         <div>
-          <label className="field-label" htmlFor="invoice-accent">
+          <label className="field-label" htmlFor={accentId}>
             Accent color
           </label>
           <div className="row swatches accent-controls">
@@ -593,7 +604,7 @@ export function DocumentSettingsPanel({
               onChange={(e) => design({ accent: e.target.value })}
             />
             <Input
-              id="invoice-accent"
+              id={accentId}
               className="field"
               value={d.accent}
               onValueChange={(accent) => design({ accent })}

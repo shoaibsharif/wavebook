@@ -28,16 +28,34 @@ export const Route = createFileRoute('/e/$token')({
     </main>
   ),
   notFoundComponent: () => <Unavailable />,
-  errorComponent: () => <Unavailable message="Could not open this estimate." />,
+  errorComponent: () => <ErrorState />,
   component: PublicEstimatePage,
 })
 
-function Unavailable({ message = 'This estimate is no longer available.' }: { message?: string }) {
+function ErrorState() {
+  const router = useRouter()
+  return <Unavailable message="Could not open this estimate." onRetry={() => void router.invalidate()} />
+}
+
+function Unavailable({
+  message = 'This estimate is no longer available.',
+  onRetry,
+}: {
+  message?: string
+  onRetry?: () => void
+}) {
   return (
-    <main className="main">
+    <main className="main stack">
       <p className="warning" role="alert">
         {message}
       </p>
+      {onRetry && (
+        <div>
+          <Button className="btn" onClick={onRetry}>
+            Try again
+          </Button>
+        </div>
+      )}
     </main>
   )
 }
@@ -62,17 +80,26 @@ function EstimateStatusBanner({ estimate }: { estimate: PublicEstimate }) {
 
   if (display === 'accepted') {
     const datePart = estimate.respondedAt ? ` on ${formatDate(estimate.respondedAt)}` : ''
+    if (estimate.responseSource === 'owner') {
+      return banner('paid', `Marked accepted by the sender${datePart} · ${amount}`, CircleCheck)
+    }
     const whoPart =
       estimate.responseSource === 'client' && estimate.responderName ? ` by ${estimate.responderName}` : ''
     return banner('paid', `Accepted${datePart}${whoPart} · ${amount}`, CircleCheck)
   }
   if (display === 'changes_requested') {
     const datePart = estimate.respondedAt ? ` on ${formatDate(estimate.respondedAt)}` : ''
-    return banner('neutral', `Changes requested${datePart}`, MessageSquare)
+    const label =
+      estimate.responseSource === 'owner'
+        ? `Changes recorded by the sender${datePart}`
+        : `Changes requested${datePart}`
+    return banner('neutral', label, MessageSquare)
   }
   if (display === 'declined') {
     const datePart = estimate.respondedAt ? ` on ${formatDate(estimate.respondedAt)}` : ''
-    return banner('overdue', `Declined${datePart}`, CircleAlert)
+    const label =
+      estimate.responseSource === 'owner' ? `Marked declined by the sender${datePart}` : `Declined${datePart}`
+    return banner('overdue', label, CircleAlert)
   }
   if (display === 'expired' && dueDate) {
     return banner('overdue', `This estimate expired on ${formatDate(dueDate)}`, CircleAlert)
@@ -87,30 +114,32 @@ function RespondCard({
   token,
   estimate,
   onUpdated,
+  onFeedback,
 }: {
   token: string
   estimate: PublicEstimate
   onUpdated: (next: PublicEstimate) => void
+  onFeedback: (message: string) => void
 }) {
   const [mode, setMode] = useState<'idle' | 'accept' | 'other'>('idle')
+  const [reviewedRevision, setReviewedRevision] = useState(estimate.revision)
   const [otherAction, setOtherAction] = useState<'request_changes' | 'decline'>('request_changes')
   const [signerName, setSignerName] = useState('')
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
-  const [feedback, setFeedback] = useState('')
   const expired = estimateDisplayStatus(estimate, estimate.today) === 'expired'
 
   async function submit(action: 'accept' | 'request_changes' | 'decline') {
     if (busy) return
     setBusy(true)
-    setFeedback('')
+    onFeedback('')
     try {
       const res = await fetch(`/api/shared-estimate/${token}/respond`, {
         method: 'POST',
         credentials: 'omit',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          revision: estimate.revision,
+          revision: reviewedRevision,
           action,
           signerName: signerName.trim() || undefined,
           note: note.trim() || undefined,
@@ -123,16 +152,16 @@ function RespondCard({
       if (res.ok && data.number) {
         onUpdated(data as PublicEstimate)
         setMode('idle')
-        setFeedback('')
+        onFeedback('')
         return
       }
       if (res.status === 409 && data.estimate) {
         onUpdated(data.estimate)
         setMode('idle')
       }
-      setFeedback(data.error ?? 'Could not submit your response. Please try again.')
+      onFeedback(data.error ?? 'Could not submit your response. Please try again.')
     } catch {
-      setFeedback('Could not submit your response. Check your connection and try again.')
+      onFeedback('Could not submit your response. Check your connection and try again.')
     } finally {
       setBusy(false)
     }
@@ -140,11 +169,6 @@ function RespondCard({
 
   return (
     <section className="panel public-pay-card public-estimate-actions no-print stack">
-      {feedback && (
-        <p className="warning" role="alert">
-          {feedback}
-        </p>
-      )}
       {mode === 'idle' && (
         <div className="row between wrap">
           <div>
@@ -160,7 +184,8 @@ function RespondCard({
               className="btn"
               disabled={busy}
               onClick={() => {
-                setFeedback('')
+                onFeedback('')
+                setReviewedRevision(estimate.revision)
                 setMode('other')
               }}
             >
@@ -170,7 +195,8 @@ function RespondCard({
               className="btn primary"
               disabled={busy || expired}
               onClick={() => {
-                setFeedback('')
+                onFeedback('')
+                setReviewedRevision(estimate.revision)
                 setMode('accept')
               }}
             >
@@ -298,21 +324,51 @@ function RespondCard({
 function PublicEstimatePage() {
   const loaded = Route.useLoaderData()
   const { token } = Route.useParams()
-  const router = useRouter()
-  const [override, setOverride] = useState<{ base: PublicEstimate | null; value: PublicEstimate } | null>(
-    null,
-  )
+  const [override, setOverride] = useState<{ token: string; value: PublicEstimate | null } | null>(null)
+  const [feedback, setFeedback] = useState<{ token: string; message: string } | null>(null)
 
   useEffect(() => {
-    function refresh() {
-      if (!document.hidden) void router.invalidate()
+    let cancelled = false
+    async function refresh() {
+      if (document.hidden) return
+      try {
+        const response = await fetch(`/api/shared-estimate/${token}`, { credentials: 'omit' })
+        if (cancelled) return
+        if (response.status === 404) {
+          setOverride({ token, value: null })
+          return
+        }
+        if (!response.ok) return
+        const fresh = (await response.json()) as PublicEstimate
+        if (cancelled) return
+        setOverride((prev) => {
+          const prevVal = prev && prev.token === token ? prev.value : undefined
+          if (prevVal === null) return prev
+          if (prevVal && prevVal.revision > fresh.revision) return prev
+          return { token, value: fresh }
+        })
+      } catch {
+        // Ignore transient network errors on background tab refocus.
+      }
     }
     document.addEventListener('visibilitychange', refresh)
-    return () => document.removeEventListener('visibilitychange', refresh)
-  }, [router])
+    return () => {
+      cancelled = true
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [token])
 
-  const estimate = override && override.base === loaded ? override.value : loaded
+  const activeOverride = override && override.token === token ? override : null
+  const estimate =
+    activeOverride === null
+      ? loaded
+      : activeOverride.value === null
+        ? null
+        : !loaded || activeOverride.value.revision >= loaded.revision
+          ? activeOverride.value
+          : loaded
   if (!estimate) return <Unavailable />
+  const activeFeedback = feedback && feedback.token === token ? feedback.message : ''
   const sender = estimate.design.businessName.trim() || estimate.business.trim().split(/\r?\n/, 1)[0]
   return (
     <>
@@ -328,14 +384,26 @@ function PublicEstimatePage() {
       </header>
       <main className="main public-invoice stack">
         <EstimateStatusBanner estimate={estimate} />
+        {activeFeedback && (
+          <p className="warning no-print" role="alert">
+            {activeFeedback}
+          </p>
+        )}
         {estimate.status === 'sent' && (
           <RespondCard
             token={token}
             estimate={estimate}
-            onUpdated={(value) => setOverride({ base: loaded, value })}
+            onFeedback={(message) => setFeedback(message ? { token, message } : null)}
+            onUpdated={(value) =>
+              setOverride((prev) => {
+                const prevVal = prev && prev.token === token ? prev.value : undefined
+                if (prevVal && prevVal.revision > value.revision) return prev
+                return { token, value }
+              })
+            }
           />
         )}
-        {estimate.status !== 'sent' && estimate.responseNote && (
+        {estimate.status !== 'sent' && estimate.responseSource === 'client' && estimate.responseNote && (
           <section className="panel public-pay-card no-print">
             <h2>Recorded note</h2>
             <p>{estimate.responseNote}</p>
