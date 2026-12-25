@@ -98,7 +98,7 @@ export function priorDateRange(from: string, to: string): DateRange | null {
     if ((fm === 4 || fm === 7 || fm === 10) && tm - fm >= 1 && tm - fm <= 2) {
       return {
         start: shiftMonthsClamped(fy, fm, 1, -3),
-        end: shiftMonthsClamped(ty, tm, td, -3),
+        end: shiftMonthsClamped(ty, tm, isMonthEnd ? 31 : td, -3),
       }
     }
   }

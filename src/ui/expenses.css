@@ -25,7 +25,7 @@
   opacity: 0.55;
   cursor: default;
 }
-.expenses-mobile-select {
+.time-scroll > .expenses-mobile-select {
   display: none;
 }
 .expense-receipt-link {
@@ -94,7 +94,7 @@
   .expense-mileage-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-  .expenses-mobile-select {
+  .time-scroll > .expenses-mobile-select {
     display: flex;
     padding: 10px 16px;
     border-top: 1px solid var(--line);

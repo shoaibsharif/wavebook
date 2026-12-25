@@ -49,7 +49,7 @@ The client, project, and service lists hide archived records by default. Set `in
 
 All updates and deletes require `id` and the current `revision` as `expectedRevision`. Send only the fields you want to change. If the revision is stale, read the latest record and reconcile changes before retrying.
 
-For safe retries, supply a new UUID as `requestId` on every write (`log_time`, `update_time`, `log_expense`, `update_expense`, `remove_expense`, `draft_estimate`, `draft_invoice`, `update_invoice_draft`). WaveBook fingerprints the raw tool arguments before resolving mutable defaults (`today`, billing defaults, or filtered time entries). Repeating the same `requestId` with identical arguments replays the original result safely across date rollovers and later edits; reusing a `requestId` with different arguments returns a conflict error.
+For safe retries, supply a new UUID as `requestId` on every write (`log_time`, `update_time`, `log_expense`, `update_expense`, `remove_expense`, `draft_estimate`, `draft_invoice`, `update_invoice_draft`). WaveBook fingerprints the raw tool arguments before resolving mutable defaults (`today`, billing defaults, or filtered time entries). Repeating the same `requestId` with identical arguments replays the operation without repeating it and returns the record's current state (or a not-found error if it was later deleted); reusing a `requestId` with different arguments returns a conflict error.
 
 ## Log and find time
 

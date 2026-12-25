@@ -18,7 +18,10 @@ function memoryStorage(db = new DatabaseSync(':memory:')): StoreStorage & { db: 
   return {
     db,
     sql: {
-      exec: (query, ...params) => ({ toArray: () => db.prepare(query).all(...params) as never[] }),
+      exec: (query, ...params) => {
+        if (params.length > 100) throw new Error('too many SQL variables')
+        return { toArray: () => db.prepare(query).all(...params) as never[] }
+      },
     },
     transactionSync(fn) {
       if (depth > 0) return fn()

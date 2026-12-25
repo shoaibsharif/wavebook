@@ -262,7 +262,7 @@ export class WorkspaceObject extends DurableObject<Env> {
             .toArray()
           if (existingGrant) {
             const prompts = (authUrl.searchParams.get('prompt') ?? '').split(' ').filter(Boolean)
-            if (!prompts.includes('consent')) {
+            if (!prompts.includes('consent') && !prompts.includes('none')) {
               prompts.push('consent')
               authUrl.searchParams.set('prompt', prompts.join(' '))
               return this.auth.handler(new Request(authUrl.toString(), req))

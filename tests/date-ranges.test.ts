@@ -139,7 +139,7 @@ test('priorDateRange resolves calendar years, quarters, months, to-date clamped 
     end: '2024-02-29',
   })
 
-  // Quarter-to-date including month-end clamping (P2-S1)
+  // Quarter-to-date including month-end alignment and clamping (P2-S1, Slice A #4)
   assert.deepEqual(priorDateRange('2026-04-01', '2026-05-15'), {
     start: '2026-01-01',
     end: '2026-02-15',
@@ -147,6 +147,10 @@ test('priorDateRange resolves calendar years, quarters, months, to-date clamped 
   assert.deepEqual(priorDateRange('2026-04-01', '2026-05-31'), {
     start: '2026-01-01',
     end: '2026-02-28',
+  })
+  assert.deepEqual(priorDateRange('2026-10-01', '2026-11-30'), {
+    start: '2026-07-01',
+    end: '2026-08-31',
   })
 
   // Custom spans (week and single day)

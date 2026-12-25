@@ -55,15 +55,19 @@ export function ExpenseModal({ expense, close }: { expense?: Expense; close: () 
   const [distanceRaw, setDistanceRaw] = useState(() =>
     expense?.mileage ? formatMileageDistance(expense.mileage.distanceHundredths) : '',
   )
-  const [unit, setUnit] = useState<MileageUnit>(expense?.mileage?.unit ?? state.billing.defaultMileageUnit)
+  const initialUnit: MileageUnit = expense?.mileage?.unit ?? state.billing.defaultMileageUnit
+  const initialCurrency = expense?.currency ?? state.billing.defaultCurrency
+  const [unit, setUnit] = useState<MileageUnit>(initialUnit)
   const [rateRaw, setRateRaw] = useState(() => {
     if (expense?.mileage) return formatMileageRateDecimal(expense.mileage.rateMills)
-    return state.billing.defaultMileageRateMills != null
+    const matchesDefault =
+      initialUnit === state.billing.defaultMileageUnit && initialCurrency === state.billing.defaultCurrency
+    return matchesDefault && state.billing.defaultMileageRateMills != null
       ? formatMileageRateDecimal(state.billing.defaultMileageRateMills)
       : ''
   })
-  const [rateTouched, setRateTouched] = useState(!!expense)
-  const [currency, setCurrency] = useState(expense?.currency ?? state.billing.defaultCurrency)
+  const [rateTouched, setRateTouched] = useState(!!expense?.mileage)
+  const [currency, setCurrency] = useState(initialCurrency)
   const [currencyTouched, setCurrencyTouched] = useState(!!expense)
   const [clientId, setClientId] = useState<string>(expense?.clientId ?? '')
   const [projectId, setProjectId] = useState<string>(expense?.projectId ?? '')
@@ -189,7 +193,7 @@ export function ExpenseModal({ expense, close }: { expense?: Expense; close: () 
       }
       if (parsedRate === null) {
         setValidationError(
-          'Enter a positive mileage rate with up to three decimal places (for example 0.725).',
+          'Enter a positive mileage rate with up to three decimal places (for example 0.500).',
         )
         return
       }
@@ -358,8 +362,10 @@ export function ExpenseModal({ expense, close }: { expense?: Expense; close: () 
                 disabled={claimed}
                 value={currency}
                 onValueChange={(v) => {
+                  const upper = v.toUpperCase()
                   setCurrencyTouched(true)
-                  setCurrency(v.toUpperCase())
+                  setCurrency(upper)
+                  syncDefaultMileageRate(unit, upper)
                 }}
               />
             </label>

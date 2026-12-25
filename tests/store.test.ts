@@ -1929,6 +1929,7 @@ test('upgrades populated literal v4 schema cleanly to v5 and enforces SQLite exp
       id TEXT PRIMARY KEY, invoice_id TEXT NOT NULL REFERENCES wb_invoices(id) ON DELETE CASCADE,
       amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0), paid_at TEXT NOT NULL,
       method TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '');
+    CREATE INDEX wb_invoice_payments_invoice ON wb_invoice_payments (invoice_id);
     CREATE TABLE wb_estimates (
       id TEXT PRIMARY KEY, client_id TEXT REFERENCES wb_clients(id), client_name TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL CHECK (status IN ('draft','sent','accepted','changes_requested','declined')),
@@ -2039,6 +2040,10 @@ test('upgrades populated literal v4 schema cleanly to v5 and enforces SQLite exp
   assert.deepEqual(state.expenses, [])
   assert.equal(state.billing.defaultMileageUnit, 'mi')
   assert.equal(state.billing.defaultMileageRateMills, null)
+  // C-S8: Unknown/legacy OAuth clients default to consent v1 until explicitly recorded at v2.
+  assert.equal(store.mcpConsentVersion('legacy-client'), 1)
+  store.recordMcpConsent('legacy-client', 2)
+  assert.equal(store.mcpConsentVersion('legacy-client'), 2)
   assert.deepEqual(new Store(storage).read(), state)
 
   // Verify SQLite CHECK constraints directly on wb_expenses (NULL-safe B1/B3/B4/S6/S7).
@@ -2056,7 +2061,7 @@ test('upgrades populated literal v4 schema cleanly to v5 and enforces SQLite exp
 })
 
 test('expenses support mileage rateMills, category normalization, partial locks, 101-claim batching, subset release, currency lock and public redaction', async () => {
-  const { store, run, clientId, projectId, log } = await setup()
+  const { storage, store, run, clientId, projectId, log } = await setup()
   const otherClientId = (await run({ op: 'addClient', name: 'Euro Co', currency: 'EUR' })).id
   const otherProjectId = (await run({ op: 'addProject', clientId: otherClientId, name: 'App' })).id
 
@@ -2361,7 +2366,7 @@ test('expenses support mileage rateMills, category normalization, partial locks,
     run({ op: 'draftInvoice', clientId: otherClientId, expenseIds: [relExpId] }),
     /belongs to another client/,
   )
-  // Reject inconsistent kind / expenseId markers on invoice drafts (P1-S4).
+  // Reject inconsistent kind / expenseId markers and duplicate expenseId lines on invoice drafts (P1-S4, C-N4).
   await rejects(
     run({
       op: 'draftInvoice',
@@ -2374,9 +2379,31 @@ test('expenses support mileage rateMills, category normalization, partial locks,
     run({
       op: 'draftInvoice',
       clientId,
+      design: { lineItems: [{ ...line, expenseId: relExpId }] },
+    }),
+    /must specify both kind and expenseId/,
+  )
+  await rejects(
+    run({
+      op: 'draftInvoice',
+      clientId,
       design: { lineItems: [{ ...line, kind: 'expense', expenseId: relExpId }] },
     }),
     /references an unclaimed expense/,
+  )
+  await rejects(
+    run({
+      op: 'draftInvoice',
+      clientId,
+      expenseIds: [relExpId],
+      design: {
+        lineItems: [
+          { ...line, id: 'dup-1', kind: 'expense', expenseId: relExpId },
+          { ...line, id: 'dup-2', kind: 'expense', expenseId: relExpId },
+        ],
+      },
+    }),
+    /Duplicate expense line item/,
   )
   const { id: expOnlyInvId } = await run({ op: 'draftInvoice', clientId, expenseIds: [relExpId] })
   await run({ op: 'editDraft', id: expOnlyInvId, expectedRevision: 1, expenseIds: [] })
@@ -2458,9 +2485,11 @@ test('expenses support mileage rateMills, category normalization, partial locks,
   const expMutations: [string, RegExp, (b: Backup) => void][] = [
     [
       'zero amount',
-      /Invalid backup/,
+      /amountCents/,
       (b) => {
-        b.expenses[0].amountCents = 0
+        const std = b.expenses.find((e) => e.mileage === null)!
+        std.taxCents = 0
+        std.amountCents = 0
       },
     ],
     [
@@ -2562,7 +2591,7 @@ test('expenses support mileage rateMills, category normalization, partial locks,
   target.restore(b6)
   assert.deepEqual(target.backup(), b6)
 
-  // P1-S2: Legacy >500-line invoice backup restores cleanly and allows editing without growing line count.
+  // P1-S2 & Slice A #1: Legacy >500-line invoice AND recurring schedule backups restore, edit without growing, and run.
   const largeBackup = structuredClone(b6)
   const bigLines = Array.from({ length: 501 }, (_, i) => ({
     id: `big-${i + 1}`,
@@ -2587,6 +2616,36 @@ test('expenses support mileage rateMills, category normalization, partial locks,
     entryIds: [],
     expenseIds: [],
     payments: [],
+  })
+  const {
+    issueDate: _bi,
+    dueDate: _bd,
+    customNumber: _bc,
+    ...bigRecTemplate
+  } = {
+    ...b6.invoices[0].design,
+    tax: { rate: 0, label: 'Tax', taxNumber: '' },
+    lineItems: bigLines,
+  }
+  largeBackup.recurringSchedules.push({
+    id: 'rec-big',
+    revision: 1,
+    clientId,
+    client: 'Office',
+    cadence: 'monthly',
+    anchorDay: 1,
+    nextRunDate: '2099-05-01',
+    endCondition: { type: 'never' },
+    mode: 'auto_draft',
+    paymentTerms: { type: 'default' },
+    active: false,
+    currency: 'USD',
+    showHours: true,
+    businessNameOverride: null,
+    businessOverride: null,
+    detailsOverride: null,
+    billToOverride: null,
+    template: bigRecTemplate,
   })
   const bigStore = new Store(memoryStorage())
   bigStore.restore(largeBackup)
@@ -2613,6 +2672,35 @@ test('expenses support mileage rateMills, category normalization, partial locks,
     }),
     /at most 500 line items/,
   )
+  await bigStore.run({
+    op: 'updateRecurring',
+    requestId: 'big-rec-edit-ok',
+    id: 'rec-big',
+    expectedRevision: 1,
+    template: { notes: 'Still 501 recurring lines' },
+  })
+  await rejects(
+    bigStore.run({
+      op: 'updateRecurring',
+      requestId: 'big-rec-edit-grow',
+      id: 'rec-big',
+      expectedRevision: 2,
+      template: {
+        lineItems: [
+          ...bigLines,
+          { id: 'big-502', title: 'Too many', description: '', quantity: 1, unit: '', rateCents: 100 },
+        ],
+      },
+    }),
+    /at most 500 line items/,
+  )
+  const { id: bigRunInvId } = await bigStore.run({
+    op: 'runRecurringNow',
+    requestId: 'big-rec-run',
+    id: 'rec-big',
+    expectedRevision: 2,
+  })
+  assert.equal(bigStore.read().invoices.find((i) => i.id === bigRunInvId)?.design.lineItems.length, 501)
 
   // P7-B2: True literal frozen v5 backup fixture (matching f0cc0e3) upgrades cleanly to v6.
   const v5Design = {
@@ -2824,13 +2912,48 @@ test('expenses support mileage rateMills, category normalization, partial locks,
     }),
     /Invalid command/,
   )
+  // C-S1: True mid-transaction claim-insert failure rolls back invoice, first claim, and receipt atomically.
+  const { id: rb1 } = await run({
+    op: 'logExpense',
+    expense: {
+      kind: 'amount',
+      date: '2026-12-09',
+      vendor: 'Rollback 1',
+      category: 'Travel',
+      amountCents: 1000,
+      clientId,
+      billable: true,
+    },
+  })
+  const { id: rb2 } = await run({
+    op: 'logExpense',
+    expense: {
+      kind: 'amount',
+      date: '2026-12-09',
+      vendor: 'Rollback 2',
+      category: 'Travel',
+      amountCents: 2000,
+      clientId,
+      billable: true,
+    },
+  })
   const beforeRollbackCount = store.read().invoices.length
   const rollbackRid = 'rollback-expense-claim'
-  await rejects(
-    run({ op: 'draftInvoice', clientId, expenseIds: [batchIds[100], batchIds[0]] }, rollbackRid),
-    /billed by invoice/,
-  )
+  storage.db.exec(`
+    CREATE TRIGGER fail_second_expense_claim BEFORE INSERT ON wb_expense_claims
+    WHEN NEW.expense_id = '${rb2}'
+    BEGIN SELECT RAISE(ABORT, 'forced claim failure'); END;
+  `)
+  try {
+    await assert.rejects(
+      run({ op: 'draftInvoice', clientId, expenseIds: [rb1, rb2] }, rollbackRid),
+      /forced claim failure/,
+    )
+  } finally {
+    storage.db.exec('DROP TRIGGER fail_second_expense_claim')
+  }
   assert.equal(store.read().invoices.length, beforeRollbackCount)
-  assert.equal(store.read().expenses.find((e) => e.id === batchIds[100])?.invoiceId, null)
+  assert.equal(store.read().expenses.find((e) => e.id === rb1)?.invoiceId, null)
+  assert.equal(store.read().expenses.find((e) => e.id === rb2)?.invoiceId, null)
   assert.equal(store.receiptResultId(rollbackRid, 'draftInvoice'), null)
 })

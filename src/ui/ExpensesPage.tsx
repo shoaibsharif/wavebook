@@ -344,7 +344,6 @@ export function ExpensesPage({
                 <label className="choice">
                   <Checkbox
                     className="wb-checkbox"
-                    aria-label="Select all eligible billable expenses"
                     checked={allSelected || (selected.length > 0 ? 'indeterminate' : false)}
                     onCheckedChange={(next) =>
                       setSelectedIds(new Set(next === true ? eligible.map((e) => e.id) : []))

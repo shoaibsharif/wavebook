@@ -192,6 +192,64 @@ test('MCP consent version fails closed to v1 and isolates all expense/estimate/r
   )
   assert.equal(v1EditWithExp.isError, true)
   assert.equal(store.read().expenses.find((e) => e.id === claimedExpId)?.invoiceId, invId)
+
+  // C-S5: Successful v1 write omits expenseIds from response.
+  const v1NoteEdit = await callTool(
+    store,
+    'update_invoice_draft',
+    { id: invId, expectedRevision: 1, notes: 'Updated by v1 client' },
+    { write: true, consentVersion: 1 },
+  )
+  assert.equal(v1NoteEdit.isError, false)
+  assert(!('expenseIds' in v1NoteEdit.data))
+
+  // A-1: v1 update_invoice_draft rejects dropping/unlinking expense lines, and preserves kind/expenseId by id when retained.
+  const v1Lines = (v1Inv.data.design as { lineItems: Record<string, unknown>[] }).lineItems
+  const v1MissingId = await callTool(
+    store,
+    'update_invoice_draft',
+    {
+      id: invId,
+      expectedRevision: 2,
+      lineItems: [{ title: 'Replaced without id', quantity: 1, rateCents: 10000 }],
+    },
+    { write: true, consentVersion: 1 },
+  )
+  assert.equal(v1MissingId.isError, true)
+  assert.match(String(v1MissingId.data.error), /Reconnect/)
+
+  const v1KeepExpLine = await callTool(
+    store,
+    'update_invoice_draft',
+    {
+      id: invId,
+      expectedRevision: 2,
+      lineItems: [
+        { id: 'custom_v1', title: 'Consulting fee', quantity: 1, rateCents: 20000 },
+        {
+          id: String(v1Lines[0].id),
+          title: String(v1Lines[0].title),
+          description: String(v1Lines[0].description ?? ''),
+          quantity: Number(v1Lines[0].quantity),
+          unit: String(v1Lines[0].unit ?? ''),
+          rateCents: Number(v1Lines[0].rateCents),
+          taxable: Boolean(v1Lines[0].taxable),
+        },
+      ],
+    },
+    { write: true, consentVersion: 1 },
+  )
+  assert.equal(v1KeepExpLine.isError, false)
+  assert(!('expenseIds' in v1KeepExpLine.data))
+  const afterV1 = store.read().invoices.find((i) => i.id === invId)!
+  assert.equal(afterV1.design.lineItems[1].kind, 'expense')
+  assert.equal(afterV1.design.lineItems[1].expenseId, claimedExpId)
+
+  // Releasing claimedExpId now drops the expense line cleanly (no orphan charge left behind).
+  await run({ op: 'editDraft', id: invId, expectedRevision: 3, expenseIds: [] })
+  const afterRelease = store.read().invoices.find((i) => i.id === invId)!
+  assert.equal(afterRelease.design.lineItems.length, 1)
+  assert.equal(afterRelease.design.lineItems[0].title, 'Consulting fee')
 })
 
 test('MCP draft_invoice enforces the full S20 truth table and P3-B1 raw-argument idempotency', async (t) => {
@@ -222,13 +280,22 @@ test('MCP draft_invoice enforces the full S20 truth table and P3-B1 raw-argument
     ).id
   }
 
-  // Row 1: empty arrays & conflicting combinations rejected cleanly.
+  // Row 1: empty arrays & conflicting combinations rejected cleanly (S20, C-S7).
   const e1 = await addEntry(projA, '2026-06-05')
   const x1 = await addExpense('Flight 1')
   for (const [label, args] of [
     ['entryIds empty', { clientId, entryIds: [] }],
     ['expenseIds empty', { clientId, expenseIds: [] }],
     ['both empty', { clientId, entryIds: [], expenseIds: [] }],
+    ['entryIds + filters', { clientId, entryIds: [e1], from: '2026-06-01' }],
+    [
+      'lineItems + entryIds',
+      { clientId, entryIds: [e1], lineItems: [{ title: 'A', quantity: 1, rateCents: 100 }] },
+    ],
+    [
+      'lineItems + filters',
+      { clientId, from: '2026-06-01', lineItems: [{ title: 'A', quantity: 1, rateCents: 100 }] },
+    ],
     [
       'lineItems + expenseIds',
       { clientId, expenseIds: [x1], lineItems: [{ title: 'A', quantity: 1, rateCents: 100 }] },
@@ -239,6 +306,18 @@ test('MCP draft_invoice enforces the full S20 truth table and P3-B1 raw-argument
     const res = await callTool(store, 'draft_invoice', args)
     assert.equal(res.isError, true, label)
   }
+
+  // Row 1b: custom lineItems alone leaves unbilled time e1 and unbilled expense x1 untouched (C-S7).
+  const customOnly = await callTool(store, 'draft_invoice', {
+    clientId,
+    lineItems: [{ title: 'Advisory retainer', quantity: 1, rateCents: 50000 }],
+    requestId: 's20-custom-only',
+  })
+  assert.equal(customOnly.isError, false)
+  assert.deepEqual(customOnly.data.entryIds, [])
+  assert.deepEqual(customOnly.data.expenseIds, [])
+  assert.equal(store.read().entries.find((e) => e.id === e1)?.invoiceId, null)
+  assert.equal(store.read().expenses.find((e) => e.id === x1)?.invoiceId, null)
 
   // Row 2: expenseIds only -> claims ONLY expense, does NOT auto-claim unbilled time e1.
   const expOnly = await callTool(store, 'draft_invoice', {
@@ -275,9 +354,11 @@ test('MCP draft_invoice enforces the full S20 truth table and P3-B1 raw-argument
   assert.deepEqual(bothExplicit.data.entryIds, [e2])
   assert.deepEqual(bothExplicit.data.expenseIds, [x2])
 
-  // Row 5: time filters (from/to/projectIds) + expenseIds -> claims filtered time + expense only.
+  // Row 5: time filters (from/to/projectIds) + expenseIds isolate each exclusion predicate independently (C-B1).
   const e3 = await addEntry(projA, '2026-06-08')
-  const e4 = await addEntry(projB, '2026-06-20')
+  const otherProject = await addEntry(projB, '2026-06-08')
+  const tooLate = await addEntry(projA, '2026-06-20')
+  const tooEarly = await addEntry(projA, '2026-05-31')
   const x3 = await addExpense('Hotel 3')
   const filteredArgs = {
     clientId,
@@ -291,7 +372,9 @@ test('MCP draft_invoice enforces the full S20 truth table and P3-B1 raw-argument
   assert.equal(filtered.isError, false)
   assert.deepEqual(filtered.data.entryIds, [e3])
   assert.deepEqual(filtered.data.expenseIds, [x3])
-  assert.equal(store.read().entries.find((e) => e.id === e4)?.invoiceId, null)
+  for (const excludedId of [otherProject, tooLate, tooEarly]) {
+    assert.equal(store.read().entries.find((e) => e.id === excludedId)?.invoiceId, null)
+  }
 
   // P3-B1: Reusing requestId with widened dates, widened projectIds, or dropped filters MUST conflict!
   for (const [label, mutated] of [
@@ -313,10 +396,10 @@ test('MCP draft_invoice enforces the full S20 truth table and P3-B1 raw-argument
   assert.equal(replayedAfterMutations.isError, false)
   assert.equal(replayedAfterMutations.data.id, filtered.data.id)
 
-  // Row 6: both entryIds & expenseIds omitted -> claims all remaining eligible unbilled client time.
+  // Row 6: both entryIds & expenseIds omitted -> claims all 4 remaining eligible unbilled client entries.
   const allRemaining = await callTool(store, 'draft_invoice', { clientId, requestId: 's20-all-time' })
   assert.equal(allRemaining.isError, false)
-  assert.equal((allRemaining.data.entryIds as string[]).length, 2)
+  assert.equal((allRemaining.data.entryIds as string[]).length, 4)
   assert.deepEqual(allRemaining.data.expenseIds, [])
 })
 
@@ -405,7 +488,15 @@ test('MCP expense CRUD handles mileage precision, P3-B2 mileage null semantics, 
   assert.equal(badClear.isError, true)
   assert.match(String(badClear.data.error), /Assign a client/)
 
-  // Third expense in EUR + claim expId so billedCents > 0 in totalsByCurrency across full pagination walk (P6-S3).
+  // Add unbilled USD + non-billable EUR expenses and claim expId so both unbilledCents & billedCents > 0 (P6-S3, C-S6).
+  await callTool(store, 'log_expense', {
+    date: '2026-06-13',
+    vendor: 'Airport taxi',
+    category: 'Travel',
+    amountCents: 3000,
+    clientId,
+    billable: true,
+  })
   await callTool(store, 'log_expense', {
     date: '2026-06-12',
     vendor: 'Euro Host',
@@ -419,22 +510,22 @@ test('MCP expense CRUD handles mileage precision, P3-B2 mileage null semantics, 
     requestId: 'claim-for-pagination',
   })
   const expectedTotals = {
-    USD: { count: 2, totalCents: 14700, taxCents: 400, unbilledCents: 0, billedCents: 8700 },
+    USD: { count: 3, totalCents: 17700, taxCents: 400, unbilledCents: 3000, billedCents: 8700 },
     EUR: { count: 1, totalCents: 9900, taxCents: 0, unbilledCents: 0, billedCents: 0 },
   }
   const seenIds: string[] = []
-  for (let offset = 0; offset < 3; offset++) {
+  for (let offset = 0; offset < 4; offset++) {
     const p = await callTool(store, 'list_expenses', { limit: 1, offset })
     assert.equal(p.isError, false)
-    assert.equal(p.data.totalCount, 3)
-    assert.equal(p.data.truncated, offset < 2)
-    assert.equal(p.data.nextOffset, offset < 2 ? offset + 1 : null)
+    assert.equal(p.data.totalCount, 4)
+    assert.equal(p.data.truncated, offset < 3)
+    assert.equal(p.data.nextOffset, offset < 3 ? offset + 1 : null)
     assert.deepEqual(p.data.totalsByCurrency, expectedTotals)
     const row = (p.data.expenses as Record<string, unknown>[])[0]
     assert(typeof row.status === 'string' && typeof row.displayStatus === 'string')
     seenIds.push(String(row.id))
   }
-  assert.equal(new Set(seenIds).size, 3)
+  assert.equal(new Set(seenIds).size, 4)
 
   // Partial lock + subset release + idempotent remove_expense retry after deletion (P3-B1).
   const metaOk = await callTool(store, 'update_expense', {
@@ -466,17 +557,17 @@ test('MCP expense CRUD handles mileage precision, P3-B2 mileage null semantics, 
 test('MCP estimates default validUntil, omit logoDataUrl/tokens, and report summaries return exact metrics without href', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-06-15T12:00:00Z') })
   const { store, run } = createStore()
-  await run({ op: 'updateBilling', billing: { logoDataUrl: ONE_PX_PNG, defaultEstimateValidDays: 30 } })
+  await run({ op: 'updateBilling', billing: { logoDataUrl: ONE_PX_PNG, defaultEstimateValidDays: 45 } })
   const { id: clientId } = await run({ op: 'addClient', name: 'Northstar', rateCents: 10000 })
 
-  // P3-S2: Omitting both validUntil and issueDate preserves defaultEstimateValidDays (2026-07-15).
+  // P3-S2 & C-N1: Omitting both validUntil and issueDate preserves non-default defaultEstimateValidDays (2026-07-30).
   const defaultEst = await callTool(store, 'draft_estimate', {
     requestId: 'est-default-expiry',
     clientId,
     lineItems: [{ title: 'Phase 1', quantity: 5, unit: 'hrs', rateCents: 15000, taxable: true }],
   })
   assert.equal(defaultEst.isError, false)
-  assert.equal(defaultEst.data.validUntil, '2026-07-15')
+  assert.equal(defaultEst.data.validUntil, '2026-07-30')
   assert.equal(defaultEst.data.activeLink, false)
 
   // Owner creates share link — MCP must NEVER leak raw token or logoDataUrl (P6-S5).
@@ -490,7 +581,7 @@ test('MCP estimates default validUntil, omit logoDataUrl/tokens, and report summ
 
   const getEst = await callTool(store, 'get_estimate', { id: estId })
   assert.equal(getEst.isError, false)
-  assert.equal(getEst.data.validUntil, '2026-07-15')
+  assert.equal(getEst.data.validUntil, '2026-07-30')
   assert.equal((getEst.data.design as Record<string, unknown>).hasLogo, true)
   assert(!('logoDataUrl' in (getEst.data.design as Record<string, unknown>)))
   assert(!JSON.stringify(getEst.data).includes(token))
@@ -546,7 +637,29 @@ test('MCP estimates default validUntil, omit logoDataUrl/tokens, and report summ
     ['$500.00', '$87.00', '$413.00', '82.6%'],
   )
 
-  // Claimed expense row in Expense Details includes invoiceId while stripping href (P6-S5).
+  // Claimed expense row in Expense Details includes invoiceId while stripping href, and maxRows truncates cleanly (P6-S5, C-S6).
+  await run({
+    op: 'logExpense',
+    expense: {
+      date: '2026-06-06',
+      vendor: 'Linear',
+      category: 'Software & Hosting',
+      kind: 'amount',
+      amountCents: 1600,
+      taxCents: 0,
+    },
+  })
+  const expRptTrunc = await callTool(store, 'get_report_summary', {
+    kind: 'expense-details',
+    from: '',
+    to: '',
+    maxRows: 1,
+  })
+  assert.equal(expRptTrunc.isError, false)
+  assert.equal(expRptTrunc.data.rowCount, 2)
+  assert.equal(expRptTrunc.data.truncated, true)
+  assert.equal((expRptTrunc.data.rows as unknown[]).length, 1)
+
   const expRpt = await callTool(store, 'get_report_summary', {
     kind: 'expense-details',
     from: '',
@@ -554,7 +667,9 @@ test('MCP estimates default validUntil, omit logoDataUrl/tokens, and report summ
     maxRows: 10,
   })
   assert.equal(expRpt.isError, false)
-  const firstRow = (expRpt.data.rows as Record<string, unknown>[])[0]
-  assert(typeof firstRow.invoiceId === 'string')
-  assert(!('href' in firstRow))
+  const claimedRow = (expRpt.data.rows as Record<string, unknown>[]).find(
+    (r) => typeof r.invoiceId === 'string',
+  )
+  assert(claimedRow)
+  assert(!('href' in claimedRow))
 })

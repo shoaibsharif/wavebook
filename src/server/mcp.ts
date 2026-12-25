@@ -810,13 +810,50 @@ export async function tools(request: Request, store: Store, write: boolean, cons
         const invoice = store.read().invoices.find((i) => i.id === id)
         if (!invoice) return { error: 'Invoice not found.' }
         if (invoice.status !== 'draft') return { error: 'Only draft invoices can be edited.' }
+        const changes = invoiceFields(fields, invoice.design)
+        if (fields.lineItems && changes.design.lineItems) {
+          const effectiveExpenseIds = new Set(expenseIds ?? invoice.expenseIds)
+          const existingExpenseLines = new Map<string, string>()
+          for (const item of invoice.design.lineItems) {
+            if (item.kind === 'expense' && item.expenseId && effectiveExpenseIds.has(item.expenseId)) {
+              existingExpenseLines.set(item.id, item.expenseId)
+            }
+          }
+          if (!v2 && existingExpenseLines.size > 0) {
+            const matched = new Set<string>()
+            for (const item of fields.lineItems) {
+              if (item.id && existingExpenseLines.has(item.id)) {
+                if (matched.has(item.id)) {
+                  return {
+                    error:
+                      'Reconnect this client in Settings to edit line items on drafts with claimed expenses.',
+                  }
+                }
+                matched.add(item.id)
+              }
+            }
+            if (matched.size !== existingExpenseLines.size) {
+              return {
+                error:
+                  'Reconnect this client in Settings to edit line items on drafts with claimed expenses.',
+              }
+            }
+          }
+          if (existingExpenseLines.size > 0) {
+            changes.design.lineItems = changes.design.lineItems.map((built, i) => {
+              const suppliedId = fields.lineItems![i]?.id
+              const expenseId = suppliedId ? existingExpenseLines.get(suppliedId) : undefined
+              return expenseId ? { ...built, kind: 'expense' as const, expenseId } : built
+            })
+          }
+        }
         return {
           op: 'editDraft',
           id,
           expectedRevision,
           requestId: resolvedRequestId,
           ...(expenseIds !== undefined ? { expenseIds } : {}),
-          ...invoiceFields(fields, invoice.design),
+          ...changes,
         }
       })
     if (v2) {

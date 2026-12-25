@@ -283,7 +283,7 @@ function LineEditor({
                         <label className="choice line-tax-toggle">
                           <Checkbox
                             checked={isLineTaxable(line)}
-                            onChange={(checked) => edit({ taxable: checked ? undefined : false })}
+                            onChange={(checked) => edit({ taxable: checked })}
                           />
                           <span>Taxable</span>
                         </label>

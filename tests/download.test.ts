@@ -785,6 +785,15 @@ test('Expense Details PDF handles long unspaced CJK with fullwidth forms and kee
   // Fullwidth （株） (FF08 682A FF09) uses the Japanese CID font cleanly.
   assert.match(content, /<FF08682AFF09/i, 'expected fullwidth （株） encoded in Japanese CID run')
   assert(text.includes('…'), 'expected ellipsis after code-point cap on long CJK description')
-  assert(text.includes('CA$12,345.67'), 'expected wide CAD amount rendered as a single unsplit string')
-  assert(text.includes('CA$1,234.56'), 'expected wide CAD tax rendered as a single unsplit string')
+  // C-S2: Assert each wide currency value appears unsplit in summary card, table row, AND totals row (>= 3 occurrences).
+  assert.equal(
+    (text.match(/CA\$12,345\.67/g) ?? []).length,
+    3,
+    'expected wide CAD amount unsplit in card, row, and footer',
+  )
+  assert.equal(
+    (text.match(/CA\$1,234\.56/g) ?? []).length,
+    3,
+    'expected wide CAD tax unsplit in card, row, and footer',
+  )
 })

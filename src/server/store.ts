@@ -83,6 +83,7 @@ import {
   stableStringify,
   storedDesignSchema,
   storedEstimateDesignSchema,
+  storedRecurringTemplateSchema,
   type Backup,
 } from './store-schema'
 
@@ -235,14 +236,21 @@ function validateExpenseClaim(
 
 function validateInvoiceExpenseLines(lineItems: InvoiceLineItem[], claimedExpenseIds: Iterable<string>) {
   const claimed = new Set(claimedExpenseIds)
+  const seen = new Set<string>()
   for (const line of lineItems) {
     const hasKind = line.kind === 'expense'
     const hasExpenseId = line.expenseId !== undefined
     if (hasKind !== hasExpenseId) {
       throw new InputError('Expense line items must specify both kind and expenseId')
     }
-    if (line.expenseId !== undefined && !claimed.has(line.expenseId)) {
-      throw new InputError('Expense line item references an unclaimed expense')
+    if (line.expenseId !== undefined) {
+      if (!claimed.has(line.expenseId)) {
+        throw new InputError('Expense line item references an unclaimed expense')
+      }
+      if (seen.has(line.expenseId)) {
+        throw new InputError('Duplicate expense line item')
+      }
+      seen.add(line.expenseId)
     }
   }
 }
@@ -2158,11 +2166,13 @@ export class Store {
       : null
     const mode = a.mode ?? schedule.mode
     const paymentTerms = a.paymentTerms ?? schedule.paymentTerms
-    const template = parse(
-      recurringTemplateSchema,
-      { ...schedule.template, ...a.template },
-      'recurring template',
-    )
+    const mergedTemplate = { ...schedule.template, ...a.template }
+    const tplSchema =
+      schedule.template.lineItems.length > MAX_INVOICE_LINE_ITEMS &&
+      mergedTemplate.lineItems.length <= schedule.template.lineItems.length
+        ? storedRecurringTemplateSchema
+        : recurringTemplateSchema
+    const template = parse(tplSchema, mergedTemplate, 'recurring template')
     checkedAmount(template)
     if (schedule.active && mode === 'auto_issue' && !hasAutoIssueContent(template)) {
       throw new InputError(
@@ -2262,8 +2272,10 @@ export class Store {
     const liveBillTo = client
       ? [client.name, client.billingAddress, client.email].filter(Boolean).join('\n')
       : schedule.template.billTo
+    const designSchemaForRun =
+      schedule.template.lineItems.length > MAX_INVOICE_LINE_ITEMS ? storedDesignSchema : designSchema
     const design: InvoiceDesign = parse(
-      designSchema,
+      designSchemaForRun,
       {
         ...schedule.template,
         businessName: schedule.businessNameOverride ?? billing.businessName,

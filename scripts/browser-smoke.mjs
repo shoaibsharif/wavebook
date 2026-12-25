@@ -1136,14 +1136,27 @@ try {
   await expect(mileRow).toContainText('120 mi @ $0.725/mi')
 
   // 3. Log overhead non-billable expense with javascript: receiptRef (must render as plain text, never <a>).
+  // C-S3: Measure the dialog box itself (not just documentElement) at 320/360/390px in both Expense and Mileage modes.
   await button('New expense').click()
-  for (const width of [320, 360, 390]) {
-    await page.setViewportSize({ width, height: 844 })
-    assert(
-      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
-      `expense modal overflows at ${width}px`,
-    )
+  for (const modeLabel of ['Expense', 'Mileage']) {
+    await dialog.getByRole('button', { name: modeLabel, exact: true }).click()
+    for (const width of [320, 360, 390]) {
+      await page.setViewportSize({ width, height: 844 })
+      const fit = await dialog.evaluate((el) => {
+        const rect = el.getBoundingClientRect()
+        return {
+          ok: el.scrollWidth <= el.clientWidth + 1 && rect.left >= -1 && rect.right <= window.innerWidth + 1,
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          left: rect.left,
+          right: rect.right,
+          innerWidth: window.innerWidth,
+        }
+      })
+      assert(fit.ok, `expense modal (${modeLabel}) overflows at ${width}px: ${JSON.stringify(fit)}`)
+    }
   }
+  await dialog.getByRole('button', { name: 'Expense', exact: true }).click()
   await page.setViewportSize({ width: 1360, height: 960 })
   await dialog.getByLabel('Vendor').fill('Cloudflare')
   await dialog.getByLabel('Amount (incl. tax)').fill('50')
@@ -1167,18 +1180,21 @@ try {
   assert(expCsv.startsWith('\ufeff"Date","Vendor","Category"'))
   assert(expCsv.includes('"Delta Air"') && expCsv.includes('"Onsite kickoff drive"'))
 
-  // 4. Select 2 billable expenses, verify populated table + action-strip overflow at 320/360/390px, attach to draft.
+  // 4. Verify mobile select-all bar hidden on desktop and visible on mobile (B-1), select 2 billable expenses, attach to draft.
+  await expect(page.locator('.expenses-mobile-select')).toBeHidden()
   await deltaRow.getByRole('checkbox').click()
   await mileRow.getByRole('checkbox').click()
   await expect(page.locator('.action-strip')).toContainText('2 selected · $537.00')
   for (const width of [320, 360, 390]) {
     await page.setViewportSize({ width, height: 844 })
+    await expect(page.locator('.expenses-mobile-select')).toBeVisible()
     assert(
       await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
       `populated expenses table overflows at ${width}px`,
     )
   }
   await page.setViewportSize({ width: 1360, height: 960 })
+  await expect(page.locator('.expenses-mobile-select')).toBeHidden()
   await button('Generate invoice for selected').click()
   await expect(dialog).toContainText('Delta Air')
   await expect(dialog).toContainText('Onsite kickoff drive')
@@ -1187,6 +1203,14 @@ try {
   await expect(page).toHaveURL(/\/invoices\/[\w-]+$/)
   const expenseDraftUrl = page.url()
   // Tax rate default is still 8.25%, yet both expense lines default to non-taxable so total stays $537.00!
+  await expect(paper.locator('.paper-total')).toContainText('$537.00')
+  // Verify toggling Taxable ON for an expense line sets explicit taxable: true and adds tax, then toggling OFF restores $537.00.
+  const firstTaxToggle = paper
+    .locator('.line-tax-toggle input[type="checkbox"], .line-tax-toggle [role="checkbox"]')
+    .first()
+  await firstTaxToggle.click()
+  await expect(paper.locator('.paper-total')).not.toContainText('$537.00')
+  await firstTaxToggle.click()
   await expect(paper.locator('.paper-total')).toContainText('$537.00')
   await expect(field('Currency')).toBeDisabled()
   // Release specifically Delta Air via WCAG 2.5.3 "Remove from invoice, line N" and assert exact $87.00 remaining total.
