@@ -2,7 +2,7 @@ import { createFileRoute, notFound, useRouter } from '@tanstack/react-router'
 import { Button } from '@ui-sdk/react/button'
 import { CircleAlert, CircleCheck, Info, Printer } from 'lucide-react'
 import { useEffect } from 'react'
-import { invoiceDisplayStatus, money } from '../lib/invoice'
+import { invoiceDisplayStatus, invoicePaymentSummary, money } from '../lib/invoice'
 import type { PublicInvoice } from '../lib/types'
 import { DownloadInvoice, InvoiceSheet } from '../ui/InvoiceSheet'
 
@@ -46,9 +46,10 @@ function formatDate(iso: string) {
 
 function PaymentStatus({ invoice }: { invoice: PublicInvoice }) {
   const {
-    paidAt,
     design: { dueDate },
   } = invoice
+  const summary = invoicePaymentSummary(invoice)
+  const display = invoiceDisplayStatus(invoice, invoice.today)
   const amount = money(invoice.amountCents, invoice.currency)
   function banner(tone: string, text: string, Icon = Info) {
     return (
@@ -58,9 +59,26 @@ function PaymentStatus({ invoice }: { invoice: PublicInvoice }) {
       </div>
     )
   }
-  if (paidAt) return banner('paid', `Paid on ${formatDate(paidAt)} · ${amount}`, CircleCheck)
+  if (summary.state === 'paid')
+    return banner(
+      'paid',
+      `Paid on ${formatDate(summary.paidAt!)} · ${money(summary.paidTotalCents, invoice.currency)}`,
+      CircleCheck,
+    )
+  if (summary.state === 'partial') {
+    const balance = money(summary.balanceDueCents, invoice.currency)
+    const paid = money(summary.paidTotalCents, invoice.currency)
+    if (display === 'overdue')
+      return banner(
+        'overdue',
+        `${balance} balance due · overdue (due ${formatDate(dueDate)}) · ${paid} paid`,
+        CircleAlert,
+      )
+    if (dueDate) return banner('partial', `${balance} balance due by ${formatDate(dueDate)} (${paid} paid)`)
+    return banner('partial', `Balance due: ${balance} (${paid} paid)`)
+  }
   if (!dueDate) return banner('neutral', `Amount due: ${amount}`)
-  if (invoiceDisplayStatus(invoice, invoice.today) === 'overdue')
+  if (display === 'overdue')
     return banner('overdue', `${amount} overdue (due ${formatDate(dueDate)})`, CircleAlert)
   return banner('due', `${amount} due by ${formatDate(dueDate)}`)
 }

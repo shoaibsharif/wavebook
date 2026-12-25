@@ -6,7 +6,68 @@ export const ACCENT_SWATCHES = ['#1e293b', '#1d4ed8', '#0f766e', '#7e22ce', '#be
 export type InvoiceTemplate = 'plain' | 'modern' | 'classic'
 export type InvoiceFont = 'sans' | 'serif' | 'mono'
 export type InvoiceHeaderStyle = 'plain' | 'name' | 'logo'
-export type InvoiceDisplayStatus = 'draft' | 'issued' | 'sent' | 'overdue' | 'paid'
+export type InvoiceDisplayStatus = 'draft' | 'issued' | 'sent' | 'partial' | 'overdue' | 'paid'
+
+export const INVOICE_STATUS_LABELS: Record<InvoiceDisplayStatus, string> = {
+  draft: 'Draft',
+  issued: 'Issued',
+  sent: 'Sent',
+  partial: 'Partially paid',
+  overdue: 'Overdue',
+  paid: 'Paid',
+}
+
+export const PAYMENT_METHODS = {
+  bank_transfer: 'Bank transfer',
+  card: 'Card',
+  check: 'Check',
+  cash: 'Cash',
+  other: 'Other',
+} as const
+export type PaymentMethod = keyof typeof PAYMENT_METHODS
+
+export type InvoicePayment = {
+  id: string
+  invoiceId: string
+  amountCents: number
+  paidAt: string
+  method: PaymentMethod | ''
+  note: string
+}
+
+export type PublicInvoicePayment = Pick<InvoicePayment, 'amountCents' | 'paidAt' | 'method'>
+
+export type InvoicePaymentState = 'unpaid' | 'partial' | 'paid'
+export type InvoicePaymentSummary = {
+  state: InvoicePaymentState
+  paidTotalCents: number
+  balanceDueCents: number
+  paidAt?: string
+}
+
+export function paymentMethodLabel(method: PaymentMethod | '') {
+  return method ? PAYMENT_METHODS[method] : ''
+}
+
+export function invoicePaymentSummary(
+  invoice: Pick<Invoice | PublicInvoice, 'amountCents' | 'payments'>,
+): InvoicePaymentSummary {
+  if (invoice.payments.length === 0) {
+    return {
+      state: 'unpaid',
+      paidTotalCents: 0,
+      balanceDueCents: invoice.amountCents,
+    }
+  }
+  const paidTotalCents = invoice.payments.reduce((sum, p) => sum + p.amountCents, 0)
+  const balanceDueCents = Math.max(0, invoice.amountCents - paidTotalCents)
+  if (balanceDueCents === 0) {
+    let paidAt = invoice.payments[0].paidAt
+    for (const p of invoice.payments) if (p.paidAt > paidAt) paidAt = p.paidAt
+    return { state: 'paid', paidTotalCents, balanceDueCents: 0, paidAt }
+  }
+  return { state: 'partial', paidTotalCents, balanceDueCents }
+}
 
 export type InvoiceLineItem = {
   id: string
@@ -188,13 +249,15 @@ export function resolveInvoiceDesign<T extends Invoice | PublicInvoice>(invoice:
 
 export function invoiceDisplayStatus(invoice: Invoice | PublicInvoice, today: string): InvoiceDisplayStatus {
   if (invoice.status === 'draft') return 'draft'
-  if (invoice.paidAt) return 'paid'
+  const summary = invoicePaymentSummary(invoice)
+  if (summary.state === 'paid') return 'paid'
   if (invoice.design.dueDate && invoice.design.dueDate < today) return 'overdue'
+  if (summary.state === 'partial') return 'partial'
   return 'sentAt' in invoice && invoice.sentAt ? 'sent' : 'issued'
 }
 
 export function invoiceDueNote(invoice: Invoice | PublicInvoice, today: string) {
-  if (invoice.paidAt) return 'Paid'
+  if (invoicePaymentSummary(invoice).state === 'paid') return 'Paid'
   if (!invoice.design.dueDate) return ''
   const days = daysBetweenIso(today, invoice.design.dueDate)
   if (days === 0) return 'Due today'

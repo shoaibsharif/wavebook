@@ -34,8 +34,12 @@ function ReportTable({ report }: { report: BusinessReport }) {
             <tr key={row.key}>
               {columns.map(({ label, align }, i) => (
                 <td key={label} data-align={align}>
-                  {row.href && label === 'Invoice #' ? (
-                    <Link className="text-link" to="/invoices/$invoiceId" params={{ invoiceId: row.key }}>
+                  {row.invoiceId && label === 'Invoice #' ? (
+                    <Link
+                      className="text-link"
+                      to="/invoices/$invoiceId"
+                      params={{ invoiceId: row.invoiceId }}
+                    >
                       {row.cells[i]}
                     </Link>
                   ) : (

@@ -120,6 +120,9 @@ function invoiceSummary(invoice: Invoice, today: string) {
     clientId: invoice.clientId,
     issueDate,
     paidAt: invoice.paidAt ?? null,
+    paidTotalCents: invoice.paidTotalCents,
+    balanceDueCents: invoice.balanceDueCents,
+    paymentCount: invoice.payments.length,
     sentAt: invoice.sentAt ?? null,
     activeLink: invoice.activeLink,
     entryCount: entryIds.length,
@@ -200,7 +203,7 @@ export async function tools(request: Request, store: Store, write: boolean) {
       description: 'List invoice summaries by client and display status.',
       inputSchema: {
         clientId: id.optional(),
-        status: z.enum(['all', 'draft', 'issued', 'sent', 'overdue', 'paid']).optional(),
+        status: z.enum(['all', 'draft', 'issued', 'sent', 'partial', 'overdue', 'paid']).optional(),
       },
     },
     ({ clientId, status = 'all' }) =>

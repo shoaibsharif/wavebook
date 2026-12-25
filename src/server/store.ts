@@ -1,5 +1,10 @@
 import { addDaysIso, daysBetweenIso } from '../lib/date-ranges'
-import { buildInitialDesign, computeInvoiceTotals, DEFAULT_BILLING } from '../lib/invoice'
+import {
+  buildInitialDesign,
+  computeInvoiceTotals,
+  DEFAULT_BILLING,
+  invoicePaymentSummary,
+} from '../lib/invoice'
 import { buildTimeInvoiceLines } from '../lib/time'
 import type {
   Action,
@@ -10,6 +15,7 @@ import type {
   Invoice,
   InvoiceDesign,
   InvoiceChange,
+  InvoicePayment,
   Outcome,
   Project,
   PublicInvoice,
@@ -22,9 +28,9 @@ import {
   BACKUP_VERSION,
   InputError,
   MIGRATIONS,
-  backupSchema,
   designSchema,
   parse,
+  parseBackup,
   parseCommand,
   stableStringify,
   type Backup,
@@ -79,31 +85,45 @@ function unclaimed(entry: TimeEntry) {
   if (entry.invoiceId) throw new InputError(`Entry is billed by invoice ${entry.invoiceId}`)
 }
 
+function checkProjectBudget(project: Pick<Project, 'budgetType' | 'budgetValue'>) {
+  if (project.budgetType === 'none') {
+    if (project.budgetValue !== 0)
+      throw new InputError('Budget value must be zero when no budget is configured')
+    return
+  }
+  if (project.budgetValue <= 0) throw new InputError('Budget value must be greater than zero')
+  if (project.budgetType === 'hours' && project.budgetValue > 6_000_000)
+    throw new InputError('Hours budget is too large')
+}
+
 type StoredInvoice = Backup['invoices'][number]
-type InvoiceRow = Omit<StoredInvoice, 'design' | 'entryIds' | 'showHours'> & {
+type InvoiceRow = Omit<StoredInvoice, 'design' | 'entryIds' | 'payments' | 'showHours'> & {
   design: string
   showHours: number
   activeLink: number
 }
 const invoiceQuery = `SELECT i.id, i.revision, i.client_id AS clientId, i.client_name AS client, i.status, i.number,
-  i.issued_at AS issuedAt, i.sent_at AS sentAt, i.paid_at AS paidAt, i.payment_note AS paymentNote,
+  i.issued_at AS issuedAt, i.sent_at AS sentAt,
   i.currency, i.show_hours AS showHours, i.business, i.details, i.design, i.amount_cents AS amountCents,
   EXISTS(SELECT 1 FROM wb_invoice_links l WHERE l.invoice_id=i.id AND l.revoked_at IS NULL) AS activeLink
   FROM wb_invoices i`
 
-function toInvoice(row: InvoiceRow, entryIds: string[]): Invoice {
-  const { number, issuedAt, sentAt, paidAt, paymentNote, ...rest } = row
+function toInvoice(row: InvoiceRow, entryIds: string[], payments: InvoicePayment[]): Invoice {
+  const { number, issuedAt, sentAt, ...rest } = row
+  const summary = invoicePaymentSummary({ amountCents: row.amountCents, payments })
   return {
     ...rest,
     design: JSON.parse(row.design),
     entryIds,
+    payments,
+    paidTotalCents: summary.paidTotalCents,
+    balanceDueCents: summary.balanceDueCents,
     activeLink: !!row.activeLink,
     showHours: !!row.showHours,
     ...(number && { number }),
     ...(issuedAt && { issuedAt }),
     ...(sentAt && { sentAt }),
-    ...(paidAt && { paidAt }),
-    ...(paymentNote && { paymentNote }),
+    ...(summary.paidAt && { paidAt: summary.paidAt }),
   }
 }
 
@@ -202,10 +222,19 @@ export class Store {
 
   private projects(id?: string): Project[] {
     return this.q<Omit<Project, 'archived'> & { archived: number }>(
-      `SELECT id,client_id AS clientId,name,billing_method AS billingMethod,rate_cents AS rateCents,archived
+      `SELECT id,client_id AS clientId,name,billing_method AS billingMethod,rate_cents AS rateCents,
+       budget_type AS budgetType,budget_value AS budgetValue,archived
        FROM wb_projects ${id ? 'WHERE id=?' : 'ORDER BY rowid'}`,
       ...(id ? [id] : []),
     ).map((p) => ({ ...p, archived: !!p.archived }))
+  }
+
+  private payments(invoiceId?: string): InvoicePayment[] {
+    return this.q<InvoicePayment>(
+      `SELECT id, invoice_id AS invoiceId, amount_cents AS amountCents, paid_at AS paidAt, method, note
+       FROM wb_invoice_payments ${invoiceId ? 'WHERE invoice_id=?' : ''} ORDER BY paid_at, rowid`,
+      ...(invoiceId ? [invoiceId] : []),
+    )
   }
 
   private services(id?: string): Service[] {
@@ -245,13 +274,19 @@ export class Store {
       ids.push(entry)
       claims.set(invoice, ids)
     }
+    const payments = new Map<string, InvoicePayment[]>()
+    for (const payment of this.payments()) {
+      const list = payments.get(payment.invoiceId) ?? []
+      list.push(payment)
+      payments.set(payment.invoiceId, list)
+    }
     return {
       clients: this.clients(),
       projects: this.projects(),
       services: this.services(),
       entries: this.entries(),
       invoices: this.q<InvoiceRow>(invoiceQuery + ' ORDER BY i.rowid').map((row) =>
-        toInvoice(row, claims.get(row.id) ?? []),
+        toInvoice(row, claims.get(row.id) ?? [], payments.get(row.id) ?? []),
       ),
       billing: this.billing(),
       timer: this.setting('timer', null),
@@ -268,21 +303,30 @@ export class Store {
       await sha256(token),
     )
     if (!row) return null
-    const { client, number, issuedAt, paidAt, currency, showHours, business, details, design, amountCents } =
-      toInvoice(row, [])
-    // The public contract excludes even the editor's line IDs.
+    const invoice = toInvoice(row, [], this.payments(row.id))
+    // The public contract excludes editor line IDs, payment IDs, and private owner payment notes.
     return {
-      client,
+      client: invoice.client,
       status: 'issued',
-      number: number!,
-      issuedAt: issuedAt!,
-      ...(paidAt && { paidAt }),
-      currency,
-      showHours,
-      business,
-      details,
-      design: { ...design, lineItems: design.lineItems.map(({ id: _id, ...line }) => line) },
-      amountCents,
+      number: invoice.number!,
+      issuedAt: invoice.issuedAt!,
+      ...(invoice.paidAt && { paidAt: invoice.paidAt }),
+      currency: invoice.currency,
+      showHours: invoice.showHours,
+      business: invoice.business,
+      details: invoice.details,
+      design: {
+        ...invoice.design,
+        lineItems: invoice.design.lineItems.map(({ id: _id, ...line }) => line),
+      },
+      amountCents: invoice.amountCents,
+      paidTotalCents: invoice.paidTotalCents,
+      balanceDueCents: invoice.balanceDueCents,
+      payments: invoice.payments.map(({ amountCents, paidAt, method }) => ({
+        amountCents,
+        paidAt,
+        method,
+      })),
       today: this.today(new Date().toISOString()),
     }
   }
@@ -333,14 +377,17 @@ export class Store {
 
   private saveProject(p: Project) {
     this.q(
-      `INSERT INTO wb_projects (id,client_id,name,billing_method,rate_cents,archived)
-      VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET client_id=excluded.client_id,name=excluded.name,
-      billing_method=excluded.billing_method,rate_cents=excluded.rate_cents,archived=excluded.archived`,
+      `INSERT INTO wb_projects (id,client_id,name,billing_method,rate_cents,budget_type,budget_value,archived)
+      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET client_id=excluded.client_id,name=excluded.name,
+      billing_method=excluded.billing_method,rate_cents=excluded.rate_cents,budget_type=excluded.budget_type,
+      budget_value=excluded.budget_value,archived=excluded.archived`,
       p.id,
       p.clientId,
       p.name,
       p.billingMethod,
       p.rateCents,
+      p.budgetType,
+      p.budgetValue,
       +p.archived,
     )
   }
@@ -378,8 +425,8 @@ export class Store {
 
   private insertInvoice(i: StoredInvoice) {
     this.q(
-      `INSERT INTO wb_invoices (id,client_id,client_name,status,number,issued_at,sent_at,paid_at,payment_note,
-      currency,show_hours,business,details,design,amount_cents,revision) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO wb_invoices (id,client_id,client_name,status,number,issued_at,sent_at,
+      currency,show_hours,business,details,design,amount_cents,revision) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       i.id,
       i.clientId,
       i.client,
@@ -387,8 +434,6 @@ export class Store {
       i.number ?? null,
       i.issuedAt ?? null,
       i.sentAt ?? null,
-      i.paidAt ?? null,
-      i.paymentNote ?? '',
       i.currency,
       +i.showHours,
       i.business,
@@ -399,6 +444,16 @@ export class Store {
     )
     for (const entry of i.entryIds)
       this.q('INSERT INTO wb_claims (entry_id,invoice_id) VALUES (?,?)', entry, i.id)
+    for (const payment of i.payments)
+      this.q(
+        'INSERT INTO wb_invoice_payments (id,invoice_id,amount_cents,paid_at,method,note) VALUES (?,?,?,?,?,?)',
+        payment.id,
+        payment.invoiceId,
+        payment.amountCents,
+        payment.paidAt,
+        payment.method,
+        payment.note,
+      )
   }
 
   private checkAssignment({ clientId, projectId, serviceId }: TimeEntry | ActiveTimer) {
@@ -433,8 +488,18 @@ export class Store {
         const current = a.op === 'editProject' ? required(this.projects(a.id)[0], 'Project') : undefined
         const p: Project =
           a.op === 'addProject'
-            ? { id: newId(), billingMethod: 'client_rate', rateCents: 0, archived: false, ...a }
+            ? {
+                id: newId(),
+                billingMethod: 'client_rate',
+                rateCents: 0,
+                budgetType: 'none',
+                budgetValue: 0,
+                archived: false,
+                ...a,
+              }
             : { ...current!, ...a }
+        if (p.budgetType === 'none' && a.budgetValue === undefined) p.budgetValue = 0
+        checkProjectBudget(p)
         required(this.clients(p.clientId)[0], 'Client')
         if (
           current &&
@@ -577,6 +642,7 @@ export class Store {
       design,
       amountCents: checkedAmount(design),
       entryIds,
+      payments: [],
     })
     return { id }
   }
@@ -601,20 +667,36 @@ export class Store {
   }
 
   private changeInvoice(a: InvoiceChange, minted?: Minted): Outcome {
-    const { id } = a
+    const now = new Date().toISOString()
+    if (a.op === 'deletePayment') {
+      const payment = required(
+        this.one<InvoicePayment>(
+          `SELECT id, invoice_id AS invoiceId, amount_cents AS amountCents, paid_at AS paidAt, method, note
+           FROM wb_invoice_payments WHERE id=?`,
+          a.id,
+        ),
+        'Payment',
+      )
+      if (a.invoiceId && payment.invoiceId !== a.invoiceId)
+        throw new InputError('Payment does not belong to this invoice')
+      this.q('DELETE FROM wb_invoice_payments WHERE id=?', payment.id)
+      this.q('UPDATE wb_invoices SET revision=revision+1 WHERE id=?', payment.invoiceId)
+      return { id: payment.id }
+    }
+    const id = a.op === 'recordPayment' ? a.invoiceId : a.id
     const invoice = toInvoice(
       required(this.one<InvoiceRow>(invoiceQuery + ' WHERE i.id=?', id), 'Invoice'),
       [],
+      this.payments(id),
     )
-    const now = new Date().toISOString()
     if (a.op === 'discardInvoice') {
       checkRevision(invoice, a.expectedRevision)
-      // ON DELETE CASCADE releases claimed time and removes share links in this transaction.
+      // ON DELETE CASCADE releases claimed time, removes share links, and deletes payments in this transaction.
       this.q('DELETE FROM wb_invoices WHERE id=?', id)
       return { id }
     }
     if (a.op === 'editDraft') {
-      if (invoice.status !== 'draft' && (invoice.sentAt || invoice.paidAt))
+      if (invoice.status !== 'draft' && (invoice.sentAt || invoice.payments.length > 0))
         throw new InputError('Sent or paid invoices cannot be edited')
       checkRevision(invoice, a.expectedRevision)
       const design = parse(designSchema, { ...invoice.design, ...a.design }, 'invoice design')
@@ -658,17 +740,30 @@ export class Store {
     }
     if (invoice.status !== 'issued') throw new InputError('An issued invoice is required')
     switch (a.op) {
-      case 'markPaid':
+      case 'recordPayment': {
+        const summary = invoicePaymentSummary(invoice)
+        if (summary.state === 'paid') throw new InputError('Invoice is already paid in full')
+        const amountCents = a.amountCents ?? summary.balanceDueCents
+        if (invoice.amountCents === 0) {
+          if (amountCents !== 0) throw new InputError('Payment amount cannot exceed the remaining balance')
+        } else {
+          if (amountCents <= 0) throw new InputError('Payment amount must be greater than zero')
+          if (amountCents > summary.balanceDueCents)
+            throw new InputError('Payment amount cannot exceed the remaining balance')
+        }
+        const paymentId = newId()
         this.q(
-          'UPDATE wb_invoices SET paid_at=?,payment_note=?,revision=revision+1 WHERE id=?',
-          a.paidAt ?? invoice.paidAt ?? this.today(now),
-          a.paymentNote ?? invoice.paymentNote ?? '',
+          'INSERT INTO wb_invoice_payments (id,invoice_id,amount_cents,paid_at,method,note) VALUES (?,?,?,?,?,?)',
+          paymentId,
           id,
+          amountCents,
+          a.paidAt ?? this.today(now),
+          a.method ?? '',
+          a.note ?? '',
         )
-        break
-      case 'markUnpaid':
-        this.q(`UPDATE wb_invoices SET paid_at=NULL,payment_note='',revision=revision+1 WHERE id=?`, id)
-        break
+        this.q('UPDATE wb_invoices SET revision=revision+1 WHERE id=?', id)
+        return { id: paymentId }
+      }
       case 'invoiceRevoke':
       case 'invoiceLink':
         this.q('UPDATE wb_invoice_links SET revoked_at=? WHERE invoice_id=? AND revoked_at IS NULL', now, id)
@@ -701,12 +796,20 @@ export class Store {
       version: BACKUP_VERSION,
       invoiceSeq: this.meta('invoiceSeq'),
       ...state,
-      invoices: state.invoices.map(({ activeLink: _activeLink, ...invoice }) => invoice),
+      invoices: state.invoices.map(
+        ({
+          activeLink: _activeLink,
+          paidAt: _paidAt,
+          paidTotalCents: _paidTotalCents,
+          balanceDueCents: _balanceDueCents,
+          ...invoice
+        }) => invoice,
+      ),
     }
   }
 
   restore(data: unknown) {
-    const backup = parse(backupSchema, data, 'backup')
+    const backup = parseBackup(data)
     verifyBackup(backup)
     this.storage.transactionSync(() => {
       for (const table of [
@@ -715,6 +818,7 @@ export class Store {
         'wb_services',
         'wb_time_entries',
         'wb_invoices',
+        'wb_invoice_payments',
         'wb_settings',
         'wb_receipts',
         'wb_meta',
@@ -748,6 +852,10 @@ function verifyBackup(b: Backup) {
       'id',
     )
   unique(
+    b.invoices.flatMap((i) => i.payments.map((p) => p.id)),
+    'payment id',
+  )
+  unique(
     b.projects.map((p) => p.clientId + '/' + p.name),
     'project name',
   )
@@ -755,7 +863,10 @@ function verifyBackup(b: Backup) {
   const services = new Set(b.services.map((s) => s.id))
   const projects = new Map(b.projects.map((p) => [p.id, p.clientId]))
   const entries = new Map(b.entries.map((e) => [e.id, e]))
-  for (const project of b.projects) if (!clients.has(project.clientId)) fail('unknown project client')
+  for (const project of b.projects) {
+    if (!clients.has(project.clientId)) fail('unknown project client')
+    checkProjectBudget(project)
+  }
   for (const item of [...b.entries, b.timer]) {
     if (!item) continue
     if (item.clientId && !clients.has(item.clientId)) fail('unknown client')
@@ -768,14 +879,24 @@ function verifyBackup(b: Backup) {
   for (const i of b.invoices) {
     if (i.clientId && !clients.has(i.clientId)) fail('unknown invoice client')
     if (i.status === 'draft') {
-      if (i.number || i.issuedAt || i.sentAt || i.paidAt || i.paymentNote)
-        fail('unexpected draft status fields')
+      if (i.number || i.issuedAt || i.sentAt || i.payments.length > 0) fail('unexpected draft status fields')
     } else {
       if (!i.number || !i.issuedAt) fail('missing invoice number or issue date')
       if (numbers.has(i.number)) fail('duplicate invoice number')
       numbers.add(i.number)
     }
     if (checkedAmount(i.design) !== i.amountCents) fail('incorrect invoice amount')
+    let paidSum = 0
+    for (const payment of i.payments) {
+      if (payment.invoiceId !== i.id) fail('mismatched payment invoice')
+      if (i.amountCents === 0) {
+        if (payment.amountCents !== 0 || i.payments.length > 1) fail('invalid payment amount')
+      } else if (payment.amountCents <= 0) {
+        fail('invalid payment amount')
+      }
+      paidSum += payment.amountCents
+    }
+    if (paidSum > i.amountCents) fail('payments exceed invoice amount')
     for (const id of i.entryIds) {
       if (claims.has(id)) fail('duplicate claim')
       const e = entries.get(id)

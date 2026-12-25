@@ -36,12 +36,24 @@ const client = z.strictObject({
   paymentTermsDays: terms.nullable(),
   archived,
 })
-const project = z.strictObject({
+const budgetType = z.enum(['none', 'hours', 'amount'])
+const budgetValue = integer.max(100_000_000_000)
+const legacyProject = z.strictObject({
   clientId: id,
   name,
   billingMethod: z.enum(['client_rate', 'project_rate', 'service_rate', 'flat_rate']),
   rateCents,
   archived,
+})
+const project = legacyProject.extend({ budgetType, budgetValue })
+const paymentMethod = z.enum(['', 'bank_transfer', 'card', 'check', 'cash', 'other'])
+const invoicePayment = z.strictObject({
+  id,
+  invoiceId: id,
+  amountCents: integer,
+  paidAt: date,
+  method: paymentMethod,
+  note: text,
 })
 const service = z.strictObject({ name, rateCents, billable, archived })
 const assignment = {
@@ -185,12 +197,32 @@ const actionSchema = z.discriminatedUnion('op', [
     id,
     expectedRevision: revision.optional(),
   }),
-  z.strictObject({ op: z.literal('markPaid'), id, paidAt: date.optional(), paymentNote: text.optional() }),
-  z.strictObject({ op: z.enum(['markSent', 'markUnpaid', 'invoiceLink', 'invoiceRevoke']), id }),
+  z.strictObject({
+    op: z.literal('recordPayment'),
+    invoiceId: id,
+    amountCents: integer.optional(),
+    paidAt: date.optional(),
+    method: paymentMethod.optional(),
+    note: text.optional(),
+  }),
+  z.strictObject({ op: z.literal('deletePayment'), id, invoiceId: id.optional() }),
+  z.strictObject({ op: z.enum(['markSent', 'invoiceLink', 'invoiceRevoke']), id }),
 ])
 
 export const BACKUP_FORMAT = 'wavebook.backup'
-export const BACKUP_VERSION = 3
+export const BACKUP_VERSION = 4
+const backupInvoiceBase = invoiceFields.extend({
+  id,
+  revision,
+  clientId: id.nullable(),
+  status: z.enum(['draft', 'issued']),
+  number: z.string().trim().min(1).max(100).optional(),
+  issuedAt: timestamp.optional(),
+  sentAt: timestamp.optional(),
+  design: designSchema,
+  amountCents: integer,
+  entryIds: z.array(id),
+})
 export const backupSchema = z.strictObject({
   format: z.literal(BACKUP_FORMAT),
   version: z.literal(BACKUP_VERSION),
@@ -202,24 +234,58 @@ export const backupSchema = z.strictObject({
   entries: z.array(entry.extend({ id, revision, invoiceId: id.nullable() })),
   timer,
   billing,
+  invoices: z.array(backupInvoiceBase.extend({ payments: z.array(invoicePayment) })),
+})
+const backupV3Schema = z.strictObject({
+  format: z.literal(BACKUP_FORMAT),
+  version: z.literal(3),
+  revision: integer,
+  invoiceSeq: integer,
+  clients: z.array(client.extend({ id })),
+  projects: z.array(legacyProject.extend({ id })),
+  services: z.array(service.extend({ id })),
+  entries: z.array(entry.extend({ id, revision, invoiceId: id.nullable() })),
+  timer,
+  billing,
   invoices: z.array(
-    invoiceFields.extend({
-      id,
-      revision,
-      clientId: id.nullable(),
-      status: z.enum(['draft', 'issued']),
-      number: z.string().trim().min(1).max(100).optional(),
-      issuedAt: timestamp.optional(),
-      sentAt: timestamp.optional(),
+    backupInvoiceBase.extend({
       paidAt: z.union([date, timestamp]).optional(),
       paymentNote: text.optional(),
-      design: designSchema,
-      amountCents: integer,
-      entryIds: z.array(id),
     }),
   ),
 })
+export const backupInputSchema = z.discriminatedUnion('version', [backupSchema, backupV3Schema])
 export type Backup = z.infer<typeof backupSchema>
+
+export function parseBackup(value: unknown): Backup {
+  const raw = parse(backupInputSchema, value, 'backup')
+  if (raw.version === BACKUP_VERSION) return raw
+  return {
+    ...raw,
+    version: BACKUP_VERSION,
+    projects: raw.projects.map((p) => ({ ...p, budgetType: 'none', budgetValue: 0 })),
+    invoices: raw.invoices.map(({ paidAt, paymentNote, ...inv }, index) => {
+      if (inv.status === 'draft' && (paidAt || paymentNote))
+        throw new InputError('Invalid backup: unexpected draft status fields')
+      return {
+        ...inv,
+        payments:
+          inv.status === 'issued' && paidAt
+            ? [
+                {
+                  id: `pm_${index + 1}_${inv.id.slice(0, 80)}`,
+                  invoiceId: inv.id,
+                  amountCents: inv.amountCents,
+                  paidAt: paidAt.slice(0, 10),
+                  method: '',
+                  note: paymentNote ?? '',
+                },
+              ]
+            : [],
+      }
+    }),
+  }
+}
 export function parse<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
   const r = schema.safeParse(value)
   if (r.success) return r.data
@@ -318,6 +384,25 @@ export const MIGRATIONS: string[][] = [
     `DROP TABLE wb_claims_tmp`,
     `CREATE TABLE wb_invoice_links (id TEXT PRIMARY KEY, invoice_id TEXT NOT NULL REFERENCES wb_invoices(id) ON DELETE CASCADE, digest TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT)`,
     `CREATE UNIQUE INDEX wb_invoice_active_link ON wb_invoice_links (invoice_id) WHERE revoked_at IS NULL`,
+  ],
+  [
+    `CREATE TABLE wb_invoice_payments (
+      id TEXT PRIMARY KEY,
+      invoice_id TEXT NOT NULL REFERENCES wb_invoices(id) ON DELETE CASCADE,
+      amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+      paid_at TEXT NOT NULL,
+      method TEXT NOT NULL DEFAULT '' CHECK (method IN ('','bank_transfer','card','check','cash','other')),
+      note TEXT NOT NULL DEFAULT '')`,
+    `CREATE INDEX wb_invoice_payments_invoice ON wb_invoice_payments (invoice_id, paid_at)`,
+    `INSERT INTO wb_invoice_payments (id, invoice_id, amount_cents, paid_at, method, note)
+      SELECT 'pm_' || rowid || '_' || substr(id, 1, 80), id, amount_cents, substr(paid_at, 1, 10), '', payment_note
+      FROM wb_invoices
+      WHERE status = 'issued' AND paid_at IS NOT NULL AND paid_at <> ''
+      ORDER BY rowid`,
+    `ALTER TABLE wb_invoices DROP COLUMN paid_at`,
+    `ALTER TABLE wb_invoices DROP COLUMN payment_note`,
+    `ALTER TABLE wb_projects ADD COLUMN budget_type TEXT NOT NULL DEFAULT 'none' CHECK (budget_type IN ('none','hours','amount'))`,
+    `ALTER TABLE wb_projects ADD COLUMN budget_value INTEGER NOT NULL DEFAULT 0 CHECK (budget_value >= 0)`,
   ],
 ]
 /** Deterministic JSON with sorted keys, used as the request fingerprint. */

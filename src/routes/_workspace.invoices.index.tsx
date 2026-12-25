@@ -8,6 +8,7 @@ const statuses = {
   outstanding: 'Outstanding',
   issued: 'Issued',
   sent: 'Sent',
+  partial: 'Partially paid',
   overdue: 'Overdue',
   paid: 'Paid',
 }

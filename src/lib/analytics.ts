@@ -1,5 +1,11 @@
 import { daysBetweenIso } from './date-ranges'
-import { computeInvoiceTotals, invoiceDisplayStatus } from './invoice'
+import {
+  computeInvoiceTotals,
+  INVOICE_STATUS_LABELS,
+  invoiceDisplayStatus,
+  invoicePaymentSummary,
+  paymentMethodLabel,
+} from './invoice'
 import { entryBillableCents, formatHMM, resolveEntryRate } from './time'
 import type { Client, Invoice, Workspace } from './types'
 
@@ -44,11 +50,7 @@ export const REPORT_CATALOG = [
 
 export const invoiceStatuses = {
   all: 'All statuses',
-  draft: 'Draft',
-  issued: 'Issued',
-  sent: 'Sent',
-  overdue: 'Overdue',
-  paid: 'Paid',
+  ...INVOICE_STATUS_LABELS,
   outstanding: 'Outstanding',
 }
 export const billingStatuses = {
@@ -68,7 +70,7 @@ export type BusinessReportFilters = {
   billingStatus?: string
   q?: string
 }
-export type BusinessReportRow = { key: string; cells: string[]; href?: string }
+export type BusinessReportRow = { key: string; cells: string[]; href?: string; invoiceId?: string }
 export type BusinessReport = {
   kind: BusinessReportKind
   title: string
@@ -89,9 +91,10 @@ const issueDate = (invoice: Invoice) => invoice.design.issueDate || invoice.issu
 const invoiceNumber = (invoice: Invoice) => invoice.number || invoice.design.customNumber || 'Draft'
 const clientName = (invoice: Invoice) => invoice.client || invoice.design.billTo.split('\n')[0] || 'No client'
 const clientKey = (invoice: Invoice) => invoice.clientId ?? 'standalone:' + clientName(invoice)
-const linkedRow = (invoice: Invoice, cells: string[]) => ({
-  key: invoice.id,
+const linkedRow = (invoice: Invoice, cells: string[], key = invoice.id): BusinessReportRow => ({
+  key,
   href: '/invoices/' + invoice.id,
+  invoiceId: invoice.id,
   cells,
 })
 
@@ -116,13 +119,12 @@ function revenue(invoices: Invoice[], money: Money): Table {
   for (const invoice of invoices) {
     const key = clientKey(invoice)
     const group = groups.get(key) ?? { name: clientName(invoice), count: 0, billed: 0, paid: 0 }
+    const { paidTotalCents } = invoicePaymentSummary(invoice)
     group.count++
     group.billed += invoice.amountCents
     billed += invoice.amountCents
-    if (invoice.paidAt) {
-      group.paid += invoice.amountCents
-      paid += invoice.amountCents
-    }
+    group.paid += paidTotalCents
+    paid += paidTotalCents
     groups.set(key, group)
   }
   const cells = (name: string, count: number, total: number, collected: number) => [
@@ -155,7 +157,8 @@ function invoiceDetails(invoices: Invoice[], money: Money, today: string, status
   const rows: BusinessReportRow[] = []
   for (const invoice of invoices) {
     const display = invoiceDisplayStatus(invoice, today)
-    const unpaid = invoice.status === 'issued' && !invoice.paidAt
+    const summary = invoicePaymentSummary(invoice)
+    const unpaid = invoice.status === 'issued' && summary.balanceDueCents > 0
     if (status === 'outstanding' ? !unpaid : status !== 'all' && status !== display) continue
     const d = invoice.design
     const totals = computeInvoiceTotals(d.lineItems, d.discount, d.tax)
@@ -163,8 +166,8 @@ function invoiceDetails(invoices: Invoice[], money: Money, today: string, status
     discount += totals.discountCents
     tax += totals.taxCents
     total += invoice.amountCents
-    if (invoice.paidAt) paid += invoice.amountCents
-    if (unpaid) outstanding += invoice.amountCents
+    paid += summary.paidTotalCents
+    if (invoice.status === 'issued') outstanding += summary.balanceDueCents
     rows.push(
       linkedRow(invoice, [
         invoiceNumber(invoice),
@@ -176,7 +179,9 @@ function invoiceDetails(invoices: Invoice[], money: Money, today: string, status
         money(totals.discountCents),
         money(totals.taxCents),
         money(invoice.amountCents),
-        invoice.paidAt?.slice(0, 10) ?? '',
+        money(summary.paidTotalCents),
+        invoice.status === 'issued' ? money(summary.balanceDueCents) : '—',
+        summary.paidAt?.slice(0, 10) ?? '',
       ]),
     )
   }
@@ -191,6 +196,8 @@ function invoiceDetails(invoices: Invoice[], money: Money, today: string, status
       right('Discount'),
       right('Tax'),
       right('Total'),
+      right('Paid'),
+      right('Balance'),
       left('Paid date'),
     ],
     summary: [
@@ -200,7 +207,20 @@ function invoiceDetails(invoices: Invoice[], money: Money, today: string, status
       metric('Outstanding', money(outstanding)),
     ],
     rows,
-    totalsRow: ['Total', '', '', '', '', money(subtotal), money(discount), money(tax), money(total), ''],
+    totalsRow: [
+      'Total',
+      '',
+      '',
+      '',
+      '',
+      money(subtotal),
+      money(discount),
+      money(tax),
+      money(total),
+      money(paid),
+      money(outstanding),
+      '',
+    ],
   }
 }
 
@@ -208,15 +228,16 @@ function aging(invoices: Invoice[], money: Money, asOf: string): Table {
   const groups = new Map<string, { name: string; amounts: number[] }>()
   const totals = [0, 0, 0, 0, 0, 0]
   for (const invoice of invoices) {
-    if (invoice.paidAt) continue
+    const { balanceDueCents } = invoicePaymentSummary(invoice)
+    if (balanceDueCents <= 0) continue
     const key = clientKey(invoice)
     const group = groups.get(key) ?? { name: clientName(invoice), amounts: [0, 0, 0, 0, 0, 0] }
     const due = invoice.design.dueDate
     const days = due ? daysBetweenIso(due, asOf) : 0
     const bucket = days <= 0 ? 0 : Math.min(4, Math.ceil(days / 30))
     for (const amounts of [group.amounts, totals]) {
-      amounts[bucket] += invoice.amountCents
-      amounts[5] += invoice.amountCents
+      amounts[bucket] += balanceDueCents
+      amounts[5] += balanceDueCents
     }
     groups.set(key, group)
   }
@@ -240,21 +261,46 @@ function aging(invoices: Invoice[], money: Money, asOf: string): Table {
   }
 }
 
-function payments(invoices: Invoice[], money: Money): Table {
-  const total = invoices.reduce((sum, i) => sum + i.amountCents, 0)
+function payments(
+  invoices: Invoice[],
+  money: Money,
+  filters: BusinessReportFilters,
+  matches: (...values: string[]) => boolean,
+): Table {
+  const items: { date: string; amountCents: number; row: BusinessReportRow }[] = []
+  let total = 0
+  for (const invoice of invoices) {
+    const number = invoiceNumber(invoice)
+    const client = clientName(invoice)
+    for (const payment of invoice.payments) {
+      const date = payment.paidAt.slice(0, 10)
+      const method = paymentMethodLabel(payment.method)
+      if (!inRange(date, filters) || !matches(client, number, method, payment.note)) continue
+      total += payment.amountCents
+      items.push({
+        date,
+        amountCents: payment.amountCents,
+        row: linkedRow(
+          invoice,
+          [date, number, client, method, payment.note, money(payment.amountCents)],
+          payment.id,
+        ),
+      })
+    }
+  }
+  items.sort((a, b) => a.date.localeCompare(b.date))
   return {
-    columns: [left('Paid date'), left('Invoice #'), left('Client'), left('Payment note'), right('Amount')],
-    summary: [metric('Total collected', money(total)), metric('Payments', invoices.length)],
-    rows: invoices.map((i) =>
-      linkedRow(i, [
-        i.paidAt!.slice(0, 10),
-        invoiceNumber(i),
-        clientName(i),
-        i.paymentNote ?? '',
-        money(i.amountCents),
-      ]),
-    ),
-    totalsRow: ['Total', '', '', '', money(total)],
+    columns: [
+      left('Paid date'),
+      left('Invoice #'),
+      left('Client'),
+      left('Method'),
+      left('Payment note'),
+      right('Amount'),
+    ],
+    summary: [metric('Total collected', money(total)), metric('Payments', items.length)],
+    rows: items.map((item) => item.row),
+    totalsRow: ['Total', '', '', '', '', money(total)],
   }
 }
 
@@ -402,13 +448,11 @@ export function buildBusinessReport(
   const invoices = state.invoices.filter((i) => {
     if (i.currency !== currency || (filters.clientId && filters.clientId !== i.clientId)) return false
     if (kind !== 'invoice-details' && i.status !== 'issued') return false
-    if (kind === 'payments-collected') {
-      if (!i.paidAt || !inRange(i.paidAt.slice(0, 10), filters)) return false
-    } else if (kind !== 'accounts-aging' && !inRange(issueDate(i), filters)) return false
+    if (kind === 'payments-collected') return i.payments.length > 0
+    if (kind !== 'accounts-aging' && !inRange(issueDate(i), filters)) return false
     return matches(
       clientName(i),
       invoiceNumber(i),
-      kind === 'payments-collected' ? (i.paymentNote ?? '') : '',
       ...(kind === 'tax-summary' ? [i.design.tax.label, i.design.tax.taxNumber] : []),
     )
   })
@@ -420,7 +464,7 @@ export function buildBusinessReport(
     case 'accounts-aging':
       return { ...base, ...aging(invoices, money, asOf) }
     case 'payments-collected':
-      return { ...base, ...payments(invoices, money) }
+      return { ...base, ...payments(invoices, money, filters, matches) }
     case 'tax-summary':
       return { ...base, ...taxSummary(invoices, money) }
   }

@@ -9,7 +9,7 @@ import {
   type PDFPage,
   type RGB,
 } from 'pdf-lib'
-import { computeLineCents, money } from '../invoice'
+import { computeLineCents, INVOICE_STATUS_LABELS, money } from '../invoice'
 import {
   accentInk,
   hexToRgb,
@@ -209,8 +209,14 @@ export async function drawInvoice(
     const status = layout.status
     ensure(20)
     const color =
-      status === 'paid' ? rgb(0.05, 0.39, 0.26) : status === 'overdue' ? rgb(0.65, 0.17, 0.15) : muted
-    const label = lines(status[0].toUpperCase() + status.slice(1), 90, 9, true, color)[0]
+      status === 'paid'
+        ? rgb(0.05, 0.39, 0.26)
+        : status === 'overdue'
+          ? rgb(0.65, 0.17, 0.15)
+          : status === 'partial'
+            ? rgb(0.08, 0.31, 0.62)
+            : muted
+    const label = lines(INVOICE_STATUS_LABELS[status], 120, 9, true, color)[0]
     write(lines('Status', 100, 9, false, muted)[0], right - 232)
     const x = right - label.width - 14
     const fill = tintRgb(color)
@@ -225,7 +231,10 @@ export async function drawInvoice(
     ...lines(label, 162, 9, true, heading),
     ...lines(value, 162),
   ])
-  const amount = [...lines(layout.amountLabel, 168, 9, true, heading), ...lines(layout.total, 168, 19, true)]
+  const amount = [
+    ...lines(layout.amountLabel, 168, 9, true, heading),
+    ...lines(layout.amountValue, 168, 19, true),
+  ]
   ensure(54)
   for (let i = 0; i < Math.max(amount.length, ...addresses.map((a) => a.length)); i++) {
     const height = i >= 1 && i < amount.length - 1 ? 24 : 15
@@ -282,7 +291,7 @@ export async function drawInvoice(
     ]
     const count = Math.max(...cells.map((c) => c.length))
     const last = index === d.lineItems.length - 1
-    const keepWithTotal = last ? 46 + layout.adjustments.length * 18 : 0
+    const keepWithTotal = last ? 46 + (layout.adjustments.length + layout.afterTotal.length) * 18 : 0
     if (index && y - bottom < Math.min(count * 14 + 12, 54) + keepWithTotal) {
       newPage()
       tableHeader()
@@ -301,7 +310,7 @@ export async function drawInvoice(
     rule(classic ? heading : hairline)
   }
   y -= 10
-  ensure(36 + layout.adjustments.length * 18)
+  ensure(36 + (layout.adjustments.length + layout.afterTotal.length) * 18)
   for (const [label, value] of layout.adjustments) {
     const keys = lines(label, 164, 10, false, muted)
     const values = lines(value, 127)
@@ -329,6 +338,37 @@ export async function drawInvoice(
     y -= 18
   }
   y -= 7
+  if (layout.afterTotal.length) {
+    y -= 4
+    for (const [label, value] of layout.afterTotal) {
+      const aKeys = lines(label, 164, 10, false, muted)
+      const aValues = lines(value, 127)
+      for (let i = 0; i < Math.max(aKeys.length, aValues.length); i++) {
+        ensure(16)
+        write(aKeys[i], right - 310)
+        write(aValues[i], right - 7, true)
+        y -= 16
+      }
+      y -= 2
+    }
+  }
+  if (layout.payments.length) {
+    y -= 18
+    ensure(34)
+    block(lines('Payments', available, 9, true, heading))
+    for (const payment of layout.payments) {
+      const description = [payment.date, payment.method].filter(Boolean).join(' · ')
+      const leftLines = lines(description, available - 140, 10, false, muted)
+      const rightLines = lines(payment.amount, 120, 10, true, ink)
+      const rows = Math.max(leftLines.length, rightLines.length)
+      for (let i = 0; i < rows; i++) {
+        ensure(16)
+        write(leftLines[i], left)
+        write(rightLines[i], right, true)
+        y -= 15
+      }
+    }
+  }
   for (const [label, value] of layout.sections) {
     y -= 18
     ensure(29)

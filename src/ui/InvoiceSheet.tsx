@@ -1,7 +1,7 @@
 import type { CSSProperties, ReactNode } from 'react'
 import { Download } from 'lucide-react'
 import { Button } from '@ui-sdk/react/button'
-import { computeLineCents, money, type InvoiceDisplayStatus } from '../lib/invoice'
+import { computeLineCents, INVOICE_STATUS_LABELS, money, type InvoiceDisplayStatus } from '../lib/invoice'
 import {
   accentInk,
   invoiceColumns,
@@ -49,7 +49,7 @@ export function DownloadInvoice({
 }
 
 export function StatusBadge({ status }: { status: InvoiceDisplayStatus }) {
-  return <span className={'badge invoice-status ' + status}>{status[0].toUpperCase() + status.slice(1)}</span>
+  return <span className={'badge invoice-status ' + status}>{INVOICE_STATUS_LABELS[status]}</span>
 }
 
 export function Paper({ invoice, children }: { invoice: DocumentInvoice; children: ReactNode }) {
@@ -91,6 +91,12 @@ export function PaperTotals({
         {label ?? <span>{layout.totalLabel}</span>}
         <strong>{layout.total}</strong>
       </div>
+      {layout.afterTotal.map(([key, value], index) => (
+        <div key={'after-' + index} className="paper-after-total">
+          <span>{key}</span>
+          <span>{value}</span>
+        </div>
+      ))}
     </div>
   )
 }
@@ -135,7 +141,7 @@ export function InvoiceSheet({ invoice, today }: Props) {
         ))}
         <div className="paper-amount">
           <div className="paper-label">{layout.amountLabel}</div>
-          <strong>{layout.total}</strong>
+          <strong>{layout.amountValue}</strong>
         </div>
       </div>
       <table className="paper-lines">
@@ -170,6 +176,19 @@ export function InvoiceSheet({ invoice, today }: Props) {
         </tbody>
       </table>
       <PaperTotals layout={layout} />
+      {layout.payments.length > 0 && (
+        <section className="paper-payments">
+          <div className="paper-label">Payments</div>
+          <div className="paper-payment-list">
+            {layout.payments.map((payment, index) => (
+              <div key={index} className="paper-payment-row">
+                <span>{[payment.date, payment.method].filter(Boolean).join(' · ')}</span>
+                <strong>{payment.amount}</strong>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
       {layout.sections.map(([key, value], index) => (
         <section key={index}>
           <div className="paper-label">{key}</div>

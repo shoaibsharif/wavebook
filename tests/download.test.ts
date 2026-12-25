@@ -21,6 +21,9 @@ const shared: PublicInvoice = {
   details: 'Pay by ACH',
   design,
   amountCents: 15000,
+  paidTotalCents: 0,
+  balanceDueCents: 15000,
+  payments: [],
 }
 
 async function render(invoice: Invoice | PublicInvoice | BusinessReport) {
@@ -58,7 +61,7 @@ async function render(invoice: Invoice | PublicInvoice | BusinessReport) {
   }
 }
 
-test('internal invoice prints client-facing fields and labels with no branding or private notes', async () => {
+test('internal invoice prints client-facing fields and labels with no branding, payment block when unpaid, or private notes', async () => {
   const invoice: Invoice = {
     ...shared,
     design: { ...design, totalLabel: 'Balance', notes: 'Much appreciated', footer: 'Northwind LLC' },
@@ -66,7 +69,7 @@ test('internal invoice prints client-facing fields and labels with no branding o
     revision: 1,
     clientId: 'private',
     entryIds: ['private'],
-    paymentNote: 'private',
+    payments: [],
     activeLink: true,
   }
   const { text, pages } = await render(invoice)
@@ -85,6 +88,7 @@ test('internal invoice prints client-facing fields and labels with no branding o
     'Northwind LLC',
   ])
     assert(text.includes(needle), needle)
+  assert.doesNotMatch(text, /Amount Paid|Balance Due|Payments/)
 })
 
 test('public invoice hides hours and rate when disabled, including on continuation pages', async () => {
@@ -138,6 +142,9 @@ test('modern PDF embeds a PNG and renders a discounted, taxed and paid invoice',
     ...shared,
     paidAt: today,
     amountCents: 14614,
+    paidTotalCents: 14614,
+    balanceDueCents: 0,
+    payments: [{ amountCents: 14614, paidAt: today, method: 'bank_transfer' }],
     design: {
       ...design,
       template: 'modern',
@@ -161,9 +168,48 @@ test('modern PDF embeds a PNG and renders a discounted, taxed and paid invoice',
     'OR-12345',
     '$11.14',
     'Total paid $146.14',
+    'Balance Due $0.00',
+    'Payments',
+    `${today} · Bank transfer $146.14`,
   ])
     assert(text.includes(needle), needle)
   assert.doesNotMatch(text, /Amount Due/)
+})
+
+test('partially paid invoice PDF shows Amount Paid, Balance Due, and payment history without private notes', async () => {
+  const invoice: Invoice = {
+    ...shared,
+    design,
+    id: 'private',
+    revision: 2,
+    clientId: 'private',
+    entryIds: [],
+    activeLink: true,
+    paidTotalCents: 5000,
+    balanceDueCents: 10000,
+    payments: [
+      {
+        id: 'private-pay',
+        invoiceId: 'private',
+        amountCents: 5000,
+        paidAt: today,
+        method: 'bank_transfer',
+        note: 'private owner deposit note',
+      },
+    ],
+  }
+  const { text } = await render(invoice)
+  for (const needle of [
+    'Partially paid',
+    'Balance Due (USD)',
+    'Total $150.00',
+    'Amount Paid −$50.00',
+    'Balance Due $100.00',
+    'Payments',
+    `${today} · Bank transfer $50.00`,
+  ])
+    assert(text.includes(needle), needle)
+  assert.doesNotMatch(text, /private owner deposit note|private-pay/)
 })
 
 for (const font of ['serif', 'mono'] as const) {

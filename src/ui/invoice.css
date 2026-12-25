@@ -58,6 +58,12 @@
   background: #fff2cc;
   color: #815309;
 }
+.invoice-status.partial,
+.invoice-lock.partial,
+.public-invoice-banner.partial {
+  background: #e4f1ff;
+  color: #164e8c;
+}
 .invoice-status.paid,
 .invoice-kpis .paid .row span,
 .invoice-lock.paid,
@@ -378,6 +384,48 @@
   background: var(--accent);
   border-color: var(--accent);
   color: var(--on-accent);
+}
+.paper-after-total {
+  margin-top: 2px;
+  font-size: 14px;
+}
+.paper-payment-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.paper-payment-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--paper-muted);
+}
+.paper-payment-row strong {
+  color: var(--paper-ink);
+}
+.payment-ledger {
+  gap: 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.payment-ledger-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.payment-ledger-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.payment-ledger-row .invoice-delete {
+  color: #a62b29;
+  flex-shrink: 0;
 }
 .invoice-paper section {
   margin-top: 26px;

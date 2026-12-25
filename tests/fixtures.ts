@@ -17,6 +17,8 @@ export const project: Project = {
   clientId: client.id,
   rateCents: 7000,
   billingMethod: 'service_rate',
+  budgetType: 'none',
+  budgetValue: 0,
   archived: false,
 }
 export const service: Service = { id: 's', name: 'Design', rateCents: 8000, billable: true, archived: false }

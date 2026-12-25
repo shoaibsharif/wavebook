@@ -7,9 +7,11 @@ import {
   computeLineCents,
   invoiceDisplayStatus,
   invoiceDueNote,
+  invoicePaymentSummary,
   isValidLogoDataUrl,
   money,
   monthLabel,
+  paymentMethodLabel,
   resolveInvoiceDesign,
 } from '../src/lib/invoice'
 import type { Invoice } from '../src/lib/types'
@@ -30,6 +32,9 @@ const invoice: Invoice = {
   details: '',
   design,
   amountCents: 15000,
+  paidTotalCents: 0,
+  balanceDueCents: 15000,
+  payments: [],
   entryIds: [],
 }
 test('initial design copies billing defaults and client terms including due on receipt', () => {
@@ -90,17 +95,50 @@ test('discount precedes tax, each rounds once, fixed cents cannot exceed subtota
   )
 })
 
-test('display states prioritize paid, overdue, sent and issued with inclusive due date', () => {
+test('display states prioritize paid, overdue, partial, sent and issued with inclusive due date', () => {
   const issued: Invoice = { ...invoice, status: 'issued', issuedAt: today + 'T12:00:00Z', number: 'INV-1' }
   const sent = { ...issued, sentAt: issued.issuedAt }
-  const paid = { ...sent, paidAt: sent.sentAt }
+  const partial: Invoice = {
+    ...sent,
+    paidTotalCents: 5000,
+    balanceDueCents: 10000,
+    payments: [
+      { id: 'p1', invoiceId: 'i', amountCents: 5000, paidAt: today, method: 'bank_transfer', note: '' },
+    ],
+  }
+  const paid: Invoice = {
+    ...sent,
+    paidAt: '2024-02-28',
+    paidTotalCents: 15000,
+    balanceDueCents: 0,
+    payments: [
+      { id: 'p1', invoiceId: 'i', amountCents: 5000, paidAt: today, method: 'bank_transfer', note: '' },
+      { id: 'p2', invoiceId: 'i', amountCents: 10000, paidAt: '2024-02-28', method: 'card', note: '' },
+    ],
+  }
   assert.equal(invoiceDisplayStatus(invoice, '2024-03-01'), 'draft')
   assert.equal(invoiceDisplayStatus(issued, today), 'issued')
   assert.equal(invoiceDisplayStatus(sent, design.dueDate), 'sent')
+  assert.equal(invoiceDisplayStatus(partial, today), 'partial')
+  assert.equal(invoiceDisplayStatus(partial, design.dueDate), 'partial')
+  assert.equal(invoiceDisplayStatus(partial, '2024-03-01'), 'overdue')
   assert.equal(invoiceDisplayStatus(sent, '2024-03-01'), 'overdue')
   assert.equal(invoiceDisplayStatus(paid, '2024-03-01'), 'paid')
+  assert.deepEqual(invoicePaymentSummary(partial), {
+    state: 'partial',
+    paidTotalCents: 5000,
+    balanceDueCents: 10000,
+  })
+  assert.deepEqual(invoicePaymentSummary(paid), {
+    state: 'paid',
+    paidTotalCents: 15000,
+    balanceDueCents: 0,
+    paidAt: '2024-02-28',
+  })
+  assert.equal(paymentMethodLabel('bank_transfer'), 'Bank transfer')
+  assert.equal(paymentMethodLabel(''), '')
   assert.equal(invoiceDueNote(sent, today), 'Due in 7 days')
-  assert.equal(invoiceDueNote(sent, design.dueDate), 'Due today')
+  assert.equal(invoiceDueNote(partial, design.dueDate), 'Due today')
   assert.equal(invoiceDueNote(sent, '2024-03-01'), '1 day overdue')
   assert.equal(invoiceDueNote(paid, '2024-03-01'), 'Paid')
 })

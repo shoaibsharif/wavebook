@@ -1,7 +1,23 @@
-import type { BillingProfile, InvoiceDesign, InvoiceLineItem } from './invoice'
+import type {
+  BillingProfile,
+  InvoiceDesign,
+  InvoiceLineItem,
+  InvoicePayment,
+  PaymentMethod,
+  PublicInvoicePayment,
+} from './invoice'
 import type { BillingMethod, TimeInvoiceFormat } from './time'
-export type { BillingProfile, InvoiceDesign, InvoiceLineItem } from './invoice'
+export type {
+  BillingProfile,
+  InvoiceDesign,
+  InvoiceLineItem,
+  InvoicePayment,
+  PaymentMethod,
+  PublicInvoicePayment,
+} from './invoice'
 export type { BillingMethod, TimeInvoiceFormat } from './time'
+
+export type ProjectBudgetType = 'none' | 'hours' | 'amount'
 
 export type Client = {
   id: string
@@ -19,6 +35,8 @@ export type Project = {
   name: string
   billingMethod: BillingMethod
   rateCents: number
+  budgetType: ProjectBudgetType
+  budgetValue: number
   archived: boolean
 }
 export type Service = {
@@ -57,7 +75,6 @@ export type Invoice = {
   issuedAt?: string
   sentAt?: string
   paidAt?: string
-  paymentNote?: string
   activeLink: boolean
   currency: string
   showHours: boolean
@@ -65,17 +82,29 @@ export type Invoice = {
   details: string
   design: InvoiceDesign
   amountCents: number
+  paidTotalCents: number
+  balanceDueCents: number
+  payments: InvoicePayment[]
   entryIds: string[]
 }
 
 export type PublicInvoice = Pick<
   Invoice,
-  'client' | 'paidAt' | 'currency' | 'showHours' | 'business' | 'details' | 'amountCents'
+  | 'client'
+  | 'paidAt'
+  | 'currency'
+  | 'showHours'
+  | 'business'
+  | 'details'
+  | 'amountCents'
+  | 'paidTotalCents'
+  | 'balanceDueCents'
 > & {
   status: 'issued'
   number: string
   issuedAt: string
   today: string
+  payments: PublicInvoicePayment[]
   design: Omit<InvoiceDesign, 'lineItems'> & { lineItems: Omit<InvoiceLineItem, 'id'>[] }
 }
 
@@ -122,8 +151,16 @@ export type Action =
 export type InvoiceChange =
   | ({ op: 'editDraft'; id: string; expectedRevision: number } & InvoiceFields)
   | { op: 'discardInvoice' | 'issueInvoice'; id: string; expectedRevision?: number }
-  | { op: 'markPaid'; id: string; paidAt?: string; paymentNote?: string }
-  | { op: 'markSent' | 'markUnpaid' | 'invoiceLink' | 'invoiceRevoke'; id: string }
+  | {
+      op: 'recordPayment'
+      invoiceId: string
+      amountCents?: number
+      paidAt?: string
+      method?: PaymentMethod | ''
+      note?: string
+    }
+  | { op: 'deletePayment'; id: string; invoiceId?: string }
+  | { op: 'markSent' | 'invoiceLink' | 'invoiceRevoke'; id: string }
 
 export type Outcome = { id: string; token?: string }
 export type Command = Action & { requestId: string }

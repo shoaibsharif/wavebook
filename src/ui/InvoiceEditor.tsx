@@ -20,10 +20,13 @@ import {
   computeLineCents,
   invoiceDisplayStatus,
   invoiceDueNote,
+  invoicePaymentSummary,
   isValidLogoDataUrl,
   money,
+  PAYMENT_METHODS,
+  paymentMethodLabel,
 } from '../lib/invoice'
-import type { Invoice, InvoiceDesign, InvoiceLineItem } from '../lib/types'
+import type { Invoice, InvoiceDesign, InvoiceLineItem, InvoicePayment, PaymentMethod } from '../lib/types'
 import { Modal } from './Account'
 import { DownloadInvoice, InvoiceSheet, Paper, PaperTotals, StatusBadge } from './InvoiceSheet'
 import { Checkbox, CopyLink, useTask } from './shared'
@@ -553,6 +556,20 @@ function InvoiceHeading({ invoice, children }: { invoice: Invoice; children: Rea
   const {
     status: { today },
   } = useWorkspace()
+  const summary = invoicePaymentSummary(invoice)
+  const due = invoiceDueNote(invoice, today)
+  const subtitle =
+    summary.state === 'paid'
+      ? 'Paid ' + summary.paidAt!.slice(0, 10)
+      : summary.state === 'partial'
+        ? [
+            money(summary.paidTotalCents, invoice.currency) + ' paid',
+            money(summary.balanceDueCents, invoice.currency) + ' due',
+            due,
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : due
   return (
     <div className="page-head invoice-header">
       <div>
@@ -560,9 +577,7 @@ function InvoiceHeading({ invoice, children }: { invoice: Invoice; children: Rea
           <h1>{invoice.number ? 'Invoice ' + invoice.number : 'Draft invoice'}</h1>
           <StatusBadge status={invoiceDisplayStatus(invoice, today)} />
         </div>
-        <div className="small">
-          {invoice.paidAt ? 'Paid ' + invoice.paidAt.slice(0, 10) : invoiceDueNote(invoice, today)}
-        </div>
+        <div className="small">{subtitle}</div>
       </div>
       <div className="row actions wrap">{children}</div>
     </div>
@@ -593,11 +608,19 @@ function deletePrompt(invoice: Invoice): Question {
     }
   }
   const label = invoice.number ? `invoice ${invoice.number}` : 'this invoice'
-  if (invoice.paidAt || invoice.sentAt) {
-    const state = invoice.paidAt ? 'paid' : 'sent'
+  if (invoice.payments.length > 0 || invoice.sentAt) {
+    const state = invoice.paidAt
+      ? 'marked paid'
+      : invoice.payments.length > 0
+        ? 'recorded payments'
+        : 'marked sent'
+    const lead =
+      invoice.payments.length > 0 && !invoice.paidAt
+        ? `This invoice has ${state}.`
+        : `This invoice has already been ${state}.`
     return {
       action: 'Delete invoice',
-      description: `This invoice has already been marked ${state}. Deleting ${label} permanently removes it, revokes any active share link, and releases any billed time entries. This cannot be undone.`,
+      description: `${lead} Deleting ${label} permanently removes it, removes any recorded payments, revokes any active share link, and releases any billed time entries. This cannot be undone.`,
     }
   }
   return {
@@ -627,7 +650,7 @@ function Editor({ invoice, onDone }: { invoice: Invoice; onDone?: () => void }) 
   const { id, revision, currency, showHours, business, details, design: d } = current
   const { totalCents: amountCents, subtotalCents } = computeInvoiceTotals(d.lineItems, d.discount, d.tax)
   const tooLarge = !Number.isSafeInteger(amountCents) || !Number.isSafeInteger(subtotalCents)
-  const live = { ...current, amountCents }
+  const live = { ...current, amountCents, paidTotalCents: 0, balanceDueCents: amountCents, payments: [] }
   useBlocker({
     disabled: !draft,
     shouldBlockFn: async () =>
@@ -802,48 +825,90 @@ function Editor({ invoice, onDone }: { invoice: Invoice; onDone?: () => void }) 
   )
 }
 
-function Payment({ id, close }: { id: string; close: () => void }) {
+const methodOptions: Record<PaymentMethod | '', string> = {
+  '': 'Not specified',
+  ...PAYMENT_METHODS,
+}
+
+function RecordPaymentModal({ invoice, close }: { invoice: Invoice; close: () => void }) {
   const {
     run,
     status: { today },
   } = useWorkspace()
+  const [amount, setAmount] = useState((invoice.balanceDueCents / 100).toFixed(2))
   const [paidAt, setPaidAt] = useState(today)
-  const [paymentNote, setNote] = useState('')
+  const [method, setMethod] = useState<PaymentMethod | ''>('')
+  const [note, setNote] = useState('')
   const { busy, act, error } = useTask()
+  const parsed = /^(?:\d+|\d*\.\d{1,2})$/.test(amount.trim()) ? Math.round(Number(amount) * 100) : NaN
+  const validAmount =
+    Number.isSafeInteger(parsed) &&
+    (invoice.amountCents === 0 ? parsed === 0 : parsed > 0 && parsed <= invoice.balanceDueCents)
   return (
-    <Modal title="Mark as paid" onClose={close}>
+    <Modal title="Record payment" onClose={close}>
       <form
         className="stack"
         onSubmit={(e) => {
           e.preventDefault()
+          if (!validAmount) return
           act(async () => {
-            await run({ op: 'markPaid', id, paidAt, paymentNote: paymentNote.trim() })
+            await run({
+              op: 'recordPayment',
+              invoiceId: invoice.id,
+              amountCents: parsed,
+              paidAt,
+              method,
+              note: note.trim(),
+            })
             close()
           })
         }}
       >
         <label>
-          Paid date
+          Amount ({invoice.currency})
+          <Input
+            className="field"
+            inputMode="decimal"
+            required
+            aria-invalid={!validAmount}
+            value={amount}
+            onValueChange={setAmount}
+          />
+        </label>
+        <p className="small">
+          Remaining balance: {money(invoice.balanceDueCents, invoice.currency)}. Enter a smaller amount for a
+          partial payment or deposit.
+        </p>
+        {!validAmount && (
+          <p className="warning" role="alert">
+            {invoice.amountCents === 0
+              ? 'Enter 0.00 to record payment on a zero-balance invoice.'
+              : `Enter an amount up to ${money(invoice.balanceDueCents, invoice.currency)}.`}
+          </p>
+        )}
+        <label>
+          Payment date
           <Input className="field" type="date" required value={paidAt} onValueChange={setPaidAt} />
         </label>
+        <SelectField label="Method" value={method} options={methodOptions} onChange={setMethod} />
         <label>
           Payment note
           <Input
             className="field"
             maxLength={10000}
-            placeholder="ACH transfer"
-            value={paymentNote}
+            placeholder="ACH transfer, check #, deposit…"
+            value={note}
             onValueChange={setNote}
           />
         </label>
         <p className="small">Optional. Only you can see this note.</p>
         {error}
         <div className="row between">
-          <Button className="btn" onClick={close}>
+          <Button type="button" className="btn" onClick={close}>
             Cancel
           </Button>
-          <Button type="submit" className="btn primary" disabled={busy}>
-            Mark as paid
+          <Button type="submit" className="btn primary" disabled={busy || !validAmount}>
+            Record payment
           </Button>
         </div>
       </form>
@@ -918,20 +983,28 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
   const { busy, act, error } = useTask()
   const [ask, confirmation] = useConfirmation()
   const [payment, setPayment] = useState(false)
-  const { id, revision, paidAt, paymentNote, sentAt, entryIds } = invoice
-  const canEdit = !sentAt && !paidAt
+  const { id, revision, sentAt, entryIds, payments, currency } = invoice
+  const summary = invoicePaymentSummary(invoice)
+  const isPaid = summary.state === 'paid'
+  const isPartial = summary.state === 'partial'
+  const canEdit = !sentAt && payments.length === 0
   const status = invoiceDisplayStatus(invoice, today)
-  const note = paidAt
-    ? 'Paid ' + paidAt.slice(0, 10) + (paymentNote ? ' · ' + paymentNote : '')
-    : invoiceDueNote(invoice, today)
-  async function unpaid() {
+  const dueNote = invoiceDueNote(invoice, today)
+  const lockDetail = isPaid
+    ? 'Paid ' + summary.paidAt!.slice(0, 10)
+    : isPartial
+      ? `${money(summary.paidTotalCents, currency)} paid · ${money(summary.balanceDueCents, currency)} due`
+      : dueNote
+  async function reversePayment(entry: InvoicePayment) {
+    const label = `${money(entry.amountCents, currency)} on ${entry.paidAt.slice(0, 10)}`
     if (
       await ask({
-        action: 'Mark as unpaid',
-        description: 'This will remove the payment date and note and return the balance to outstanding.',
+        action: 'Remove payment',
+        description: `This will remove the payment of ${label} and update the invoice balance.`,
       })
-    )
-      await run({ op: 'markUnpaid', id })
+    ) {
+      await run({ op: 'deletePayment', id: entry.id, invoiceId: id })
+    }
   }
   async function remove() {
     if (await ask(deletePrompt(invoice))) {
@@ -939,11 +1012,7 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
       await navigate({ to: '/invoices' })
     }
   }
-  const actions = paidAt ? (
-    <Button className="btn" disabled={busy} onClick={() => act(unpaid)}>
-      Mark as unpaid
-    </Button>
-  ) : (
+  const actions = !isPaid && (
     <>
       {!sentAt && (
         <Button className="btn" disabled={busy} onClick={() => act(() => run({ op: 'markSent', id }))}>
@@ -951,7 +1020,7 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
         </Button>
       )}
       <Button className="btn primary" disabled={busy} onClick={() => setPayment(true)}>
-        Mark as paid
+        Record payment
       </Button>
     </>
   )
@@ -980,12 +1049,14 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
         ) : (
           <>
             <LockKeyhole size={16} />
-            {paidAt
+            {isPaid
               ? 'Paid and locked. Sent and paid invoices cannot be edited.'
-              : 'Sent and locked. Only unsent invoices can be edited.'}
+              : sentAt
+                ? 'Sent and locked. Only unsent invoices without payments can be edited.'
+                : 'Payments recorded and locked. Reverse payments to edit this invoice.'}
           </>
         )}
-        {(status === 'overdue' || paidAt) && <strong>{note}</strong>}
+        {(status === 'overdue' || isPaid || isPartial) && <strong>{lockDetail}</strong>}
       </div>
       <div className="invoice-grid">
         <InvoiceSheet invoice={invoice} today={today} />
@@ -994,9 +1065,48 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
             <h3>Status &amp; payment</h3>
             <div className="row wrap">
               <StatusBadge status={status} />
-              {note}
+              <span>{isPaid ? 'Paid ' + summary.paidAt!.slice(0, 10) : dueNote}</span>
             </div>
-            <div className="row wrap actions">{actions}</div>
+            {payments.length > 0 && (
+              <div className="payment-ledger stack">
+                <div className="payment-ledger-summary">
+                  <div className="row between">
+                    <span className="small">Paid</span>
+                    <strong>{money(summary.paidTotalCents, currency)}</strong>
+                  </div>
+                  {summary.balanceDueCents > 0 && (
+                    <div className="row between">
+                      <span className="small">Balance due</span>
+                      <strong>{money(summary.balanceDueCents, currency)}</strong>
+                    </div>
+                  )}
+                </div>
+                {payments.map((entry) => {
+                  const meta = [entry.paidAt.slice(0, 10), paymentMethodLabel(entry.method)]
+                    .filter(Boolean)
+                    .join(' · ')
+                  return (
+                    <div key={entry.id} className="payment-ledger-row">
+                      <div>
+                        <strong>{money(entry.amountCents, currency)}</strong>
+                        <div className="small">{meta}</div>
+                        {entry.note && <div className="small">{entry.note}</div>}
+                      </div>
+                      <Button
+                        className="icon invoice-delete"
+                        disabled={busy}
+                        aria-label={`Remove payment of ${money(entry.amountCents, currency)} on ${entry.paidAt.slice(0, 10)}`}
+                        title="Remove payment"
+                        onClick={() => act(() => reversePayment(entry))}
+                      >
+                        <Trash2 size={15} />
+                      </Button>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+            {actions && <div className="row wrap actions">{actions}</div>}
           </section>
           <ShareInvoice invoice={invoice} />
           {entryIds.length > 0 && (
@@ -1013,7 +1123,7 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
         </aside>
       </div>
       {confirmation}
-      {payment && <Payment id={id} close={() => setPayment(false)} />}
+      {payment && <RecordPaymentModal invoice={invoice} close={() => setPayment(false)} />}
     </>
   )
 }
@@ -1022,7 +1132,8 @@ export function InvoiceEditor({ invoiceId }: { invoiceId: string }) {
   const { state } = useWorkspace()
   const [editingId, setEditingId] = useState<string>()
   const invoice = state.invoices.find((i) => i.id === invoiceId)
-  const canEdit = !!invoice && (invoice.status === 'draft' || (!invoice.sentAt && !invoice.paidAt))
+  const canEdit =
+    !!invoice && (invoice.status === 'draft' || (!invoice.sentAt && invoice.payments.length === 0))
   const editing = !!invoice && (invoice.status === 'draft' || (canEdit && editingId === invoice.id))
   return (
     <div className="invoice-editor">

@@ -1,5 +1,11 @@
 import type { Invoice, PublicInvoice } from '../types'
-import { computeInvoiceTotals, invoiceDisplayStatus, money } from '../invoice'
+import {
+  computeInvoiceTotals,
+  invoiceDisplayStatus,
+  invoicePaymentSummary,
+  money,
+  paymentMethodLabel,
+} from '../invoice'
 
 export type DocumentInvoice = Invoice | PublicInvoice
 
@@ -25,10 +31,12 @@ export function invoiceColumns(showHours: boolean) {
 
 // Use the same visible fields and integer-cent breakdown on paper and in the PDF.
 export function invoiceLayout(invoice: DocumentInvoice, today: string) {
-  const { design: d, currency, paidAt } = invoice
+  const { design: d, currency } = invoice
   const amount = (cents: number) => money(cents, currency)
   const { discount, tax } = d
   const totals = computeInvoiceTotals(d.lineItems, discount, tax)
+  const summary = invoicePaymentSummary(invoice)
+  const hasPayments = invoice.payments.length > 0
   const adjustments: [string, string][] = []
   if ((discount.type !== 'none' && discount.value) || tax.rate)
     adjustments.push(['Subtotal', amount(totals.subtotalCents)])
@@ -42,6 +50,11 @@ export function invoiceLayout(invoice: DocumentInvoice, today: string) {
       tax.label + ' (' + tax.rate + '%)' + (tax.taxNumber.trim() ? '\n' + tax.taxNumber : ''),
       amount(totals.taxCents),
     ])
+  if (summary.state === 'partial') {
+    adjustments.push([d.totalLabel || 'Total', amount(invoice.amountCents)])
+    adjustments.push(['Amount Paid', '−' + amount(summary.paidTotalCents)])
+  }
+  const afterTotal: [string, string][] = summary.state === 'paid' ? [['Balance Due', amount(0)]] : []
   const status = invoiceDisplayStatus(invoice, today)
   const metadata = [
     ['Invoice no.', invoice.number || d.customNumber],
@@ -49,6 +62,18 @@ export function invoiceLayout(invoice: DocumentInvoice, today: string) {
     ['Due date', d.dueDate],
     ['PO #', d.poNumber],
   ].filter(([, value]) => value.trim())
+  const amountLabel =
+    (summary.state === 'paid' ? 'Amount Paid' : summary.state === 'partial' ? 'Balance Due' : 'Amount Due') +
+    ' (' +
+    currency +
+    ')'
+  const amountValue = amount(
+    summary.state === 'paid'
+      ? summary.paidTotalCents
+      : summary.state === 'partial'
+        ? summary.balanceDueCents
+        : invoice.amountCents,
+  )
   return {
     title: d.title,
     status: status === 'sent' || status === 'issued' ? null : status,
@@ -57,10 +82,20 @@ export function invoiceLayout(invoice: DocumentInvoice, today: string) {
       [d.fromLabel, invoice.business],
       [d.billToLabel, d.billTo],
     ].filter(([, value]) => value.trim()),
-    amountLabel: (paidAt ? 'Amount Paid' : 'Amount Due') + ' (' + currency + ')',
-    totalLabel: paidAt ? 'Total paid' : d.totalLabel,
-    total: amount(invoice.amountCents),
+    amountLabel,
+    amountValue,
+    totalLabel:
+      summary.state === 'paid' ? 'Total paid' : summary.state === 'partial' ? 'Balance Due' : d.totalLabel,
+    total: amount(summary.state === 'partial' ? summary.balanceDueCents : invoice.amountCents),
     adjustments,
+    afterTotal,
+    payments: hasPayments
+      ? invoice.payments.map((p) => ({
+          date: p.paidAt.slice(0, 10),
+          method: paymentMethodLabel(p.method),
+          amount: amount(p.amountCents),
+        }))
+      : [],
     sections: [
       [d.detailsLabel, invoice.details],
       [d.notesLabel, d.notes],

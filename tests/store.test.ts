@@ -83,13 +83,15 @@ test('upgrades populated v1 with foreign keys enabled, retaining claims, snapsho
   `)
   const store = new Store(storage)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
-  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 2)
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 3)
   const state = store.read()
   assert.equal(state.revision, 17)
   assert.equal(state.services.length, 0)
   assert.equal(state.clients[0].email, '')
   assert.equal(state.clients[0].paymentTermsDays, null)
   assert.equal(state.projects[0].billingMethod, 'client_rate')
+  assert.equal(state.projects[0].budgetType, 'none')
+  assert.equal(state.projects[0].budgetValue, 0)
   assert.deepEqual(state.entries[0], {
     id: 'e',
     date: '2026-01-10',
@@ -111,6 +113,9 @@ test('upgrades populated v1 with foreign keys enabled, retaining claims, snapsho
   assert.equal(invoice.showHours, false)
   assert.equal(invoice.number, 'INV-0009')
   assert.equal(invoice.amountCents, 10499)
+  assert.equal(invoice.paidTotalCents, 0)
+  assert.equal(invoice.balanceDueCents, 10499)
+  assert.deepEqual(invoice.payments, [])
   assert.equal(invoice.design.lineItems.length, 1)
   assert.equal(invoice.design.lineItems[0].minutes, 81)
   assert.equal(invoice.design.lineItems[0].amountOverrideCents, 10499)
@@ -136,6 +141,101 @@ test('upgrades populated v1 with foreign keys enabled, retaining claims, snapsho
   ]) {
     assert.equal(db.prepare('SELECT name FROM sqlite_master WHERE name=?').get(table), undefined)
   }
+})
+
+test('upgrades v2 paid invoices into payments ledger while preserving paid dates and notes', () => {
+  const storage = memoryStorage()
+  const { db } = storage
+  db.exec(
+    'PRAGMA foreign_keys=ON; CREATE TABLE wb_schema (version INTEGER NOT NULL); INSERT INTO wb_schema VALUES(2)',
+  )
+  for (const stmt of MIGRATIONS[0]) db.exec(stmt)
+  for (const stmt of MIGRATIONS[1]) db.exec(stmt)
+  const design = JSON.stringify({
+    template: 'plain',
+    font: 'sans',
+    accent: '#1e293b',
+    headerStyle: 'plain',
+    logoDataUrl: '',
+    title: 'Invoice',
+    subtitle: '',
+    businessName: '',
+    fromLabel: 'From',
+    billToLabel: 'Bill to',
+    billTo: 'Studio',
+    customNumber: '',
+    poNumber: '',
+    issueDate: '2026-01-10',
+    dueDate: '2026-01-24',
+    showUnit: true,
+    columnLabels: { description: 'Description', quantity: 'Quantity', rate: 'Rate', amount: 'Amount' },
+    lineItems: [line],
+    discount: { type: 'none', value: 0, label: 'Discount' },
+    tax: { rate: 0, label: 'Tax', taxNumber: '' },
+    detailsLabel: 'Payment details',
+    notesLabel: 'Notes',
+    notes: '',
+    totalLabel: 'Total',
+    footer: '',
+  })
+  db.prepare(
+    `INSERT INTO wb_invoices (id,client_id,client_name,status,number,issued_at,sent_at,paid_at,payment_note,currency,show_hours,business,details,design,amount_cents,revision)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(
+    'inv-legacy-paid',
+    null,
+    'Studio',
+    'issued',
+    'INV-0001',
+    '2026-01-10T00:00:00Z',
+    '2026-01-10T01:00:00Z',
+    '2026-01-20T14:30:00Z',
+    'Legacy wire',
+    'USD',
+    1,
+    '',
+    '',
+    design,
+    15000,
+    3,
+  )
+  db.prepare(
+    `INSERT INTO wb_invoices (id,client_id,client_name,status,number,issued_at,sent_at,paid_at,payment_note,currency,show_hours,business,details,design,amount_cents,revision)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(
+    'inv-legacy-open',
+    null,
+    'Studio',
+    'issued',
+    'INV-0002',
+    '2026-01-11T00:00:00Z',
+    null,
+    null,
+    '',
+    'USD',
+    1,
+    '',
+    '',
+    design,
+    15000,
+    1,
+  )
+  const store = new Store(storage)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+  assert.equal(db.prepare('SELECT version FROM wb_schema').get()?.version, 3)
+  const [paidInv, openInv] = store.read().invoices
+  assert.equal(paidInv.paidAt, '2026-01-20')
+  assert.equal(paidInv.paidTotalCents, 15000)
+  assert.equal(paidInv.balanceDueCents, 0)
+  assert.equal(paidInv.payments.length, 1)
+  assert.equal(paidInv.payments[0].amountCents, 15000)
+  assert.equal(paidInv.payments[0].paidAt, '2026-01-20')
+  assert.equal(paidInv.payments[0].method, '')
+  assert.equal(paidInv.payments[0].note, 'Legacy wire')
+  assert.equal(openInv.paidAt, undefined)
+  assert.equal(openInv.paidTotalCents, 0)
+  assert.equal(openInv.balanceDueCents, 15000)
+  assert.deepEqual(openInv.payments, [])
 })
 
 test('failed migration rolls back the complete transaction with the original version', () => {
@@ -406,12 +506,13 @@ test('numbering trims custom numbers, skips collisions and keeps its sequence ac
   assert.equal(restored.read().invoices[1].number, 'ABC-0003')
 })
 
-test('issued-only payment and link actions rotate secrets and redact every nested ID', async () => {
+test('issued-only payment ledger and link actions rotate secrets and redact private details', async () => {
   const { run, store, storage, log, clientId } = await setup()
   const entryId = await log()
   const { id } = await run({ op: 'draftInvoice', clientId, entryIds: [entryId] })
-  for (const op of ['markSent', 'markPaid', 'markUnpaid', 'invoiceLink', 'invoiceRevoke'] as const)
+  for (const op of ['markSent', 'invoiceLink', 'invoiceRevoke'] as const)
     await rejects(run({ op, id }), /issued/)
+  await rejects(run({ op: 'recordPayment', invoiceId: id }), /issued/)
   await run({ op: 'issueInvoice', id })
   await run({ op: 'markSent', id })
   const sentAt = store.read().invoices[0].sentAt
@@ -425,24 +526,85 @@ test('issued-only payment and link actions rotate secrets and redact every neste
   assert.match(String(digest), /^[0-9a-f]{64}$/)
   for (const bad of ['', token + '!', token.slice(0, -1), 'a'.repeat(43)])
     assert.equal(await store.publicInvoice(bad), null)
-  await run({ op: 'markPaid', id, paymentNote: 'bank reference' })
+
+  // Partial payment / deposit
+  const { id: p1 } = await run({
+    op: 'recordPayment',
+    invoiceId: id,
+    amountCents: 3000,
+    paidAt: '2026-12-02',
+    method: 'bank_transfer',
+    note: 'deposit bank reference',
+  })
+  const partialInv = store.read().invoices[0]
+  assert.equal(partialInv.paidTotalCents, 3000)
+  assert.equal(partialInv.balanceDueCents, 6000)
+  assert.equal(partialInv.paidAt, undefined)
+  assert.equal(partialInv.payments.length, 1)
+  await rejects(
+    run({ op: 'recordPayment', invoiceId: id, amountCents: 6001 }),
+    /cannot exceed the remaining balance/,
+  )
+  await rejects(run({ op: 'recordPayment', invoiceId: id, amountCents: 0 }), /greater than zero/)
+  const sharedPartial = await store.publicInvoice(token)
+  assert.equal(sharedPartial?.paidAt, undefined)
+  assert.equal(sharedPartial?.paidTotalCents, 3000)
+  assert.equal(sharedPartial?.balanceDueCents, 6000)
+  assert.deepEqual(sharedPartial?.payments, [
+    { amountCents: 3000, paidAt: '2026-12-02', method: 'bank_transfer' },
+  ])
+  assert.doesNotMatch(
+    JSON.stringify(sharedPartial),
+    /"(id|invoiceId|revision|clientId|entryIds|sentAt|note|paymentNote|activeLink)":|deposit bank reference/,
+  )
+
+  // Final payment defaults to remaining balance (90% one-click case)
+  const { id: p2 } = await run({
+    op: 'recordPayment',
+    invoiceId: id,
+    paidAt: '2026-12-05',
+    method: 'card',
+    note: 'final settlement',
+  })
+  const paidInv = store.read().invoices[0]
+  assert.equal(paidInv.paidTotalCents, 9000)
+  assert.equal(paidInv.balanceDueCents, 0)
+  assert.equal(paidInv.paidAt, '2026-12-05')
+  assert.equal(paidInv.payments.length, 2)
+  await rejects(run({ op: 'recordPayment', invoiceId: id }), /already paid in full/)
+
   const shared = await store.publicInvoice(token)
-  assert(shared?.paidAt)
+  assert.equal(shared?.paidAt, '2026-12-05')
   assert.equal(shared.amountCents, 9000)
+  assert.equal(shared.paidTotalCents, 9000)
+  assert.equal(shared.balanceDueCents, 0)
+  assert.equal(shared.payments.length, 2)
   assert.equal(shared.design.lineItems[0].title, 'Identity — Design')
   assert.doesNotMatch(
     JSON.stringify(shared),
-    /"(id|revision|clientId|entryIds|sentAt|paymentNote|activeLink)":|bank reference/,
+    /"(id|invoiceId|revision|clientId|entryIds|sentAt|note|paymentNote|activeLink)":|deposit bank reference|final settlement/,
   )
   assert(!JSON.stringify(shared).includes(entryId))
+  assert(!JSON.stringify(shared).includes(p1) && !JSON.stringify(shared).includes(p2))
+
   const backup = JSON.stringify(store.backup())
   assert(!backup.includes(String(digest)) && !backup.includes(token) && !backup.includes('receipts'))
   const restored = new Store(memoryStorage())
   restored.restore(JSON.parse(backup))
   assert.equal(await restored.publicInvoice(token), null)
   assert.equal(restored.read().invoices[0].activeLink, false)
-  await run({ op: 'markUnpaid', id })
-  assert.equal((await store.publicInvoice(token))?.paidAt, undefined)
+  assert.equal(restored.read().invoices[0].payments.length, 2)
+
+  // Reversing the second payment restores partial balance cleanly
+  await run({ op: 'deletePayment', id: p2, invoiceId: id })
+  const afterReverse = await store.publicInvoice(token)
+  assert.equal(afterReverse?.paidAt, undefined)
+  assert.equal(afterReverse?.paidTotalCents, 3000)
+  assert.equal(afterReverse?.balanceDueCents, 6000)
+  await run({ op: 'deletePayment', id: p1, invoiceId: id })
+  assert.equal((await store.publicInvoice(token))?.payments.length, 0)
+  await rejects(run({ op: 'deletePayment', id: p1 }), /Payment not found/)
+
   const next = await run({ op: 'invoiceLink', id })
   assert(next.token && next.token !== token)
   assert.equal(await store.publicInvoice(token), null)
@@ -456,14 +618,17 @@ test('issued-only payment and link actions rotate secrets and redact every neste
   await run({ op: 'discardInvoice', id })
   assert.equal(await store.publicInvoice(finalLink.token), null)
   assert.equal(store.read().entries[0].invoiceId, null)
-  // Marking an unsent invoice paid directly also locks edits.
+  // Recording a payment on an unsent invoice locks edits until reversed.
   const { id: directPaid } = await run({ op: 'draftInvoice', clientId, entryIds: [entryId] })
   await run({ op: 'issueInvoice', id: directPaid })
-  await run({ op: 'markPaid', id: directPaid })
+  const { id: depositId } = await run({ op: 'recordPayment', invoiceId: directPaid, amountCents: 1000 })
   await rejects(run({ op: 'editDraft', id: directPaid, expectedRevision: 3 }), /Sent or paid/)
+  await run({ op: 'deletePayment', id: depositId, invoiceId: directPaid })
+  await run({ op: 'editDraft', id: directPaid, expectedRevision: 4, design: { notes: 'Unlocked again' } })
+  assert.equal(store.read().invoices[0].design.notes, 'Unlocked again')
 })
 
-test('backup v3 restores all records and settings once, rejects bad references, totals and duplicate claims', async () => {
+test('backup v4 restores all records and settings once, rejects bad references, totals, payments and claims', async () => {
   const { store, run, log, clientId, entry, standalone } = await setup()
   await run({
     op: 'setTimer',
@@ -481,16 +646,21 @@ test('backup v3 restores all records and settings once, rejects bad references, 
   await run({ op: 'updateBilling', billing: { defaultNotes: 'Thanks!', weekStart: 1 } })
   const { id } = await run({ op: 'draftInvoice', clientId, entryIds: [await log()] })
   await run({ op: 'issueInvoice', id })
+  await run({ op: 'recordPayment', invoiceId: id, amountCents: 4000, paidAt: '2026-12-03', method: 'check' })
   await run({ op: 'issueInvoice', id: await standalone() })
   const backup = store.backup()
   assert.equal(backup.format, 'wavebook.backup')
-  assert.equal(backup.version, 3)
+  assert.equal(backup.version, 4)
   const mutations: ((b: Backup) => void)[] = [
     (b) => {
       b.clients.push(b.clients[0])
     },
     (b) => {
       b.projects[0].clientId = 'gone'
+    },
+    (b) => {
+      b.projects[0].budgetType = 'hours'
+      b.projects[0].budgetValue = 0
     },
     (b) => {
       b.entries[0].projectId = 'gone'
@@ -509,6 +679,15 @@ test('backup v3 restores all records and settings once, rejects bad references, 
     },
     (b) => {
       b.invoices[0].amountCents++
+    },
+    (b) => {
+      b.invoices[0].payments[0].amountCents = b.invoices[0].amountCents + 1
+    },
+    (b) => {
+      b.invoices[0].payments[0].invoiceId = b.invoices[1].id
+    },
+    (b) => {
+      b.invoices[0].payments.push({ ...b.invoices[0].payments[0] })
     },
     (b) => {
       b.invoices[1].number = b.invoices[0].number
@@ -558,20 +737,45 @@ test('read returns 200 entries and 25 invoices with all 200 claims', async (t) =
   assert.equal(state.invoices.flatMap((i) => i.entryIds).length, 200)
 })
 
-test('payment dates default locally, allow corrections and restore alongside legacy timestamps', async () => {
-  const { store, run, standalone } = await setup()
+test('payment dates default locally, replay idempotently, handle zero-balance invoices and restore v3 backups', async () => {
+  const { store, run, standalone, clientId } = await setup()
   const id = await standalone()
   await run({ op: 'issueInvoice', id })
-  await rejects(run({ op: 'markPaid', id, paidAt: '2026-02-29' }), /paidAt/)
-  await run({ op: 'markPaid', id })
+  await rejects(run({ op: 'recordPayment', invoiceId: id, paidAt: '2026-02-29' }), /paidAt/)
+  const p = await run({ op: 'recordPayment', invoiceId: id }, 'pay-once')
+  assert.deepEqual(await run({ op: 'recordPayment', invoiceId: id }, 'pay-once'), p)
   assert.equal(store.read().invoices[0].paidAt, new Date().toISOString().slice(0, 10))
-  await run({ op: 'markPaid', id, paidAt: '2026-02-28', paymentNote: 'ACH transfer' })
-  await run({ op: 'markPaid', id })
-  const backup = store.backup()
+  assert.equal(store.read().invoices[0].payments.length, 1)
+
+  // Zero-balance invoice can be marked paid via a single $0 ledger entry.
+  const zeroId = (
+    await run({
+      op: 'draftInvoice',
+      clientId,
+      design: { lineItems: [{ ...line, rateCents: 0 }] },
+    })
+  ).id
+  await run({ op: 'issueInvoice', id: zeroId })
+  await run({ op: 'recordPayment', invoiceId: zeroId, paidAt: '2026-02-28', note: 'Complimentary' })
+  assert.equal(store.read().invoices[1].paidAt, '2026-02-28')
+  await rejects(run({ op: 'recordPayment', invoiceId: zeroId }), /already paid in full/)
+
+  // Legacy backup v3 restores cleanly into v4 payments ledger and default project budgets.
+  const v4 = store.backup()
+  const v3 = {
+    ...v4,
+    version: 3,
+    projects: v4.projects.map(({ budgetType: _bt, budgetValue: _bv, ...p }) => p),
+    invoices: v4.invoices.map(({ payments: _payments, ...inv }, idx) => ({
+      ...inv,
+      ...(idx === 0 ? { paidAt: '2026-02-28T12:00:00Z', paymentNote: 'ACH transfer' } : {}),
+    })),
+  }
   const restored = new Store(memoryStorage())
-  restored.restore(backup)
+  restored.restore(v3)
   assert.equal(restored.read().invoices[0].paidAt, '2026-02-28')
-  assert.equal(restored.read().invoices[0].paymentNote, 'ACH transfer')
-  backup.invoices[0].paidAt = '2026-02-28T12:00:00Z'
-  new Store(memoryStorage()).restore(backup)
+  assert.equal(restored.read().invoices[0].payments[0].note, 'ACH transfer')
+  assert.equal(restored.read().invoices[0].payments[0].amountCents, 15000)
+  assert.equal(restored.read().projects[0].budgetType, 'none')
+  assert.equal(restored.read().projects[0].budgetValue, 0)
 })

@@ -7,8 +7,8 @@ import {
 } from '../src/lib/analytics'
 import { addDaysIso } from '../src/lib/date-ranges'
 import { businessReportCsv } from '../src/lib/download'
-import { buildInitialDesign, computeInvoiceTotals } from '../src/lib/invoice'
-import type { Workspace, Invoice } from '../src/lib/types'
+import { buildInitialDesign, computeInvoiceTotals, invoicePaymentSummary } from '../src/lib/invoice'
+import type { Workspace, Invoice, InvoicePayment } from '../src/lib/types'
 import { billing, client, entry, line, project, service } from './fixtures'
 
 const today = '2026-12-23'
@@ -30,6 +30,9 @@ const base: Workspace = {
 }
 function invoice(id: string, patch: Partial<Invoice> = {}): Invoice {
   const d = patch.design ?? design
+  const amountCents = patch.amountCents ?? computeInvoiceTotals(d.lineItems, d.discount, d.tax).totalCents
+  const payments = patch.payments ?? []
+  const summary = invoicePaymentSummary({ amountCents, payments })
   return {
     id,
     revision: 1,
@@ -44,9 +47,23 @@ function invoice(id: string, patch: Partial<Invoice> = {}): Invoice {
     entryIds: [],
     business: '',
     details: '',
-    amountCents: computeInvoiceTotals(d.lineItems, d.discount, d.tax).totalCents,
+    amountCents,
+    paidTotalCents: summary.paidTotalCents,
+    balanceDueCents: summary.balanceDueCents,
+    payments,
+    ...(summary.paidAt ? { paidAt: summary.paidAt } : {}),
     ...patch,
   }
+}
+function payment(
+  id: string,
+  invoiceId: string,
+  amountCents: number,
+  paidAt = today,
+  method: InvoicePayment['method'] = '',
+  note = '',
+): InvoicePayment {
+  return { id, invoiceId, amountCents, paidAt, method, note }
 }
 function report(
   kind: BusinessReportKind,
@@ -62,15 +79,22 @@ function report(
     ...filters,
   })
 }
-const paid = invoice('1', { paidAt: today + 'T11:30:00Z', paymentNote: 'Bank transfer' })
+const paid = invoice('1', {
+  payments: [payment('pay-1', '1', 10001, today, 'bank_transfer', 'Bank transfer')],
+})
 const unpaid = invoice('2')
 const draft = invoice('3', { status: 'draft', number: undefined })
 const euro = invoice('4', { currency: 'EUR' })
 const prior = invoice('5', { design: { ...design, issueDate: '2025-01-01' } })
 const other = invoice('6', { clientId: 'other', client: 'Other' })
 
-test('Revenue by Client groups issued amounts in one currency and includes both date bounds', () => {
-  const invoices = [paid, unpaid, draft, euro, prior, other]
+test('Revenue by Client groups issued amounts including partial payments in one currency', () => {
+  const partial = invoice('10', {
+    clientId: 'other',
+    client: 'Other',
+    payments: [payment('pay-10', '10', 4000, today, 'card', 'Deposit')],
+  })
+  const invoices = [paid, unpaid, draft, euro, prior, other, partial]
   const r = report('revenue-by-client', invoices, { from: today, to: today })
   assert.equal(r.companyName, 'Studio')
   assert.deepEqual(r.availableCurrencies, ['USD', 'EUR'])
@@ -78,27 +102,32 @@ test('Revenue by Client groups issued amounts in one currency and includes both 
     r.rows.map((row) => row.cells),
     [
       ['Agency', '2', '$200.02', '$100.01', '$100.01'],
-      ['Other', '1', '$100.01', '$0.00', '$100.01'],
+      ['Other', '2', '$200.02', '$40.00', '$160.02'],
     ],
   )
-  assert.deepEqual(r.totalsRow, ['Total', '3', '$300.03', '$100.01', '$200.02'])
+  assert.deepEqual(r.totalsRow, ['Total', '4', '$400.04', '$140.01', '$260.03'])
   assert.deepEqual(
     r.summary.map((s) => s.value),
-    ['$300.03', '$100.01', '$200.02', '2'],
+    ['$400.04', '$140.01', '$260.03', '2'],
   )
   assert.equal(report('revenue-by-client', invoices, { currency: 'EUR' }).totalsRow?.[2], '€100.01')
   assert.equal(report('revenue-by-client', [euro]).currency, 'EUR')
   assert.equal(report('revenue-by-client', invoices, { clientId: 'other' }).rows.length, 1)
 })
 
-test('Invoice Details uses display status, separates drafts from outstanding and sums rounded adjustments', () => {
+test('Invoice Details tracks partial status, paid/balance columns and sums rounded adjustments', () => {
   const sent = invoice('7', { sentAt: today })
   const overdue = invoice('8', { sentAt: today, design: { ...design, dueDate: '2026-12-22' } })
-  const invoices = [paid, unpaid, draft, sent, overdue, euro]
+  const partial = invoice('11', {
+    sentAt: today,
+    payments: [payment('pay-11', '11', 2500, today, 'bank_transfer', 'Deposit')],
+  })
+  const invoices = [paid, unpaid, draft, sent, overdue, partial, euro]
   for (const [status, ids] of Object.entries({
-    all: ['1', '2', '3', '7', '8'],
-    outstanding: ['2', '7', '8'],
+    all: ['1', '2', '3', '7', '8', '11'],
+    outstanding: ['2', '7', '8', '11'],
     paid: ['1'],
+    partial: ['11'],
     draft: ['3'],
     issued: ['2'],
     sent: ['7'],
@@ -112,7 +141,7 @@ test('Invoice Details uses display status, separates drafts from outstanding and
   }
   assert.deepEqual(
     report('invoice-details', invoices).summary.map((s) => s.value),
-    ['5', '$500.05', '$100.01', '$300.03'],
+    ['6', '$600.06', '$125.01', '$375.04'],
   )
   const discounted = invoice('9', {
     design: {
@@ -121,13 +150,23 @@ test('Invoice Details uses display status, separates drafts from outstanding and
       tax: { label: 'Tax', rate: 8.25, taxNumber: 'A' },
     },
   })
-  const r = report('invoice-details', [paid, discounted])
-  assert.deepEqual(r.rows[1].cells.slice(5, 9), ['$100.01', '$10.00', '$7.43', '$97.44'])
-  assert.deepEqual(r.totalsRow?.slice(5, 9), ['$200.02', '$10.00', '$7.43', '$197.45'])
-  assert.equal(r.rows[0].cells[9], today)
+  const r = report('invoice-details', [paid, discounted, partial])
+  assert.deepEqual(r.rows[1].cells.slice(5, 11), ['$100.01', '$10.00', '$7.43', '$97.44', '$0.00', '$97.44'])
+  assert.deepEqual(r.rows[2].cells.slice(4, 12), [
+    'Partially paid',
+    '$100.01',
+    '$0.00',
+    '$0.00',
+    '$100.01',
+    '$25.00',
+    '$75.01',
+    '',
+  ])
+  assert.deepEqual(r.totalsRow?.slice(5, 11), ['$300.03', '$10.00', '$7.43', '$297.46', '$125.01', '$172.45'])
+  assert.equal(r.rows[0].cells[11], today)
 })
 
-test('Accounts Aging classifies each bucket edge, no due date and future due dates at the selected end date', () => {
+test('Accounts Aging classifies remaining balances across bucket edges, including partial payments', () => {
   const asOf = '2027-02-10'
   const ages = [-1, 0, 1, 30, 31, 60, 61, 90, 91, null]
   const invoices = ages.map((days) =>
@@ -138,30 +177,55 @@ test('Accounts Aging classifies each bucket edge, no due date and future due dat
     const r = report('accounts-aging', [i], { to: asOf })
     assert.equal(r.rows[0].cells[buckets[index]], '$100.01', String(ages[index]))
   }
-  const r = report('accounts-aging', [paid, draft, euro, ...invoices], { from: asOf, to: asOf })
+  const partialOverdue = invoice('partial-aged', {
+    design: { ...design, dueDate: addDaysIso(asOf, -10) },
+    payments: [payment('pay-part', 'partial-aged', 4001, today)],
+  })
+  const r = report('accounts-aging', [paid, draft, euro, partialOverdue, ...invoices], {
+    from: asOf,
+    to: asOf,
+  })
   assert.equal(r.periodLabel, 'As of ' + asOf)
-  assert.deepEqual(r.totalsRow, ['Total', '$300.03', '$200.02', '$200.02', '$200.02', '$100.01', '$1,000.10'])
+  assert.deepEqual(r.totalsRow, ['Total', '$300.03', '$260.02', '$200.02', '$200.02', '$100.01', '$1,060.10'])
   assert.deepEqual(
     r.summary.map((s) => s.value),
-    ['$1,000.10', '$300.03', '$700.07'],
+    ['$1,060.10', '$300.03', '$760.07'],
   )
   assert.equal(report('accounts-aging', [unpaid]).periodLabel, 'As of ' + today)
 })
 
-test('Payments Collected filters on payment date independently of issue date', () => {
-  const old = { ...prior, paidAt: paid.paidAt, paymentNote: 'Late payment' }
-  const r = report('payments-collected', [old, unpaid, draft, { ...paid, paidAt: '2026-12-22' }], {
+test('Payments Collected reports individual ledger payments filtered by payment date', () => {
+  const multi = invoice('5', {
+    design: { ...design, issueDate: '2025-01-01' },
+    payments: [
+      payment('pay-a', '5', 4000, '2026-12-22', 'check', 'Deposit'),
+      payment('pay-b', '5', 6001, today, 'bank_transfer', 'Final wire'),
+    ],
+  })
+  const r = report('payments-collected', [multi, unpaid, draft], {
     from: today,
     to: today,
   })
   assert.deepEqual(r.rows, [
-    { key: '5', href: '/invoices/5', cells: [today, 'INV-5', 'Agency', 'Late payment', '$100.01'] },
+    {
+      key: 'pay-b',
+      href: '/invoices/5',
+      invoiceId: '5',
+      cells: [today, 'INV-5', 'Agency', 'Bank transfer', 'Final wire', '$60.01'],
+    },
   ])
   assert.deepEqual(
     r.summary.map((s) => s.value),
-    ['$100.01', '1'],
+    ['$60.01', '1'],
   )
-  assert.equal(r.totalsRow?.at(-1), '$100.01')
+  assert.equal(r.totalsRow?.at(-1), '$60.01')
+  const all = report('payments-collected', [multi])
+  assert.equal(all.rows.length, 2)
+  assert.equal(all.rows[0].key, 'pay-a')
+  assert.equal(all.rows[1].key, 'pay-b')
+  assert.equal(all.rows[0].invoiceId, '5')
+  assert.equal(all.rows[1].invoiceId, '5')
+  assert.equal(all.totalsRow?.at(-1), '$100.01')
 })
 
 test('Time Entry Details resolves service rates, rounds each entry, preserves blank hours and filters internal work', () => {
@@ -231,11 +295,15 @@ test('CSV uses UTF-8 BOM, quoted CRLF fields, totals and formula-safe text', () 
   const csv = businessReportCsv(
     report(
       'payments-collected',
-      notes.map((paymentNote, i) => ({ ...paid, id: String(i), paymentNote })),
+      notes.map((note, i) =>
+        invoice(String(i), {
+          payments: [payment('p-' + i, String(i), 10001, today, 'bank_transfer', note)],
+        }),
+      ),
     ),
   )
-  assert(csv.startsWith('\ufeff"Paid date","Invoice #","Client","Payment note","Amount"\r\n'))
+  assert(csv.startsWith('\ufeff"Paid date","Invoice #","Client","Method","Payment note","Amount"\r\n'))
   for (const note of notes.slice(0, -1)) assert(csv.includes('"\'' + note.replace('\r', '\r\n') + '"'))
   assert(csv.includes('"A, ""B""\r\nC"'))
-  assert(csv.endsWith('"Total","","","","$800.08"\r\n'))
+  assert(csv.endsWith('"Total","","","","","$800.08"\r\n'))
 })

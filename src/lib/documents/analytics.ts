@@ -4,9 +4,9 @@ import type { BusinessReport, BusinessReportKind } from '../analytics'
 type Kit = { doc: PDFDocument; selectFont: (text: string, strong: boolean) => PDFFont }
 const widths: Record<BusinessReportKind, number[]> = {
   'revenue-by-client': [32, 13, 18, 18, 19],
-  'invoice-details': [11, 14, 10, 10, 9, 10, 9, 8, 10, 9],
+  'invoice-details': [8.5, 11.5, 8.5, 8.5, 8.5, 8, 7, 6.5, 8, 8, 8.5, 8.5],
   'accounts-aging': [22, 12, 12, 12, 12, 12, 18],
-  'payments-collected': [15, 17, 24, 28, 16],
+  'payments-collected': [13, 15, 22, 13, 22, 15],
   'time-entry-details': [10, 13, 13, 11, 16, 11, 8, 9, 9],
   'tax-summary': [23, 10, 19, 11, 19, 18],
 }
