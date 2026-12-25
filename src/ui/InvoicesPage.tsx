@@ -345,7 +345,7 @@ export function InvoicesPage({
             />
           )}
           <Button className="btn" onClick={() => setModal('time')}>
-            <Clock3 /> From unbilled time
+            <Clock3 /> From unbilled work
           </Button>
           <Button className="btn primary" onClick={() => setModal('new')}>
             <Plus /> New invoice
@@ -523,7 +523,7 @@ export function InvoicesPage({
           <p className="time-empty">
             {invoices.length
               ? 'No invoices match these filters.'
-              : 'No invoices yet. Create a new invoice or start from unbilled time.'}
+              : 'No invoices yet. Create a new invoice or start from unbilled work.'}
           </p>
         )}
       </section>

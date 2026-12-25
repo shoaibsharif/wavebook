@@ -496,7 +496,7 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
   const { busy, act, error } = useTask()
   const [ask, confirmation] = useConfirmation()
   const [payment, setPayment] = useState(false)
-  const { id, revision, sentAt, entryIds, payments, currency } = invoice
+  const { id, revision, sentAt, entryIds, expenseIds, payments, currency } = invoice
   const summary = invoicePaymentSummary(invoice)
   const isPaid = summary.state === 'paid'
   const isPartial = summary.state === 'partial'
@@ -638,6 +638,17 @@ function Issued({ invoice, onEdit }: { invoice: Invoice; onEdit: () => void }) {
               </p>
               <Link className="text-link" to="/time-tracking" search={{ view: 'all', status: 'billed' }}>
                 View billed time
+              </Link>
+            </section>
+          )}
+          {expenseIds.length > 0 && (
+            <section className="panel inset stack">
+              <h3>Billed expenses</h3>
+              <p className="small">
+                {expenseIds.length} {expenseIds.length === 1 ? 'expense' : 'expenses'} locked to this invoice.
+              </p>
+              <Link className="text-link" to="/expenses" search={{ status: 'billed' }}>
+                View billed expenses
               </Link>
             </section>
           )}

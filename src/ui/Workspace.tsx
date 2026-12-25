@@ -73,7 +73,10 @@ export function WorkspaceLayout({ status, state }: { status: Owner; state: Works
         )}
         <nav aria-label="Workspace">
           <Link to="/clients">Clients</Link>
-          <Link to="/time-tracking">Time tracking</Link>
+          <Link to="/time-tracking" aria-label="Time tracking">
+            Time<span className="nav-tail"> tracking</span>
+          </Link>
+          <Link to="/expenses">Expenses</Link>
           <Link to="/invoices">Invoices</Link>
           <Link to="/reports">Reports</Link>
         </nav>

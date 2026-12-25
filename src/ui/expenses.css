@@ -1,0 +1,179 @@
+.wb-dialog:has(.expense-form) {
+  width: min(560px, 94%);
+}
+.expense-mode-switch {
+  margin: 0;
+  width: 100%;
+}
+.expense-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.expense-money-grid {
+  display: grid;
+  grid-template-columns: 1.3fr 1.1fr 0.75fr;
+  gap: 12px;
+}
+.expense-mileage-grid {
+  display: grid;
+  grid-template-columns: 1fr 1.2fr 1.1fr 0.75fr;
+  gap: 12px;
+  align-items: end;
+}
+.expense-locked-select {
+  opacity: 0.65;
+  pointer-events: none;
+}
+.expense-disabled-choice {
+  opacity: 0.55;
+  cursor: default;
+}
+.expense-receipt-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.badge.on-draft {
+  background: #fff2cc;
+  color: #815309;
+}
+.expenses-table {
+  min-width: 920px;
+}
+.expenses-table .col-date,
+.expenses-table .col-amount {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.expenses-table .col-amount,
+.expenses-table .col-actions {
+  text-align: right;
+}
+.expenses-table .actions {
+  justify-content: flex-end;
+  white-space: nowrap;
+}
+.expenses-table .col-vendor {
+  width: 27%;
+}
+.expenses-table .col-select {
+  width: 44px;
+  padding-right: 4px;
+}
+.expenses-table .wb-checkbox[aria-checked='mixed'] {
+  background: var(--blue);
+  border-color: var(--blue);
+}
+.expense-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.expense-check-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: white;
+}
+.expense-check-row.disabled {
+  background: #f6f8fb;
+  color: var(--sub);
+  opacity: 0.85;
+}
+.expense-check-row strong {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 760px) {
+  .expense-grid,
+  .expense-money-grid,
+  .expense-mileage-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .expenses-table {
+    min-width: 0;
+  }
+  .expenses-table,
+  .expenses-table tbody,
+  .expenses-table tfoot {
+    display: block;
+  }
+  .expenses-table thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .expenses-table tbody tr {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 5px 10px;
+    padding: 14px 16px;
+    align-items: start;
+  }
+  .expenses-table tbody tr > td {
+    display: block;
+    padding: 0;
+    width: auto;
+  }
+  .expenses-table td.col-select {
+    grid-column: 1;
+    grid-row: 1;
+    padding-top: 2px;
+  }
+  .expenses-table td.col-vendor {
+    grid-column: 2;
+    grid-row: 1;
+    width: auto;
+  }
+  .expenses-table td.col-amount {
+    grid-column: 3;
+    grid-row: 1;
+    text-align: right;
+  }
+  .expenses-table td.col-date {
+    grid-column: 2;
+    grid-row: 2;
+    font-size: 13px;
+    color: var(--sub);
+  }
+  .expenses-table td.col-status {
+    grid-column: 3;
+    grid-row: 2;
+    text-align: right;
+  }
+  .expenses-table td.col-category {
+    grid-column: 2;
+    grid-row: 3;
+    font-size: 13px;
+    color: var(--sub);
+  }
+  .expenses-table td.col-client {
+    grid-column: 2;
+    grid-row: 4;
+    font-size: 13px;
+  }
+  .expenses-table td.col-actions {
+    grid-column: 3;
+    grid-row: 3 / 5;
+    align-self: end;
+  }
+  .expenses-table tfoot tr {
+    display: flex;
+    justify-content: space-between;
+    padding: 14px 16px;
+  }
+  .expenses-table tfoot th,
+  .expenses-table tfoot td {
+    padding: 0;
+  }
+  .expenses-table tfoot td:last-child {
+    display: none;
+  }
+}

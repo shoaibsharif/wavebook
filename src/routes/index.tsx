@@ -4,6 +4,7 @@ import type { FileRouteTypes } from '../routeTree.gen'
 const bookmarks = new Map<string, FileRouteTypes['to']>([
   ['clients', '/clients'],
   ['work', '/time-tracking'],
+  ['expenses', '/expenses'],
   ['reports', '/reports'],
   ['invoices', '/invoices'],
   ['settings', '/settings'],

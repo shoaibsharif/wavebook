@@ -1,6 +1,7 @@
 @import 'tailwindcss' source('../');
 @import './time.css';
 @import './invoice.css';
+@import './expenses.css';
 :root {
   font-family: 'DM Sans Variable', sans-serif;
   color: #15294c;
@@ -869,5 +870,14 @@ label > .field {
   }
   .report-metrics dt {
     font-size: 14px;
+  }
+}
+@media (max-width: 440px) {
+  .bar nav {
+    font-size: 13px;
+    gap: 2px;
+  }
+  .bar nav .nav-tail {
+    display: none;
   }
 }

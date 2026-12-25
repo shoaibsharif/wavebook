@@ -4,6 +4,7 @@ import { Button } from '@ui-sdk/react/button'
 import { Input } from '@ui-sdk/react/input'
 import { ArrowLeft, Clock3, Mail, MapPin, Plus } from 'lucide-react'
 import { formatClientTerms, formatCurrencyTotals, projectBudgetMap, summarizeClient } from '../lib/clients'
+import { canInvoiceExpense } from '../lib/expense'
 import { buildInitialDesign, invoiceDisplayStatus, invoiceDueNote, money } from '../lib/invoice'
 import { formatHMM } from '../lib/time'
 import type { BillingMethod, Client, Project, ProjectBudgetType } from '../lib/types'
@@ -170,6 +171,14 @@ export function ClientDetailPage({ clientId }: { clientId: string }) {
     [state.entries, clientId],
   )
   const unbilledEntries = useMemo(() => clientEntries.filter(canInvoice), [clientEntries])
+  const clientExpenses = useMemo(
+    () => state.expenses.filter((e) => e.clientId === clientId),
+    [state.expenses, clientId],
+  )
+  const unbilledExpenses = useMemo(
+    () => clientExpenses.filter((e) => canInvoiceExpense(e) && (!client || e.currency === client.currency)),
+    [clientExpenses, client],
+  )
   const clientInvoices = useMemo(
     () => state.invoices.filter((i) => i.clientId === clientId).reverse(),
     [state.invoices, clientId],
@@ -263,10 +272,10 @@ export function ClientDetailPage({ clientId }: { clientId: string }) {
             archived={client.archived}
             onChange={(archived) => run({ op: 'editClient', id: client.id, archived })}
           />
-          {unbilledEntries.length > 0 && (
+          {(unbilledEntries.length > 0 || unbilledExpenses.length > 0) && (
             <Button className="btn" onClick={() => setInvoicingTime(true)}>
               <Clock3 size={16} />
-              Invoice unbilled time
+              Invoice unbilled work
             </Button>
           )}
           <Button className="btn primary" disabled={busy} onClick={() => act(createInvoice)}>
@@ -350,6 +359,9 @@ export function ClientDetailPage({ clientId }: { clientId: string }) {
         <div className="row between wrap time-heading">
           <h2>Invoices</h2>
           <div className="row wrap actions">
+            <Link className="text-link" to="/expenses" search={{ clientId: client.id }}>
+              Expenses{clientExpenses.length > 0 ? ` (${clientExpenses.length})` : ''}
+            </Link>
             <Link className="text-link" to="/invoices/estimates" search={{ clientId: client.id }}>
               Estimates{estimateCount > 0 ? ` (${estimateCount})` : ''}
             </Link>
@@ -483,6 +495,7 @@ export function ClientDetailPage({ clientId }: { clientId: string }) {
       {invoicingTime && (
         <GenerateInvoiceModal
           selected={unbilledEntries}
+          selectedExpenses={unbilledExpenses}
           lookup={lookup}
           close={() => setInvoicingTime(false)}
         />
