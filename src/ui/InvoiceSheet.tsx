@@ -1,13 +1,24 @@
 import type { CSSProperties, ReactNode } from 'react'
 import { Download } from 'lucide-react'
 import { Button } from '@ui-sdk/react/button'
-import { computeLineCents, INVOICE_STATUS_LABELS, money, type InvoiceDisplayStatus } from '../lib/invoice'
+import {
+  computeLineCents,
+  ESTIMATE_STATUS_LABELS,
+  INVOICE_STATUS_LABELS,
+  money,
+  type EstimateDisplayStatus,
+  type InvoiceDisplayStatus,
+} from '../lib/invoice'
 import {
   accentInk,
+  estimateLayout,
   invoiceColumns,
   invoiceLayout,
   lineQuantity,
+  type DocumentEstimate,
   type DocumentInvoice,
+  type DocumentLayout,
+  type PrintableDocument,
 } from '../lib/documents/layout'
 import { saveFile, useTask } from './shared'
 
@@ -48,16 +59,69 @@ export function DownloadInvoice({
   )
 }
 
+export function DownloadEstimate({
+  estimate,
+  today,
+  compact,
+  disabled,
+  validate,
+}: {
+  estimate: DocumentEstimate
+  today: string
+  compact?: boolean
+  disabled?: boolean
+  validate?: () => boolean
+}) {
+  const { act, busy, error } = useTask()
+  async function download() {
+    if (validate && !validate()) return
+    const { estimatePdf } = await import('../lib/download')
+    const bytes = await estimatePdf(estimate, today)
+    saveFile(
+      (estimate.number || estimate.design.customNumber || 'Draft estimate') + '.pdf',
+      bytes,
+      'application/pdf',
+    )
+  }
+  return (
+    <>
+      <Button
+        className={compact ? 'icon' : 'btn'}
+        disabled={busy || disabled}
+        aria-label="Download PDF"
+        title="Download PDF"
+        onClick={() => act(download)}
+      >
+        <Download size={18} />
+        {!compact && (busy ? 'Preparing PDF…' : 'Download PDF')}
+      </Button>
+      {error}
+    </>
+  )
+}
+
 export function StatusBadge({ status }: { status: InvoiceDisplayStatus }) {
   return <span className={'badge invoice-status ' + status}>{INVOICE_STATUS_LABELS[status]}</span>
 }
 
-export function Paper({ invoice, children }: { invoice: DocumentInvoice; children: ReactNode }) {
+export function EstimateStatusBadge({ status }: { status: EstimateDisplayStatus }) {
+  return <span className={'badge estimate-status ' + status}>{ESTIMATE_STATUS_LABELS[status]}</span>
+}
+
+export function Paper({
+  invoice,
+  ariaLabel = 'Invoice sheet',
+  children,
+}: {
+  invoice: Pick<PrintableDocument, 'design'>
+  ariaLabel?: string
+  children: ReactNode
+}) {
   const { template, font, accent } = invoice.design
   const color = /^#[a-f0-9]{6}$/i.test(accent) ? accent : '#1e293b'
   return (
     <article
-      aria-label="Invoice sheet"
+      aria-label={ariaLabel}
       className={`panel invoice-paper ${template} ${font}`}
       style={
         {
@@ -72,13 +136,7 @@ export function Paper({ invoice, children }: { invoice: DocumentInvoice; childre
   )
 }
 
-export function PaperTotals({
-  layout,
-  label,
-}: {
-  layout: ReturnType<typeof invoiceLayout>
-  label?: ReactNode
-}) {
+export function PaperTotals({ layout, label }: { layout: DocumentLayout; label?: ReactNode }) {
   return (
     <div className="paper-totals">
       {layout.adjustments.map(([key, value], index) => (
@@ -101,11 +159,20 @@ export function PaperTotals({
   )
 }
 
-export function InvoiceSheet({ invoice, today }: Props) {
-  const { design: d, currency, showHours } = invoice
-  const layout = invoiceLayout(invoice, today)
+function DocumentSheet({
+  source,
+  layout,
+  ariaLabel,
+  statusClassPrefix,
+}: {
+  source: PrintableDocument
+  layout: DocumentLayout
+  ariaLabel: string
+  statusClassPrefix: 'invoice-status' | 'estimate-status'
+}) {
+  const { design: d, currency, showHours } = source
   return (
-    <Paper invoice={invoice}>
+    <Paper invoice={source} ariaLabel={ariaLabel}>
       <div className="paper-head">
         <div className="paper-brand">
           {d.headerStyle === 'name' && d.businessName}
@@ -125,7 +192,9 @@ export function InvoiceSheet({ invoice, today }: Props) {
               <div>
                 <dt>Status</dt>
                 <dd>
-                  <StatusBadge status={layout.status} />
+                  <span className={`badge ${statusClassPrefix} ${layout.status.key}`}>
+                    {layout.status.label}
+                  </span>
                 </dd>
               </div>
             )}
@@ -197,5 +266,27 @@ export function InvoiceSheet({ invoice, today }: Props) {
       ))}
       {d.footer.trim() && <footer>{d.footer}</footer>}
     </Paper>
+  )
+}
+
+export function InvoiceSheet({ invoice, today }: Props) {
+  return (
+    <DocumentSheet
+      source={invoice}
+      layout={invoiceLayout(invoice, today)}
+      ariaLabel="Invoice sheet"
+      statusClassPrefix="invoice-status"
+    />
+  )
+}
+
+export function EstimateSheet({ estimate, today }: { estimate: DocumentEstimate; today: string }) {
+  return (
+    <DocumentSheet
+      source={estimate}
+      layout={estimateLayout(estimate, today)}
+      ariaLabel="Estimate sheet"
+      statusClassPrefix="estimate-status"
+    />
   )
 }

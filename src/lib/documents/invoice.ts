@@ -9,14 +9,18 @@ import {
   type PDFPage,
   type RGB,
 } from 'pdf-lib'
-import { computeLineCents, INVOICE_STATUS_LABELS, money } from '../invoice'
+import { computeLineCents, money } from '../invoice'
 import {
   accentInk,
+  estimateLayout,
   hexToRgb,
   invoiceColumns,
   invoiceLayout,
   lineQuantity,
+  type DocumentEstimate,
   type DocumentInvoice,
+  type DocumentLayout,
+  type PrintableDocument,
 } from './layout'
 
 const PAGE: [number, number] = [612, 792]
@@ -91,14 +95,46 @@ function wrap(text: string, font: PDFFont, size: number, max: number) {
   return result
 }
 
+function decodeBase64DataUrl(dataUrl: string): Uint8Array {
+  const comma = dataUrl.indexOf(',')
+  const binary = atob(dataUrl.slice(comma + 1))
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes
+}
+
+export type DrawOptions = {
+  logoBytesCache?: Map<string, Uint8Array>
+}
+
 export async function drawInvoice(
   doc: PDFDocument,
   invoice: DocumentInvoice,
   today: string,
   selectFont: (text: string, strong: boolean) => PDFFont,
+  options?: DrawOptions,
 ) {
-  const d = invoice.design
-  const layout = invoiceLayout(invoice, today)
+  await drawDocument(doc, invoice, invoiceLayout(invoice, today), selectFont, options)
+}
+
+export async function drawEstimate(
+  doc: PDFDocument,
+  estimate: DocumentEstimate,
+  today: string,
+  selectFont: (text: string, strong: boolean) => PDFFont,
+  options?: DrawOptions,
+) {
+  await drawDocument(doc, estimate, estimateLayout(estimate, today), selectFont, options)
+}
+
+export async function drawDocument(
+  doc: PDFDocument,
+  source: PrintableDocument,
+  layout: DocumentLayout,
+  selectFont: (text: string, strong: boolean) => PDFFont,
+  options?: DrawOptions,
+) {
+  const d = source.design
   const modern = d.template === 'modern',
     classic = d.template === 'classic'
   const accent = rgb(...hexToRgb(d.accent))
@@ -184,9 +220,14 @@ export async function drawInvoice(
   const start = y
   if (d.headerStyle === 'name') block(lines(d.businessName, 236, 17, true))
   if (d.headerStyle === 'logo' && d.logoDataUrl) {
+    let rawLogo = options?.logoBytesCache?.get(d.logoDataUrl)
+    if (!rawLogo) {
+      rawLogo = decodeBase64DataUrl(d.logoDataUrl)
+      options?.logoBytesCache?.set(d.logoDataUrl, rawLogo)
+    }
     const logo = await (d.logoDataUrl.startsWith('data:image/png')
-      ? doc.embedPng(d.logoDataUrl)
-      : doc.embedJpg(d.logoDataUrl))
+      ? doc.embedPng(rawLogo)
+      : doc.embedJpg(rawLogo))
     const size = logo.scaleToFit(160, 48)
     page!.drawImage(logo, { x: left, y: y - size.height, ...size })
     y -= size.height
@@ -206,17 +247,19 @@ export async function drawInvoice(
     }
   }
   if (layout.status) {
-    const status = layout.status
+    const { tone, label: statusText } = layout.status
     ensure(20)
     const color =
-      status === 'paid'
+      tone === 'success'
         ? rgb(0.05, 0.39, 0.26)
-        : status === 'overdue'
+        : tone === 'danger'
           ? rgb(0.65, 0.17, 0.15)
-          : status === 'partial'
+          : tone === 'info'
             ? rgb(0.08, 0.31, 0.62)
-            : muted
-    const label = lines(INVOICE_STATUS_LABELS[status], 120, 9, true, color)[0]
+            : tone === 'warn'
+              ? rgb(0.55, 0.35, 0.04)
+              : muted
+    const label = lines(statusText, 140, 9, true, color)[0]
     write(lines('Status', 100, 9, false, muted)[0], right - 232)
     const x = right - label.width - 14
     const fill = tintRgb(color)
@@ -244,7 +287,7 @@ export async function drawInvoice(
     y -= height
   }
   y -= classic ? 30 : 20
-  const widths = invoice.showHours ? [242, 86, 94, 110] : [402, 130]
+  const widths = source.showHours ? [242, 86, 94, 110] : [402, 130]
   function drawRow(cells: Line[][], i: number) {
     let x = left
     cells.forEach((cell, index) => {
@@ -252,7 +295,7 @@ export async function drawInvoice(
       x += widths[index]
     })
   }
-  const labels = invoiceColumns(invoice.showHours).map((key, i) =>
+  const labels = invoiceColumns(source.showHours).map((key, i) =>
     lines(d.columnLabels[key], widths[i] - 14, 9, true, heading),
   )
   const labelCount = Math.max(1, ...labels.map((c) => c.length))
@@ -284,10 +327,10 @@ export async function drawInvoice(
         ...lines(item.title, widths[0] - 14, 10, false),
         ...lines(item.description, widths[0] - 14, 9, false, muted),
       ],
-      ...(invoice.showHours
-        ? [lines(quantity, widths[1] - 14), lines(money(item.rateCents, invoice.currency), widths[2] - 14)]
+      ...(source.showHours
+        ? [lines(quantity, widths[1] - 14), lines(money(item.rateCents, source.currency), widths[2] - 14)]
         : []),
-      lines(money(computeLineCents(item), invoice.currency), 96, 10, true),
+      lines(money(computeLineCents(item), source.currency), 96, 10, true),
     ]
     const count = Math.max(...cells.map((c) => c.length))
     const last = index === d.lineItems.length - 1

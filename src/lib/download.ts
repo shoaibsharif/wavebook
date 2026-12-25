@@ -2,25 +2,108 @@ import fontkit from '@pdf-lib/fontkit'
 import { PDFDocument, StandardFonts } from 'pdf-lib'
 import type { BusinessReport } from './analytics'
 import { drawBusinessReport } from './documents/analytics'
-import { loadFonts } from './documents/fonts'
-import { drawInvoice } from './documents/invoice'
-import type { DocumentInvoice } from './documents/layout'
+import { loadFonts, type FontBytes } from './documents/fonts'
+import { drawEstimate, drawInvoice, type DrawOptions } from './documents/invoice'
+import type { DocumentEstimate, DocumentInvoice } from './documents/layout'
+import type { Invoice } from './types'
+import { createZip, safePdfFilename, type ZipEntry } from './zip'
 
 export async function invoicePdf(
   invoice: DocumentInvoice,
   today = 'today' in invoice ? invoice.today : new Date().toISOString().slice(0, 10),
+  options?: DrawOptions & { fonts?: FontBytes },
 ): Promise<Uint8Array> {
   const doc = await PDFDocument.create()
   const { font, title, customNumber } = invoice.design
   doc.setTitle([title, invoice.number || customNumber || 'Draft', invoice.client].filter(Boolean).join(' · '))
-  const selectFont = await documentFonts(doc, font)
-  await drawInvoice(doc, invoice, today, selectFont)
+  const selectFont = await documentFonts(doc, font, options?.fonts)
+  await drawInvoice(doc, invoice, today, selectFont, options)
   return doc.save()
 }
 
-async function documentFonts(doc: PDFDocument, font: DocumentInvoice['design']['font'] | 'helvetica') {
-  doc.registerFontkit(fontkit)
+export async function estimatePdf(
+  estimate: DocumentEstimate,
+  today = 'today' in estimate ? estimate.today : new Date().toISOString().slice(0, 10),
+  options?: DrawOptions & { fonts?: FontBytes },
+): Promise<Uint8Array> {
+  const doc = await PDFDocument.create()
+  const { font, title, customNumber } = estimate.design
+  doc.setTitle(
+    [title, estimate.number || customNumber || 'Draft', estimate.client].filter(Boolean).join(' · '),
+  )
+  const selectFont = await documentFonts(doc, font, options?.fonts)
+  await drawEstimate(doc, estimate, today, selectFont, options)
+  return doc.save()
+}
+
+export type BulkZipResult = {
+  zip: Uint8Array | null
+  succeeded: number
+  failed: { invoice: Invoice; label: string; error: string }[]
+  cancelled: boolean
+}
+
+export async function bulkInvoicesZip(
+  invoices: Invoice[],
+  today: string,
+  options?: {
+    signal?: AbortSignal
+    onProgress?: (completed: number, total: number) => void
+    renderPdf?: (
+      invoice: Invoice,
+      today: string,
+      drawOpts: DrawOptions & { fonts: FontBytes },
+    ) => Promise<Uint8Array>
+  },
+): Promise<BulkZipResult> {
+  const total = invoices.length
+  if (!total) return { zip: null, succeeded: 0, failed: [], cancelled: false }
   const fonts = await loadFonts()
+  const logoBytesCache = new Map<string, Uint8Array>()
+  const usedNames = new Set<string>()
+  const entries: ZipEntry[] = []
+  const failed: BulkZipResult['failed'] = []
+  const render = options?.renderPdf ?? invoicePdf
+
+  for (let i = 0; i < total; i++) {
+    if (options?.signal?.aborted) {
+      return { zip: null, succeeded: entries.length, failed, cancelled: true }
+    }
+    const invoice = invoices[i]
+    const label = invoice.number || invoice.design.customNumber || 'Draft'
+    const clientPart = invoice.client || invoice.design.billTo.split('\n')[0] || ''
+    try {
+      const data = await render(invoice, today, { fonts, logoBytesCache })
+      if (options?.signal?.aborted) {
+        return { zip: null, succeeded: entries.length, failed, cancelled: true }
+      }
+      const name = safePdfFilename([label, clientPart], usedNames, 'invoice')
+      entries.push({ name, data })
+    } catch (err) {
+      failed.push({
+        invoice,
+        label,
+        error: err instanceof Error ? err.message : 'PDF generation failed.',
+      })
+    }
+    options?.onProgress?.(i + 1, total)
+    if (i + 1 < total) await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+
+  if (options?.signal?.aborted) {
+    return { zip: null, succeeded: entries.length, failed, cancelled: true }
+  }
+  const zip = entries.length > 0 ? createZip(entries) : null
+  return { zip, succeeded: entries.length, failed, cancelled: false }
+}
+
+async function documentFonts(
+  doc: PDFDocument,
+  font: DocumentInvoice['design']['font'] | 'helvetica',
+  preloaded?: FontBytes,
+) {
+  doc.registerFontkit(fontkit)
+  const fonts = preloaded ?? (await loadFonts())
   const [regular, bold] = await Promise.all([
     doc.embedFont(fonts.regular, { subset: true }),
     doc.embedFont(fonts.bold, { subset: true }),

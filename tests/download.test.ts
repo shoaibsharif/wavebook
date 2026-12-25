@@ -2,9 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PDFDocument, PDFPage, PDFRawStream, decodePDFRawStream } from 'pdf-lib'
 import { buildBusinessReport, type BusinessReport } from '../src/lib/analytics'
-import { businessReportPdf, invoicePdf } from '../src/lib/download'
-import { buildInitialDesign } from '../src/lib/invoice'
-import type { Invoice, PublicInvoice } from '../src/lib/types'
+import { bulkInvoicesZip, businessReportPdf, estimatePdf, invoicePdf } from '../src/lib/download'
+import { buildInitialDesign, buildInitialEstimateDesign } from '../src/lib/invoice'
+import type { Estimate, Invoice, PublicEstimate, PublicInvoice } from '../src/lib/types'
 import { billing, client, line, entry, project, service } from './fixtures'
 
 const today = '2026-12-01'
@@ -314,4 +314,125 @@ test('landscape business PDF repeats headers and plain footers across long rows 
   assert.match(text, /Résumé terminé/)
   assert.match(text, /Total 90:00 €7,200.00/)
   assert(text.includes('Page ' + pages + ' of ' + pages))
+})
+
+test('estimate PDF renders EST number, Valid until, Estimate Total, Scope & terms and Accepted badge with zero branding', async () => {
+  const estDesign = buildInitialEstimateDesign({ client, billing, today, lineItems: [line] })
+  const pubEstimate: PublicEstimate = {
+    revision: 2,
+    client: client.name,
+    status: 'accepted',
+    number: 'EST-0007',
+    sentAt: today + 'T00:00:00Z',
+    respondedAt: today + 'T02:00:00Z',
+    responderName: 'Jane Doe',
+    responseSource: 'client',
+    today,
+    currency: 'USD',
+    showHours: true,
+    business: 'Northwind Studio',
+    details: 'Two-week discovery phase.',
+    design: estDesign,
+    amountCents: 15000,
+  }
+  const drawn: string[] = []
+  const original = PDFPage.prototype.drawText
+  PDFPage.prototype.drawText = function (text, options) {
+    drawn.push(text)
+    return original.call(this, text, options)
+  }
+  try {
+    const bytes = await estimatePdf(pubEstimate)
+    const doc = await PDFDocument.load(bytes, { updateMetadata: false })
+    const text = drawn.join(' ')
+    assert.doesNotMatch([doc.getTitle(), doc.getProducer(), doc.getCreator(), text].join(' '), /Wave\s*Book/i)
+    for (const needle of [
+      'ESTIMATE',
+      'EST-0007',
+      'Valid until',
+      'Accepted',
+      'Estimate Total (USD)',
+      'Scope & terms',
+      'Two-week discovery phase.',
+      '$150.00',
+    ]) {
+      assert(text.includes(needle), needle)
+    }
+  } finally {
+    PDFPage.prototype.drawText = original
+  }
+
+  // Converted internal estimate displays Accepted (not internal Invoiced) on client-facing PDF.
+  const internalConverted: Estimate = {
+    id: 'est-private-id',
+    revision: 3,
+    clientId: client.id,
+    client: client.name,
+    status: 'accepted',
+    number: 'EST-0008',
+    sentAt: today + 'T00:00:00Z',
+    convertedInvoiceId: 'inv-private-id',
+    activeLink: true,
+    currency: 'USD',
+    showHours: true,
+    business: 'Northwind Studio',
+    details: '',
+    design: estDesign,
+    amountCents: 15000,
+  }
+  const internalBytes = await estimatePdf(internalConverted, today)
+  assert.equal(Buffer.from(internalBytes).subarray(0, 5).toString(), '%PDF-')
+})
+
+test('bulkInvoicesZip creates valid ZIP, reports partial failures, and downloads nothing on Cancel', async () => {
+  const inv1: Invoice = {
+    ...shared,
+    design,
+    id: 'inv-1',
+    revision: 1,
+    clientId: client.id,
+    number: 'INV-0001',
+    entryIds: [],
+    payments: [],
+    activeLink: false,
+  }
+  const inv2: Invoice = { ...inv1, id: 'inv-2', number: 'INV-0002' }
+  const inv3: Invoice = { ...inv1, id: 'inv-3', number: 'INV-0003' }
+
+  const progress: [number, number][] = []
+  const ok = await bulkInvoicesZip([inv1, inv2], today, {
+    onProgress: (done, total) => progress.push([done, total]),
+  })
+  assert.equal(ok.cancelled, false)
+  assert.equal(ok.succeeded, 2)
+  assert.equal(ok.failed.length, 0)
+  assert(ok.zip && ok.zip.length > 100)
+  assert.deepEqual(progress, [
+    [1, 2],
+    [2, 2],
+  ])
+
+  // Partial failure: inv2 throws, inv1 and inv3 still package cleanly.
+  const partial = await bulkInvoicesZip([inv1, inv2, inv3], today, {
+    renderPdf: async (inv, d, opts) => {
+      if (inv.id === 'inv-2') throw new Error('corrupt logo')
+      return invoicePdf(inv, d, opts)
+    },
+  })
+  assert.equal(partial.cancelled, false)
+  assert.equal(partial.succeeded, 2)
+  assert.equal(partial.failed.length, 1)
+  assert.equal(partial.failed[0].label, 'INV-0002')
+  assert(partial.zip)
+
+  // Cancel aborts mid-batch and produces zip: null.
+  const controller = new AbortController()
+  const aborted = await bulkInvoicesZip([inv1, inv2, inv3], today, {
+    signal: controller.signal,
+    onProgress: (done) => {
+      if (done === 1) controller.abort()
+    },
+  })
+  assert.equal(aborted.cancelled, true)
+  assert.equal(aborted.zip, null)
 })

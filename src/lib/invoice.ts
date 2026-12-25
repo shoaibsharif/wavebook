@@ -1,6 +1,6 @@
 import { addDaysIso, daysBetweenIso } from './date-ranges'
 import { entryBillableCents } from './time'
-import type { Client, Estimate, Invoice, PublicInvoice } from './types'
+import type { Client, Estimate, Invoice, PublicEstimate, PublicInvoice } from './types'
 
 export const ACCENT_SWATCHES = ['#1e293b', '#1d4ed8', '#0f766e', '#7e22ce', '#be123c', '#b45309'] as const
 export type InvoiceTemplate = 'plain' | 'modern' | 'classic'
@@ -337,7 +337,10 @@ export function buildInvoiceFromEstimateDesign(
 }
 
 export function estimateDisplayStatus(
-  estimate: Pick<Estimate, 'status' | 'design'> & { convertedInvoiceId?: string | null },
+  estimate: Pick<Estimate | PublicEstimate, 'status'> & {
+    design: Pick<InvoiceDesign, 'dueDate'>
+    convertedInvoiceId?: string | null
+  },
   today: string,
 ): EstimateDisplayStatus {
   if (estimate.convertedInvoiceId) return 'invoiced'
@@ -347,7 +350,10 @@ export function estimateDisplayStatus(
 }
 
 export function estimateExpiryNote(
-  estimate: Pick<Estimate, 'status' | 'design'> & { convertedInvoiceId?: string | null },
+  estimate: Pick<Estimate | PublicEstimate, 'status'> & {
+    design: Pick<InvoiceDesign, 'dueDate'>
+    convertedInvoiceId?: string | null
+  },
   today: string,
 ) {
   if (estimate.convertedInvoiceId) return 'Converted to invoice'
